@@ -1,0 +1,2937 @@
+//! Workbench hub: unified change search, missed-update tracking, a unified
+//! time-machine timeline with a deduplicated protection denominator, and
+//! persisted task/alert registries.
+//!
+//! The module has three self-contained surfaces that share the same
+//! atomic-rename persistence discipline (pure `std::fs` + `serde_json`):
+//!
+//! * [`WorkspaceChangeIndex`] stores the latest observed text lines of every
+//!   indexed project file plus every recorded key/value transition. It answers
+//!   historical old-value searches over the lightweight recorded transitions
+//!   (full-text search is unified in SQLite FTS5) and reports remaining old
+//!   values in sibling files as missed updates.
+//! * [`UnifiedTimeMachine`] joins manual tree anchors, active snapshots and
+//!   quarantine receipts on one timeline. Manual anchors persist a compact
+//!   metadata-only manifest under `anchors/<id>.json` whose file bytes are
+//!   streamed into `<state_dir>/history_vault`; legacy [`TreeSnapshot`] blobs
+//!   with inline bytes remain loadable and restore through
+//!   [`crate::tree_restore_engine`]. The protection summary deduplicates by
+//!   canonical object key, so repeated snapshots of the same files never
+//!   inflate the denominator.
+//! * [`UnifiedTaskRegistry`] and [`PersistedAlertHub`] persist cross-module
+//!   task state (including pause cursors) and deduplicated alert lifecycle
+//!   state across reloads.
+//!
+//! All state files live under a caller-supplied `state_dir`:
+//! `change_index.json`, `time_machine.json`, `anchors/<id>.json`,
+//! `task_registry.json` and `alerts_store.json`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use diff_core::ContentRevision;
+use diff_local::history_store::{
+    HistoryVault, SnapshotFileEntry, StoredEntryKind, CHUNK_SIZE_DEFAULT,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::tree_restore_engine::{
+    destination_state, execute_staged_restore, preview_restore, validate_compact_rel_path,
+    EntryMode, FaultInjection, PreviewError, RestoreAuthorization, RestoreOutcome, RestoreScope,
+    SnapshotEntryKind, TargetEntry, TargetState, TreeSnapshot, RESTORE_SCHEMA_VERSION,
+};
+
+/// Schema version of workbench-hub persisted records.
+pub const WORKBENCH_HUB_SCHEMA_VERSION: &str = "diff-sdk/workbench-hub/1";
+
+/// File name of the persisted [`WorkspaceChangeIndex`].
+pub const CHANGE_INDEX_FILE_NAME: &str = "change_index.json";
+
+/// File name of the persisted [`UnifiedTimeMachine`] metadata.
+pub const TIME_MACHINE_FILE_NAME: &str = "time_machine.json";
+
+/// Directory name holding one anchor manifest (or legacy [`TreeSnapshot`]
+/// JSON blob) per anchor id.
+pub const ANCHORS_DIR_NAME: &str = "anchors";
+
+/// Directory name holding staged-restore checkpoints.
+pub const RESTORE_CHECKPOINTS_DIR_NAME: &str = "restore_checkpoints";
+
+/// File name of the persisted [`UnifiedTaskRegistry`].
+pub const TASK_REGISTRY_FILE_NAME: &str = "task_registry.json";
+
+/// File name of the persisted [`PersistedAlertHub`].
+pub const ALERTS_STORE_FILE_NAME: &str = "alerts_store.json";
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Current wall-clock time in Unix milliseconds.
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Slash-normalized relative path of `path`.
+fn canonical_rel_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether `rel_path` carries the requested format extension.
+///
+/// An empty or whitespace-only filter matches every path; a leading dot is
+/// accepted (`".toml"` and `"toml"` are equivalent) and comparison is
+/// case-insensitive.
+fn format_ext_matches(rel_path: &str, format_ext: Option<&str>) -> bool {
+    let Some(filter) = format_ext else {
+        return true;
+    };
+    let normalized = filter.trim().trim_start_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    Path::new(rel_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(&normalized))
+}
+
+/// Reject snapshot identifiers that could escape the anchors directory.
+fn validate_anchor_id(anchor_id: &str) -> Result<(), String> {
+    if anchor_id.is_empty()
+        || anchor_id == "."
+        || anchor_id == ".."
+        || anchor_id.contains('/')
+        || anchor_id.contains('\\')
+        || !anchor_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+    {
+        return Err(format!("invalid checkpoint identifier `{anchor_id}`"));
+    }
+    Ok(())
+}
+
+/// Atomically persist `value` as pretty JSON at `path` (sibling temp file then
+/// rename, so a crash never leaves a half-written target).
+fn atomic_write_json<T>(path: &Path, value: &T) -> Result<(), String>
+where
+    T: Serialize + ?Sized,
+{
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create directory {}: {error}", parent.display()))?;
+    }
+    let encoded =
+        serde_json::to_vec_pretty(value).map_err(|error| format!("encode JSON: {error}"))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp"));
+    fs::write(&tmp_path, &encoded)
+        .map_err(|error| format!("write {}: {error}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path).map_err(|error| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename {}: {error}", path.display())
+    })
+}
+
+/// Read and decode a JSON file, or return `T::default()` when it is missing or
+/// unparsable.
+fn read_json_or_default<T>(path: &Path) -> T
+where
+    T: DeserializeOwned + Default,
+{
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => T::default(),
+    }
+}
+
+/// Read and decode a required JSON file.
+fn read_json_required<T>(path: &Path) -> Result<T, String>
+where
+    T: DeserializeOwned,
+{
+    let raw =
+        fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|error| format!("decode {}: {error}", path.display()))
+}
+
+/// Strip one matching pair of surrounding single or double quotes.
+fn strip_quotes(text: &str) -> &str {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
+/// Parse one key/value assignment line.
+///
+/// Accepted shapes include `timeout = 30`, `timeout: 30` and JSON-style
+/// `"timeout": 30,`. Comment lines (`#`, `//`), blank lines, bracketed section
+/// headers and lines whose key contains whitespace or unsupported punctuation
+/// are ignored.
+fn parse_line_assignment(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return None;
+    }
+    let mut body = trimmed.trim_end();
+    while body.ends_with(',') || body.ends_with(';') {
+        body = body[..body.len() - 1].trim_end();
+    }
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut separator: Option<usize> = None;
+    for (index, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '=' || ch == ':' {
+                    separator = Some(index);
+                    break;
+                }
+            }
+        }
+    }
+    let separator = separator?;
+    let key = strip_quotes(&body[..separator]);
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+    {
+        return None;
+    }
+    let mut value = body[separator + 1..].trim().to_string();
+    while value.ends_with(',') || value.ends_with(';') {
+        value.pop();
+        value = value.trim_end().to_string();
+    }
+    let value = strip_quotes(&value).trim().to_string();
+    if value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value))
+}
+
+/// Extract the last assignment of every key from a line list, recording the
+/// 1-based line number of the winning assignment.
+fn parse_assignments(lines: &[String]) -> BTreeMap<String, (String, usize)> {
+    let mut assignments = BTreeMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((key, value)) = parse_line_assignment(line) {
+            assignments.insert(key, (value, index + 1));
+        }
+    }
+    assignments
+}
+
+// ---------------------------------------------------------------------------
+// Item 11: unified search, missed updates and source line jump
+// ---------------------------------------------------------------------------
+
+/// Latest observed text lines of one indexed project file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedTextFile {
+    /// Content revision of the ingested bytes.
+    pub revision: ContentRevision,
+    /// File lines in source order (without trailing line terminators).
+    pub lines: Vec<String>,
+}
+
+/// One recorded value transition observed while ingesting a changed file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedValueChange {
+    /// Stable identifier of this transition record.
+    pub event_id: String,
+    /// Project the transition belongs to.
+    pub project_id: String,
+    /// Slash-normalized path of the file that changed.
+    pub rel_path: String,
+    /// Assignment key or token whose value transitioned.
+    pub key_or_token: String,
+    /// Value before the observed change.
+    pub old_value: String,
+    /// Value after the observed change.
+    pub new_value: String,
+    /// Content revision of the file before the change.
+    pub old_revision: ContentRevision,
+    /// Content revision of the file after the change.
+    pub new_revision: ContentRevision,
+    /// 1-based line number of the assignment in the new revision.
+    pub changed_line_1based: usize,
+    /// Observation time in Unix milliseconds.
+    pub observed_at_unix_ms: u64,
+}
+
+/// One unified search hit over current lines and historical old values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchLineHit {
+    /// Project the hit belongs to.
+    pub project_id: String,
+    /// Slash-normalized path of the file.
+    pub rel_path: String,
+    /// Content revision the hit refers to (current for `false`, old for
+    /// historical hits).
+    pub revision: ContentRevision,
+    /// 1-based source line number for direct source line jump.
+    pub line_number_1based: usize,
+    /// Matching line excerpt (or `key = old_value` for historical hits).
+    pub excerpt: String,
+    /// `true` when the hit comes from a recorded `old_value` transition.
+    pub is_historical_old_value: bool,
+    /// Human-readable transition note for historical hits.
+    pub transition_note: Option<String>,
+}
+
+/// One sibling file line that still carries a superseded value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissedUpdateAlert {
+    /// Project the stale occurrence belongs to.
+    pub project_id: String,
+    /// Slash-normalized path of the stale sibling file.
+    pub rel_path: String,
+    /// 1-based line number of the stale occurrence.
+    pub line_number_1based: usize,
+    /// Exact trimmed stale line.
+    pub excerpt: String,
+    /// Value the line should now carry.
+    pub expected_new_value: String,
+    /// File that recorded the source transition.
+    pub source_change_file: String,
+}
+
+/// Persisted searchable change index with historical value transitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceChangeIndex {
+    /// State directory; not serialized into the index file itself.
+    #[serde(skip)]
+    state_dir: PathBuf,
+    /// Project id -> relative path -> latest observed text file.
+    #[serde(default)]
+    indexed_files: BTreeMap<String, BTreeMap<String, IndexedTextFile>>,
+    /// Historical value transitions, in observation order.
+    #[serde(default)]
+    recorded_changes: Vec<RecordedValueChange>,
+}
+
+impl WorkspaceChangeIndex {
+    /// Load the persisted index from `<state_dir>/change_index.json`, or an
+    /// empty index when the file is missing or unreadable.
+    #[must_use]
+    pub fn load_or_default(state_dir: &Path) -> Self {
+        let path = state_dir.join(CHANGE_INDEX_FILE_NAME);
+        let mut index: Self = read_json_or_default(&path);
+        index.state_dir = state_dir.to_path_buf();
+        index
+    }
+
+    /// Persist the index atomically to `<state_dir>/change_index.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `state_dir` is not configured or the write or
+    /// rename fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("change index state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(CHANGE_INDEX_FILE_NAME), self)
+    }
+
+    /// Ingest the current file set of `project_id`, returning every new value
+    /// transition observed against the previously ingested revision.
+    ///
+    /// Non-UTF-8 files are skipped. A file seen for the first time establishes
+    /// the baseline without emitting transitions; a later ingestion whose
+    /// revision differs emits one [`RecordedValueChange`] per assignment key
+    /// whose value changed, carrying exact old/new revisions and the 1-based
+    /// line of the new assignment. The index is persisted after ingestion.
+    pub fn ingest_project_files(
+        &mut self,
+        project_id: &str,
+        files: &[(String, Vec<u8>)],
+        now_unix_ms: u64,
+    ) -> Vec<RecordedValueChange> {
+        let incoming_paths: BTreeSet<String> = files
+            .iter()
+            .map(|(rel_path, _)| rel_path.clone())
+            .collect();
+        let mut emitted = Vec::new();
+        for (rel_path, bytes) in files {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let new_revision = ContentRevision::of_bytes(bytes);
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let new_assignments = parse_assignments(&lines);
+            if let Some(previous) = self
+                .indexed_files
+                .get(project_id)
+                .and_then(|files| files.get(rel_path))
+                .cloned()
+                .filter(|previous| previous.revision != new_revision)
+            {
+                let old_assignments = parse_assignments(&previous.lines);
+                for (key, (new_value, new_line)) in &new_assignments {
+                    let Some((old_value, _)) = old_assignments.get(key) else {
+                        continue;
+                    };
+                    if old_value == new_value {
+                        continue;
+                    }
+                    let seed = format!(
+                        "{project_id}\u{1f}{rel_path}\u{1f}{key}\u{1f}{old_value}\u{1f}\
+                         {new_value}\u{1f}{}\u{1f}{}\u{1f}{now_unix_ms}",
+                        previous.revision.as_str(),
+                        new_revision.as_str()
+                    );
+                    let digest = ContentRevision::of_bytes(seed.as_bytes());
+                    let event_id = format!("evt-{}", digest.as_str().trim_start_matches("blake3:"));
+                    if self
+                        .recorded_changes
+                        .iter()
+                        .any(|existing| existing.event_id == event_id)
+                    {
+                        continue;
+                    }
+                    let change = RecordedValueChange {
+                        event_id,
+                        project_id: project_id.to_string(),
+                        rel_path: rel_path.clone(),
+                        key_or_token: key.clone(),
+                        old_value: old_value.clone(),
+                        new_value: new_value.clone(),
+                        old_revision: previous.revision.clone(),
+                        new_revision: new_revision.clone(),
+                        changed_line_1based: *new_line,
+                        observed_at_unix_ms: now_unix_ms,
+                    };
+                    self.recorded_changes.push(change.clone());
+                    emitted.push(change);
+                }
+            }
+            self.indexed_files
+                .entry(project_id.to_string())
+                .or_default()
+                .insert(
+                    rel_path.clone(),
+                    IndexedTextFile {
+                        revision: new_revision,
+                        lines,
+                    },
+                );
+        }
+        if let Some(existing) = self.indexed_files.get_mut(project_id) {
+            existing.retain(|remaining_path, _| incoming_paths.contains(remaining_path));
+        }
+        let _ = self.save_atomic();
+        emitted
+    }
+
+    /// Remove a project's indexed files and recorded transitions.
+    ///
+    /// Returns `true` when any entry was removed from either collection.
+    pub fn remove_project(&mut self, project_id: &str) -> bool {
+        let removed_files = self.indexed_files.remove(project_id).is_some();
+        let before = self.recorded_changes.len();
+        self.recorded_changes
+            .retain(|change| change.project_id != project_id);
+        let removed_changes = self.recorded_changes.len() != before;
+        removed_files || removed_changes
+    }
+
+    /// Search recorded historical `old_value` transitions.
+    ///
+    /// Full-text search is unified in SQLite FTS5; this lightweight search
+    /// matches `key_or_token`, `old_value` or file path on the recorded
+    /// `old_value -> new_value` transitions only. `scope_project_id` limits the
+    /// search to one project and `format_ext` to one file extension. Results
+    /// are deterministic and deduplicated, with `is_historical_old_value` set.
+    #[must_use]
+    pub fn search_current_and_old(
+        &self,
+        query: &str,
+        scope_project_id: Option<&str>,
+        format_ext: Option<&str>,
+    ) -> Vec<SearchLineHit> {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return Vec::new();
+        }
+        let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+        let mut hits: Vec<SearchLineHit> = Vec::new();
+        for change in &self.recorded_changes {
+            if scope_project_id.is_some_and(|scope| change.project_id != scope) {
+                continue;
+            }
+            if !format_ext_matches(&change.rel_path, format_ext) {
+                continue;
+            }
+            let haystack = format!(
+                "{} {} {}",
+                change.key_or_token, change.old_value, change.rel_path
+            )
+            .to_lowercase();
+            let matched = haystack.contains(&query_lower)
+                || tokens.iter().all(|token| haystack.contains(*token));
+            if !matched {
+                continue;
+            }
+            hits.push(SearchLineHit {
+                project_id: change.project_id.clone(),
+                rel_path: change.rel_path.clone(),
+                revision: change.old_revision.clone(),
+                line_number_1based: change.changed_line_1based,
+                excerpt: format!("{} = {}", change.key_or_token, change.old_value),
+                is_historical_old_value: true,
+                transition_note: Some(format!(
+                    "{} changed from `{}` to `{}` in `{}` at line {}",
+                    change.key_or_token,
+                    change.old_value,
+                    change.new_value,
+                    change.rel_path,
+                    change.changed_line_1based
+                )),
+            });
+        }
+
+        hits.sort_by(|left, right| {
+            left.project_id
+                .cmp(&right.project_id)
+                .then_with(|| left.rel_path.cmp(&right.rel_path))
+                .then_with(|| left.line_number_1based.cmp(&right.line_number_1based))
+                .then_with(|| {
+                    left.is_historical_old_value
+                        .cmp(&right.is_historical_old_value)
+                })
+                .then_with(|| left.revision.cmp(&right.revision))
+                .then_with(|| left.excerpt.cmp(&right.excerpt))
+        });
+        hits.dedup();
+        hits
+    }
+
+    /// Find current sibling lines that still pair a transitioned key with its
+    /// old value.
+    ///
+    /// Every recorded `old_value -> new_value` transition is replayed against
+    /// the latest indexed files of its project (or all projects when
+    /// `project_id` is `None`). Each matching assignment line yields one
+    /// [`MissedUpdateAlert`] carrying the exact file, 1-based line, excerpt,
+    /// expected new value and the file that recorded the source change.
+    /// Alerts are sorted and deduplicated deterministically.
+    #[must_use]
+    pub fn find_missed_updates(&self, project_id: Option<&str>) -> Vec<MissedUpdateAlert> {
+        let mut alerts: Vec<MissedUpdateAlert> = Vec::new();
+        for change in &self.recorded_changes {
+            if project_id.is_some_and(|scope| change.project_id != scope) {
+                continue;
+            }
+            let Some(files) = self.indexed_files.get(&change.project_id) else {
+                continue;
+            };
+            for (rel_path, file) in files {
+                for (index, line) in file.lines.iter().enumerate() {
+                    let Some((key, value)) = parse_line_assignment(line) else {
+                        continue;
+                    };
+                    if key == change.key_or_token && value == change.old_value {
+                        alerts.push(MissedUpdateAlert {
+                            project_id: change.project_id.clone(),
+                            rel_path: rel_path.clone(),
+                            line_number_1based: index + 1,
+                            excerpt: line.trim().to_string(),
+                            expected_new_value: change.new_value.clone(),
+                            source_change_file: change.rel_path.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        alerts.sort_by(|left, right| {
+            left.project_id
+                .cmp(&right.project_id)
+                .then_with(|| left.rel_path.cmp(&right.rel_path))
+                .then_with(|| left.line_number_1based.cmp(&right.line_number_1based))
+                .then_with(|| left.source_change_file.cmp(&right.source_change_file))
+                .then_with(|| left.expected_new_value.cmp(&right.expected_new_value))
+                .then_with(|| left.excerpt.cmp(&right.excerpt))
+        });
+        alerts.dedup();
+        alerts
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 12: unified time-machine timeline and protection denominator
+// ---------------------------------------------------------------------------
+
+/// Kind of an entry on the unified time-machine timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimelineKind {
+    /// A manual anchor capturing a project tree as a real snapshot.
+    ManualAnchor,
+    /// An active automatic snapshot.
+    ActiveSnapshot,
+    /// A quarantine isolation receipt backed by a real journal.
+    QuarantineReceipt,
+}
+
+/// One entry on the unified time-machine timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedTimelineEntry {
+    /// Stable anchor/receipt identifier (also the snapshot blob file stem).
+    pub id: String,
+    /// Project identifier the entry belongs to.
+    pub project_id: String,
+    /// Human-readable project name.
+    pub project_name: String,
+    /// Entry kind.
+    pub kind: TimelineKind,
+    /// Human-readable label supplied by the caller.
+    pub label: String,
+    /// Creation time in Unix milliseconds.
+    pub created_unix_ms: u64,
+    /// Canonical covered object keys (`<project_id>::<rel_path>`).
+    pub covered_object_keys: Vec<String>,
+    /// Number of objects verified when the entry was captured/registered.
+    pub verified_object_count: usize,
+    /// Total captured or quarantined bytes.
+    pub total_bytes: u64,
+    /// Quarantine journal path for [`TimelineKind::QuarantineReceipt`] entries.
+    pub quarantine_journal_path: Option<PathBuf>,
+}
+
+/// Deduplicated protection coverage summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionDenominatorSummary {
+    /// Count of unique eligible objects covered by a complete anchor/snapshot.
+    pub protected_unique_objects: usize,
+    /// Count of unique eligible objects in the current scope.
+    pub eligible_unique_objects: usize,
+    /// Eligible object keys not covered by any complete anchor/snapshot.
+    pub gap_object_keys: Vec<String>,
+}
+
+/// Preview of restoring one checkpoint into a destination directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRestorePreview {
+    /// Checkpoint/anchor identifier previewed.
+    pub checkpoint_id: String,
+    /// Number of file entries captured by the checkpoint.
+    pub file_count: usize,
+    /// Bytes the restore engine reports as required at the destination.
+    pub required_bytes: u64,
+    /// Caller-supplied available disk bytes, when known.
+    pub available_disk_bytes: Option<u64>,
+    /// Whether the available disk space covers `required_bytes`.
+    pub disk_space_sufficient: Option<bool>,
+    /// Existing destination files sharing a relative path with the snapshot.
+    pub conflict_paths: Vec<String>,
+    /// Whether the complete checkpoint can restore into a fresh directory.
+    pub can_restore_to_new_dir: bool,
+}
+
+/// Schema tag written into compact anchor manifests.
+const ANCHOR_MANIFEST_SCHEMA: &str = "diff-sdk/anchor-manifest/1";
+
+/// Directory under `state_dir` holding the content-addressed history vault.
+const HISTORY_VAULT_DIR_NAME: &str = "history_vault";
+
+/// Compact anchor manifest stored at `anchors/<id>.json`.
+///
+/// File bytes are never embedded here: chunk bytes live under
+/// `<state_dir>/history_vault/chunks/` and the chunk layout lives in
+/// `<state_dir>/history_vault/manifests/<vault_snapshot_id>.manifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AnchorManifest {
+    /// Manifest schema identifier, always [`ANCHOR_MANIFEST_SCHEMA`].
+    schema: String,
+    /// Snapshot generation counter.
+    generation: u64,
+    /// Human-readable label supplied by the caller.
+    label: String,
+    /// Capture time in whole Unix seconds.
+    captured_unix_seconds: i64,
+    /// Whether the whole tree was captured without interruption.
+    complete: bool,
+    /// Identifier of the backing snapshot inside the history vault.
+    vault_snapshot_id: String,
+    /// Compact per-entry metadata, sorted by `path` byte order.
+    entries: Vec<AnchorManifestEntry>,
+}
+
+/// One entry of a compact anchor manifest; carries metadata only, never bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AnchorManifestEntry {
+    /// Slash-normalized path relative to the anchor root.
+    path: String,
+    /// Object kind.
+    kind: SnapshotEntryKind,
+    /// Size in bytes of the captured file.
+    size_bytes: u64,
+    /// Content revision of the captured file.
+    revision: Option<ContentRevision>,
+    /// Permission classification.
+    mode: EntryMode,
+    /// Raw POSIX mode bits when captured on Unix.
+    posix_mode_bits: Option<u32>,
+    /// Modification time in whole Unix seconds, when known.
+    modified_unix_seconds: Option<i64>,
+    /// Symlink target path for link entries; `None` for files.
+    link_target: Option<String>,
+}
+
+/// Anchor payload loaded from `anchors/<id>.json`, supporting both compact
+/// manifests and legacy full-blob [`TreeSnapshot`] files.
+enum LoadedAnchor {
+    /// Compact manifest backed by the history vault.
+    Compact(AnchorManifest),
+    /// Legacy snapshot with inline file bytes.
+    Legacy(TreeSnapshot),
+}
+
+/// Whether metadata describes a symlink, reparse point or cloud placeholder
+/// whose contents must never be read.
+fn is_link_or_placeholder(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes()
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_REPARSE_POINT)
+            != 0
+        {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.is_file() && meta.len() > 0 && meta.blocks() == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether metadata is a symlink or reparse point (destination safety check).
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x0000_0400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// POSIX permission bits captured for a regular file, when available.
+#[cfg(unix)]
+fn captured_posix_mode_bits(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    Some(meta.permissions().mode() & 0o777)
+}
+
+/// POSIX permission bits are unavailable on non-Unix platforms.
+#[cfg(not(unix))]
+fn captured_posix_mode_bits(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Join already-validated normal path segments onto `base`.
+fn join_compact_segments(base: &Path, segments: &[String]) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in segments {
+        path.push(segment);
+    }
+    path
+}
+
+/// Inspect existing components of every compact restore path without writing.
+fn preflight_compact_destination(
+    dest_root: &Path,
+    entry: &AnchorManifestEntry,
+    segments: &[String],
+) -> Result<(), String> {
+    if entry.kind == SnapshotEntryKind::Symlink {
+        return Err(format!(
+            "restore checkpoint entry `{}` is a symlink reference and cannot be restored",
+            entry.path
+        ));
+    }
+    let mut current = dest_root.to_path_buf();
+    for (index, segment) in segments.iter().enumerate() {
+        current.push(segment);
+        let is_last = index + 1 == segments.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "refusing to restore '{}' through symlink or reparse point '{}'",
+                        entry.path,
+                        current.display()
+                    ));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(format!(
+                        "restore path '{}' has non-directory ancestor '{}'",
+                        entry.path,
+                        current.display()
+                    ));
+                }
+                if is_last {
+                    match entry.kind {
+                        SnapshotEntryKind::File if meta.is_dir() => {
+                            return Err(format!(
+                                "cannot restore file '{}': destination '{}' is a directory",
+                                entry.path,
+                                current.display()
+                            ));
+                        }
+                        SnapshotEntryKind::Directory if !meta.is_dir() => {
+                            return Err(format!(
+                                "cannot restore directory '{}': destination '{}' is not a directory",
+                                entry.path,
+                                current.display()
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect restore path '{}': {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensure `dest_root` and every directory in `segments` exist as real
+/// directories, refusing to traverse or create through symlink/reparse points.
+fn ensure_compact_dir_chain(dest_root: &Path, segments: &[String]) -> Result<(), String> {
+    match fs::symlink_metadata(dest_root) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing to restore inside symlink or reparse target directory '{}'",
+                    dest_root.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "restore target '{}' is not a directory",
+                    dest_root.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest_root)
+                .map_err(|e| format!("cannot create {}: {e}", dest_root.display()))?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect restore target '{}': {error}",
+                dest_root.display()
+            ));
+        }
+    }
+    let mut current = dest_root.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing to restore through unsafe directory '{}'",
+                        current.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(create_error)
+                        if create_error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        let meta = fs::symlink_metadata(&current).map_err(|e| {
+                            format!("cannot inspect directory '{}': {e}", current.display())
+                        })?;
+                        if is_link_or_reparse(&meta) || !meta.is_dir() {
+                            return Err(format!(
+                                "refusing to restore through unsafe directory '{}'",
+                                current.display()
+                            ));
+                        }
+                    }
+                    Err(create_error) => {
+                        return Err(format!(
+                            "cannot create {}: {create_error}",
+                            current.display()
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect directory '{}': {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-check immediately before writing that the destination is not a symlink,
+/// reparse point or directory.
+fn ensure_compact_destination_regular(target: &Path, rel_path: &str) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing to write '{}' through symlink or reparse point '{}'",
+                    rel_path,
+                    target.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "cannot restore file '{}': destination '{}' is a directory",
+                    rel_path,
+                    target.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot inspect destination '{}': {error}",
+            target.display()
+        )),
+    }
+}
+
+/// Sibling temporary staging path for one streamed restore file.
+fn compact_stage_path(dest_path: &Path) -> PathBuf {
+    let name = dest_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "entry".to_string());
+    dest_path.with_file_name(format!(".{name}.diffspan_restore.tmp"))
+}
+
+/// Whether a compact manifest entry already matches the destination state.
+fn compact_entry_matches_observed(entry: &AnchorManifestEntry, observed: &TargetEntry) -> bool {
+    match entry.kind {
+        SnapshotEntryKind::File => entry.revision.is_some() && entry.revision == observed.revision,
+        SnapshotEntryKind::Directory => observed.is_dir,
+        SnapshotEntryKind::Symlink => {
+            observed.is_link
+                && observed.link_target.is_some()
+                && observed.link_target == entry.link_target
+        }
+    }
+}
+
+/// Whether the destination holds a newer edit than the compact manifest entry.
+fn compact_is_newer_edit(entry: &AnchorManifestEntry, observed: &TargetEntry) -> bool {
+    match (entry.modified_unix_seconds, observed.modified_unix_seconds) {
+        (Some(snap), Some(dest)) => dest > snap,
+        _ => false,
+    }
+}
+
+/// Unified timeline of manual anchors, active snapshots and quarantine
+/// receipts, backed by compact vault manifests and legacy [`TreeSnapshot`]
+/// blobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedTimeMachine {
+    /// State directory; not serialized into the metadata file itself.
+    #[serde(skip)]
+    state_dir: PathBuf,
+    /// Timeline entries in creation order.
+    #[serde(default)]
+    entries: Vec<UnifiedTimelineEntry>,
+    /// Monotonic sequence used to mint unique entry identifiers.
+    #[serde(default)]
+    next_sequence: u64,
+}
+
+impl UnifiedTimeMachine {
+    /// Load persisted timeline metadata from `<state_dir>/time_machine.json`,
+    /// or an empty timeline when the file is missing or unreadable.
+    #[must_use]
+    pub fn load_or_default(state_dir: &Path) -> Self {
+        let path = state_dir.join(TIME_MACHINE_FILE_NAME);
+        let mut timeline: Self = read_json_or_default(&path);
+        timeline.state_dir = state_dir.to_path_buf();
+        timeline.next_sequence = timeline
+            .next_sequence
+            .max(u64::try_from(timeline.entries.len()).unwrap_or(u64::MAX))
+            .max(1);
+        timeline
+    }
+
+    /// Persist timeline metadata atomically to `<state_dir>/time_machine.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `state_dir` is not configured or the write or
+    /// rename fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("time machine state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(TIME_MACHINE_FILE_NAME), self)
+    }
+
+    /// All timeline entries in creation order.
+    #[must_use]
+    pub fn entries(&self) -> &[UnifiedTimelineEntry] {
+        &self.entries
+    }
+
+    /// Filesystem path of one snapshot blob under `anchors/<id>.json`.
+    fn snapshot_path(&self, checkpoint_id: &str) -> Result<PathBuf, String> {
+        validate_anchor_id(checkpoint_id)?;
+        Ok(self
+            .state_dir
+            .join(ANCHORS_DIR_NAME)
+            .join(format!("{checkpoint_id}.json")))
+    }
+
+    /// Filesystem path of the history vault under `state_dir`.
+    fn vault_path(&self) -> PathBuf {
+        self.state_dir.join(HISTORY_VAULT_DIR_NAME)
+    }
+
+    /// Load one persisted anchor payload, accepting both compact manifests and
+    /// legacy [`TreeSnapshot`] blobs.
+    fn load_anchor(&self, checkpoint_id: &str) -> Result<LoadedAnchor, String> {
+        let path = self.snapshot_path(checkpoint_id)?;
+        let raw = fs::read_to_string(&path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("decode {}: {error}", path.display()))?;
+        let is_compact = value.get("schema").and_then(serde_json::Value::as_str)
+            == Some(ANCHOR_MANIFEST_SCHEMA)
+            || value.get("vault_snapshot_id").is_some();
+        if is_compact {
+            let manifest: AnchorManifest = serde_json::from_value(value)
+                .map_err(|error| format!("decode {}: {error}", path.display()))?;
+            Ok(LoadedAnchor::Compact(manifest))
+        } else {
+            let snapshot: TreeSnapshot = serde_json::from_value(value)
+                .map_err(|error| format!("decode {}: {error}", path.display()))?;
+            Ok(LoadedAnchor::Legacy(snapshot))
+        }
+    }
+
+    /// Mint the next unique identifier for a kind prefix.
+    fn mint_id(&mut self, prefix: &str, now_unix_ms: u64) -> String {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        format!("{prefix}-{now_unix_ms}-{sequence}")
+    }
+
+    /// Capture every readable regular file under `root` as a manual anchor.
+    ///
+    /// Files are streamed into the content-addressed [`HistoryVault`] under
+    /// `<state_dir>/history_vault` (bounded memory, never `fs::read`), and a
+    /// compact [`AnchorManifest`] recording only metadata is written atomically
+    /// to `<state_dir>/anchors/<id>.json`. A [`TimelineKind::ManualAnchor`]
+    /// entry covering canonical keys `<project_id>::<rel_path>` is appended and
+    /// persisted. The walk prunes `.git`, `node_modules` and `target`
+    /// directories, symlinks and cloud placeholder files; unreadable entries
+    /// yield an error; `root` must be a directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `root` is not a directory, the walk fails, a file
+    /// cannot be streamed into the vault, or manifest/metadata persistence
+    /// fails.
+    pub fn create_manual_anchor(
+        &mut self,
+        project_id: &str,
+        project_name: &str,
+        label: &str,
+        root: &Path,
+        now_unix_ms: u64,
+    ) -> Result<UnifiedTimelineEntry, String> {
+        if !root.is_dir() {
+            return Err(format!("anchor root {} is not a directory", root.display()));
+        }
+        let mut walker = ignore::WalkBuilder::new(root);
+        walker
+            .follow_links(false)
+            .standard_filters(false)
+            .hidden(false)
+            .parents(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .threads(1)
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let Some(file_type) = entry.file_type() else {
+                    return false;
+                };
+                if file_type.is_symlink() {
+                    return false;
+                }
+                if file_type.is_dir() {
+                    if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
+                        if matches!(name, ".git" | "node_modules" | "target") {
+                            return false;
+                        }
+                    }
+                }
+                match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => !is_link_or_placeholder(&meta),
+                    Err(_) => false,
+                }
+            });
+        let mut discovered: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+        for item in walker.build() {
+            let item = item.map_err(|error| format!("walk {}: {error}", root.display()))?;
+            if item.depth() == 0 {
+                continue;
+            }
+            let path = item.path().to_path_buf();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_link_or_placeholder(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_path = canonical_rel_string(relative);
+            if rel_path.is_empty() {
+                continue;
+            }
+            discovered.push((rel_path, path, meta));
+        }
+        discovered.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let vault = HistoryVault::open(self.vault_path(), CHUNK_SIZE_DEFAULT)?;
+        let id = self.mint_id("anchor", now_unix_ms);
+        let generation = self.next_sequence;
+        let captured_unix_seconds = i64::try_from(now_unix_ms / 1_000).unwrap_or(i64::MAX);
+        let epoch_secs = u64::try_from(captured_unix_seconds.max(0)).unwrap_or(0);
+
+        let mut vault_entries: Vec<SnapshotFileEntry> = Vec::with_capacity(discovered.len());
+        let mut manifest_entries: Vec<AnchorManifestEntry> = Vec::with_capacity(discovered.len());
+        let mut covered_object_keys: Vec<String> = Vec::with_capacity(discovered.len());
+        let mut total_bytes: u64 = 0;
+        for (rel_path, path, meta) in discovered {
+            let readonly = meta.permissions().readonly();
+            let vault_entry = vault.ingest_regular_file_streaming(&rel_path, &path, readonly)?;
+            let mode = if readonly {
+                EntryMode::ReadOnly
+            } else {
+                EntryMode::ReadWrite
+            };
+            let posix_mode_bits = captured_posix_mode_bits(&meta);
+            let modified_unix_seconds = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX));
+            let size_bytes = vault_entry.byte_len;
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            covered_object_keys.push(format!("{project_id}::{rel_path}"));
+            manifest_entries.push(AnchorManifestEntry {
+                path: rel_path.clone(),
+                kind: SnapshotEntryKind::File,
+                size_bytes,
+                revision: vault_entry.content_revision.clone(),
+                mode,
+                posix_mode_bits,
+                modified_unix_seconds,
+                link_target: None,
+            });
+            vault_entries.push(vault_entry);
+        }
+        covered_object_keys.sort();
+        covered_object_keys.dedup();
+        let verified_object_count = manifest_entries.len();
+        vault.save_entries_snapshot(&id, epoch_secs, vault_entries, true)?;
+        let manifest = AnchorManifest {
+            schema: ANCHOR_MANIFEST_SCHEMA.to_string(),
+            generation,
+            label: label.to_string(),
+            captured_unix_seconds,
+            complete: true,
+            vault_snapshot_id: id.clone(),
+            entries: manifest_entries,
+        };
+        let blob_path = self.snapshot_path(&id)?;
+        atomic_write_json(&blob_path, &manifest)?;
+        let timeline_entry = UnifiedTimelineEntry {
+            id,
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            kind: TimelineKind::ManualAnchor,
+            label: label.to_string(),
+            created_unix_ms: now_unix_ms,
+            covered_object_keys,
+            verified_object_count,
+            total_bytes,
+            quarantine_journal_path: None,
+        };
+        self.entries.push(timeline_entry.clone());
+        self.save_atomic()?;
+        Ok(timeline_entry)
+    }
+
+    /// Attach a real quarantine isolation receipt to the same timeline.
+    ///
+    /// `objects` are canonicalized to `<project_id>::<object>` when they do
+    /// not already carry the canonical prefix. Receipts never count toward
+    /// [`Self::protection_summary`] protection coverage. The metadata file is
+    /// persisted after the entry is appended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_quarantine_receipt(
+        &mut self,
+        project_id: &str,
+        project_name: &str,
+        label: &str,
+        objects: Vec<String>,
+        total_bytes: u64,
+        journal_path: PathBuf,
+        now_unix_ms: u64,
+    ) -> UnifiedTimelineEntry {
+        let covered_object_keys: Vec<String> = objects
+            .into_iter()
+            .map(|object| {
+                if object.contains("::") {
+                    object
+                } else {
+                    format!("{project_id}::{object}")
+                }
+            })
+            .collect();
+        let id = self.mint_id("quarantine", now_unix_ms);
+        let verified_object_count = covered_object_keys.len();
+        let entry = UnifiedTimelineEntry {
+            id,
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            kind: TimelineKind::QuarantineReceipt,
+            label: label.to_string(),
+            created_unix_ms: now_unix_ms,
+            verified_object_count,
+            covered_object_keys,
+            total_bytes,
+            quarantine_journal_path: Some(journal_path),
+        };
+        self.entries.push(entry.clone());
+        let _ = self.save_atomic();
+        entry
+    }
+
+    /// Compute the deduplicated protection denominator.
+    ///
+    /// `current_eligible_objects` is deduplicated into a `BTreeSet`. A
+    /// canonical object key is protected when ANY complete non-quarantine
+    /// anchor/snapshot on the timeline covers it; coverage is never summed per
+    /// snapshot, so ten snapshots of three files still report `3/3` (and
+    /// `3/4` with one unanchored file in `gap_object_keys`).
+    #[must_use]
+    pub fn protection_summary(
+        &self,
+        current_eligible_objects: &[String],
+    ) -> ProtectionDenominatorSummary {
+        let eligible: BTreeSet<String> = current_eligible_objects.iter().cloned().collect();
+        let mut covered_by_complete_anchors: BTreeSet<String> = BTreeSet::new();
+        for entry in &self.entries {
+            if entry.kind == TimelineKind::QuarantineReceipt {
+                continue;
+            }
+            let complete = match self.load_anchor(&entry.id) {
+                Ok(LoadedAnchor::Compact(manifest)) => manifest.complete,
+                Ok(LoadedAnchor::Legacy(snapshot)) => snapshot.complete,
+                Err(_) => false,
+            };
+            if complete {
+                covered_by_complete_anchors.extend(entry.covered_object_keys.iter().cloned());
+            }
+        }
+        let mut gap_object_keys: Vec<String> = Vec::new();
+        let mut protected_unique_objects = 0usize;
+        for key in &eligible {
+            if covered_by_complete_anchors.contains(key) {
+                protected_unique_objects += 1;
+            } else {
+                gap_object_keys.push(key.clone());
+            }
+        }
+        ProtectionDenominatorSummary {
+            protected_unique_objects,
+            eligible_unique_objects: eligible.len(),
+            gap_object_keys,
+        }
+    }
+
+    /// Preview restoring `checkpoint_id` into `dest_root` without writing.
+    ///
+    /// Compact manifests compare metadata only (zero file bytes loaded);
+    /// legacy [`TreeSnapshot`] blobs build a real [`TargetState`] and run
+    /// [`crate::tree_restore_engine::preview_restore`] in full-tree scope.
+    /// Existing destination files sharing a relative path are reported as
+    /// `conflict_paths`, including newer-edit overwrite blocks. Disk
+    /// sufficiency is computed only when `available_disk_bytes` is supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint id is invalid or missing, its
+    /// anchor payload cannot be decoded, or the snapshot is incomplete.
+    pub fn preview_checkpoint_restore(
+        &self,
+        checkpoint_id: &str,
+        dest_root: &Path,
+        available_disk_bytes: Option<u64>,
+    ) -> Result<CheckpointRestorePreview, String> {
+        match self.load_anchor(checkpoint_id)? {
+            LoadedAnchor::Compact(manifest) => self.preview_compact_manifest(
+                checkpoint_id,
+                &manifest,
+                dest_root,
+                available_disk_bytes,
+            ),
+            LoadedAnchor::Legacy(snapshot) => {
+                let target = if dest_root.exists() {
+                    destination_state(dest_root)
+                } else {
+                    TargetState {
+                        root: dest_root.to_path_buf(),
+                        entries: Vec::new(),
+                    }
+                };
+                let report = match preview_restore(
+                    &snapshot,
+                    &target,
+                    &RestoreScope::FullTree,
+                    &RestoreAuthorization::default(),
+                ) {
+                    Ok(report) => Some(report),
+                    Err(PreviewError::EmptyScope) => None,
+                    Err(PreviewError::IncompleteSnapshot) => {
+                        return Err(format!(
+                            "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+                        ));
+                    }
+                };
+                let snapshot_file_paths: BTreeSet<String> = snapshot
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == SnapshotEntryKind::File)
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                let mut conflict_paths: BTreeSet<String> = target
+                    .entries
+                    .iter()
+                    .filter(|observed| {
+                        !observed.is_dir && snapshot_file_paths.contains(&observed.path)
+                    })
+                    .map(|observed| observed.path.clone())
+                    .collect();
+                if let Some(report) = &report {
+                    for block in &report.overwrite_blocks {
+                        conflict_paths.insert(block.path.clone());
+                    }
+                }
+                let required_bytes = report.as_ref().map_or(0, |report| report.required_bytes);
+                let disk_space_sufficient =
+                    available_disk_bytes.map(|available| available >= required_bytes);
+                Ok(CheckpointRestorePreview {
+                    checkpoint_id: checkpoint_id.to_string(),
+                    file_count: snapshot_file_paths.len(),
+                    required_bytes,
+                    available_disk_bytes,
+                    disk_space_sufficient,
+                    conflict_paths: conflict_paths.into_iter().collect(),
+                    can_restore_to_new_dir: snapshot.complete && !snapshot.entries.is_empty(),
+                })
+            }
+        }
+    }
+
+    /// Metadata-only preview for a compact [`AnchorManifest`].
+    fn preview_compact_manifest(
+        &self,
+        checkpoint_id: &str,
+        manifest: &AnchorManifest,
+        dest_root: &Path,
+        available_disk_bytes: Option<u64>,
+    ) -> Result<CheckpointRestorePreview, String> {
+        if !manifest.complete {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+            ));
+        }
+        let target = if dest_root.exists() {
+            destination_state(dest_root)
+        } else {
+            TargetState {
+                root: dest_root.to_path_buf(),
+                entries: Vec::new(),
+            }
+        };
+        let target_by_path: BTreeMap<&str, &TargetEntry> = target
+            .entries
+            .iter()
+            .map(|observed| (observed.path.as_str(), observed))
+            .collect();
+        let snapshot_file_paths: BTreeSet<String> = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == SnapshotEntryKind::File)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let mut required_bytes: u64 = 0;
+        let mut overwrite_block_paths: BTreeSet<String> = BTreeSet::new();
+        for entry in &manifest.entries {
+            if entry.kind == SnapshotEntryKind::File && entry.revision.is_none() {
+                // Missing original: excluded from executable bytes, mirroring
+                // `preview_restore`.
+                continue;
+            }
+            match target_by_path.get(entry.path.as_str()) {
+                None => {
+                    if entry.kind == SnapshotEntryKind::File {
+                        required_bytes = required_bytes.saturating_add(entry.size_bytes);
+                    }
+                }
+                Some(observed) => {
+                    if compact_entry_matches_observed(entry, observed) {
+                        continue;
+                    }
+                    if compact_is_newer_edit(entry, observed) {
+                        overwrite_block_paths.insert(entry.path.clone());
+                        continue;
+                    }
+                    if entry.kind == SnapshotEntryKind::File {
+                        required_bytes = required_bytes.saturating_add(entry.size_bytes);
+                    }
+                }
+            }
+        }
+        let mut conflict_paths: BTreeSet<String> = target
+            .entries
+            .iter()
+            .filter(|observed| !observed.is_dir && snapshot_file_paths.contains(&observed.path))
+            .map(|observed| observed.path.clone())
+            .collect();
+        conflict_paths.extend(overwrite_block_paths);
+        let disk_space_sufficient =
+            available_disk_bytes.map(|available| available >= required_bytes);
+        Ok(CheckpointRestorePreview {
+            checkpoint_id: checkpoint_id.to_string(),
+            file_count: snapshot_file_paths.len(),
+            required_bytes,
+            available_disk_bytes,
+            disk_space_sufficient,
+            conflict_paths: conflict_paths.into_iter().collect(),
+            can_restore_to_new_dir: manifest.complete && !manifest.entries.is_empty(),
+        })
+    }
+
+    /// Execute a restore of `checkpoint_id` into `dest_root`.
+    ///
+    /// Compact manifests stream each verified vault file chunk-by-chunk into a
+    /// sibling `.tmp` staging file, atomically rename it into place, and then
+    /// re-read the destination with [`ContentRevision::of_reader`] to verify
+    /// exact digest and byte length. Legacy [`TreeSnapshot`] blobs delegate to
+    /// [`crate::tree_restore_engine::execute_staged_restore`] plus a bytewise
+    /// readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint snapshot is missing/corrupt or
+    /// incomplete, the vault snapshot is not restorable, a path/symlink safety
+    /// check fails, a chunk fails verification, a write fails, completion is
+    /// not verified, or final readback differs.
+    pub fn restore_checkpoint_to_dir(
+        &self,
+        checkpoint_id: &str,
+        dest_root: &Path,
+    ) -> Result<RestoreOutcome, String> {
+        match self.load_anchor(checkpoint_id)? {
+            LoadedAnchor::Compact(manifest) => {
+                self.restore_compact_anchor(checkpoint_id, &manifest, dest_root)
+            }
+            LoadedAnchor::Legacy(snapshot) => {
+                validate_anchor_id(checkpoint_id)?;
+                let checkpoint_dir = self
+                    .state_dir
+                    .join(RESTORE_CHECKPOINTS_DIR_NAME)
+                    .join(checkpoint_id);
+                let outcome = execute_staged_restore(
+                    &snapshot,
+                    dest_root,
+                    &checkpoint_dir,
+                    &RestoreScope::FullTree,
+                    &RestoreAuthorization::default(),
+                    &FaultInjection::default(),
+                )
+                .map_err(|error| format!("restore checkpoint `{checkpoint_id}` failed: {error}"))?;
+                if !outcome.verified_complete {
+                    return Err(format!(
+                        "restore checkpoint `{checkpoint_id}` did not verify complete"
+                    ));
+                }
+                for entry in &snapshot.entries {
+                    if entry.kind != SnapshotEntryKind::File {
+                        continue;
+                    }
+                    let Some(expected) = entry.content.as_deref() else {
+                        continue;
+                    };
+                    let path = dest_root.join(&entry.path);
+                    let actual = fs::read(&path).map_err(|error| {
+                        format!("bytewise readback {}: {error}", path.display())
+                    })?;
+                    if actual != expected {
+                        return Err(format!(
+                            "bytewise readback mismatch at `{}` after restore",
+                            entry.path
+                        ));
+                    }
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Streaming restore for a compact [`AnchorManifest`].
+    fn restore_compact_anchor(
+        &self,
+        checkpoint_id: &str,
+        manifest: &AnchorManifest,
+        dest_root: &Path,
+    ) -> Result<RestoreOutcome, String> {
+        validate_anchor_id(checkpoint_id)?;
+        if !manifest.complete {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+            ));
+        }
+        if manifest.entries.is_empty() {
+            return Err(format!(
+                "restore checkpoint `{checkpoint_id}` failed: scope matches no snapshot entries"
+            ));
+        }
+        let checkpoint_dir = self
+            .state_dir
+            .join(RESTORE_CHECKPOINTS_DIR_NAME)
+            .join(checkpoint_id);
+        let vault = HistoryVault::open(self.vault_path(), CHUNK_SIZE_DEFAULT)?;
+        let point = vault.load_restore_point(&manifest.vault_snapshot_id)?;
+        if !vault.is_restorable(&manifest.vault_snapshot_id)? {
+            return Err(format!(
+                "restore checkpoint `{checkpoint_id}` snapshot is not restorable \
+                 (incomplete, revoked, or missing/corrupted chunks)"
+            ));
+        }
+        let vault_by_path: BTreeMap<&str, &SnapshotFileEntry> = point
+            .entries
+            .iter()
+            .map(|entry| (entry.rel_path.as_str(), entry))
+            .collect();
+
+        // Phase zero: validate every relative path and pre-check existing
+        // destination components/symlinks before writing anything.
+        let mut path_segments: Vec<Vec<String>> = Vec::with_capacity(manifest.entries.len());
+        for entry in &manifest.entries {
+            let segments = validate_compact_rel_path(&entry.path)?;
+            path_segments.push(segments);
+        }
+        for (entry, segments) in manifest.entries.iter().zip(&path_segments) {
+            preflight_compact_destination(dest_root, entry, segments)?;
+        }
+
+        // Phase one: stream each regular file into a sibling staging file,
+        // verify via destination readback and atomically rename into place.
+        let mut verified_entries: Vec<String> = Vec::with_capacity(manifest.entries.len());
+        for (entry, segments) in manifest.entries.iter().zip(&path_segments) {
+            match entry.kind {
+                SnapshotEntryKind::Directory => {
+                    ensure_compact_dir_chain(dest_root, segments)?;
+                    verified_entries.push(entry.path.clone());
+                }
+                SnapshotEntryKind::Symlink => {
+                    return Err(format!(
+                        "restore checkpoint entry `{}` is a symlink reference and cannot be restored",
+                        entry.path
+                    ));
+                }
+                SnapshotEntryKind::File => {
+                    let Some(vault_entry) = vault_by_path.get(entry.path.as_str()).copied() else {
+                        return Err(format!(
+                            "restore checkpoint `{checkpoint_id}` entry `{}` is missing from vault snapshot `{}`",
+                            entry.path, manifest.vault_snapshot_id
+                        ));
+                    };
+                    if vault_entry.kind != StoredEntryKind::RegularFile {
+                        return Err(format!(
+                            "restore checkpoint `{checkpoint_id}` entry `{}` is not a regular file \
+                             in the vault manifest",
+                            entry.path
+                        ));
+                    }
+                    if vault_entry.byte_len != entry.size_bytes
+                        || vault_entry.content_revision != entry.revision
+                    {
+                        return Err(format!(
+                            "restore checkpoint `{checkpoint_id}` entry `{}` metadata disagrees \
+                             with vault snapshot `{}`",
+                            entry.path, manifest.vault_snapshot_id
+                        ));
+                    }
+                    let parent_segments = &segments[..segments.len().saturating_sub(1)];
+                    ensure_compact_dir_chain(dest_root, parent_segments)?;
+                    let dest_path = join_compact_segments(dest_root, segments);
+                    ensure_compact_destination_regular(&dest_path, &entry.path)?;
+                    let stage_path = compact_stage_path(&dest_path);
+                    let _ = fs::remove_file(&stage_path);
+                    {
+                        let mut stage_file = fs::File::create(&stage_path).map_err(|error| {
+                            format!("create staging file {}: {error}", stage_path.display())
+                        })?;
+                        if let Err(error) =
+                            vault.stream_entry_chunks_to_writer(vault_entry, &mut stage_file)
+                        {
+                            drop(stage_file);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(format!(
+                                "restore checkpoint `{checkpoint_id}` entry `{}` failed: {error}",
+                                entry.path
+                            ));
+                        }
+                        if let Err(error) = stage_file.flush() {
+                            drop(stage_file);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(format!(
+                                "flush staging file {}: {error}",
+                                stage_path.display()
+                            ));
+                        }
+                    }
+                    if entry.mode == EntryMode::ReadOnly || vault_entry.readonly {
+                        let mut permissions = fs::metadata(&stage_path)
+                            .map_err(|error| {
+                                format!("stat staging {}: {error}", stage_path.display())
+                            })?
+                            .permissions();
+                        permissions.set_readonly(true);
+                        fs::set_permissions(&stage_path, permissions).map_err(|error| {
+                            let _ = fs::remove_file(&stage_path);
+                            format!("set readonly on staging {}: {error}", stage_path.display())
+                        })?;
+                    }
+                    // Clear a readonly destination attribute so the atomic
+                    // replace can succeed on Windows.
+                    if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+                        if !is_link_or_reparse(&meta) && meta.permissions().readonly() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mut permissions = meta.permissions();
+                                permissions.set_mode(permissions.mode() | 0o200);
+                                let _ = fs::set_permissions(&dest_path, permissions);
+                            }
+                            #[cfg(windows)]
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            {
+                                let mut permissions = meta.permissions();
+                                permissions.set_readonly(false);
+                                let _ = fs::set_permissions(&dest_path, permissions);
+                            }
+                        }
+                    }
+                    fs::rename(&stage_path, &dest_path).map_err(|error| {
+                        let _ = fs::remove_file(&stage_path);
+                        format!(
+                            "rename {} -> {}: {error}",
+                            stage_path.display(),
+                            dest_path.display()
+                        )
+                    })?;
+                    let verify_reader = fs::File::open(&dest_path).map_err(|error| {
+                        format!("readback open {}: {error}", dest_path.display())
+                    })?;
+                    let actual_revision = ContentRevision::of_reader(verify_reader)
+                        .map_err(|error| format!("readback {}: {error}", dest_path.display()))?;
+                    let actual_len = fs::metadata(&dest_path)
+                        .map_err(|error| format!("stat {}: {error}", dest_path.display()))?
+                        .len();
+                    if actual_len != entry.size_bytes {
+                        return Err(format!(
+                            "readback length mismatch at `{}`: expected {} bytes, got {actual_len}",
+                            entry.path, entry.size_bytes
+                        ));
+                    }
+                    if let Some(expected) = &entry.revision {
+                        if &actual_revision != expected {
+                            return Err(format!(
+                                "readback revision mismatch at `{}`: expected {}, got {}",
+                                entry.path, expected.0, actual_revision.0
+                            ));
+                        }
+                    }
+                    verified_entries.push(entry.path.clone());
+                }
+            }
+        }
+
+        Ok(RestoreOutcome {
+            schema_version: RESTORE_SCHEMA_VERSION.to_string(),
+            snapshot_generation: manifest.generation,
+            verified_complete: true,
+            verified_entries,
+            skipped_already_present: Vec::new(),
+            missing_originals: Vec::new(),
+            degraded_links: Vec::new(),
+            destination_root: dest_root.to_path_buf(),
+            checkpoint_dir,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 13: cross-module task registry and persisted alert hub
+// ---------------------------------------------------------------------------
+
+/// Kind of a cross-module workbench task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskKind {
+    /// A space scan task.
+    SpaceScan,
+    /// A duplicate verification task.
+    DuplicateVerify,
+    /// A format comparison task.
+    FormatCompare,
+    /// An anchor capture task.
+    AnchorCapture,
+}
+
+/// Lifecycle status of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskStatus {
+    /// Queued and waiting to start.
+    Queued,
+    /// Currently running.
+    Running,
+    /// Paused with an optional resume cursor.
+    Paused,
+    /// Completed.
+    Completed,
+    /// Cancelled.
+    Cancelled,
+    /// Failed.
+    Failed,
+}
+
+/// One persisted cross-module task entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEntry {
+    /// Stable task identifier.
+    pub task_id: String,
+    /// Task kind.
+    pub kind: TaskKind,
+    /// Human-readable title.
+    pub title: String,
+    /// Human-readable detail.
+    pub detail: String,
+    /// Current lifecycle status.
+    pub status: TaskStatus,
+    /// Completed work units.
+    pub completed_units: u64,
+    /// Total work units when the true denominator is known.
+    pub total_units: Option<u64>,
+    /// Opaque resume cursor captured when paused.
+    pub resume_cursor: Option<String>,
+    /// Last update time in Unix milliseconds.
+    pub updated_unix_ms: u64,
+}
+
+impl TaskEntry {
+    /// Exact progress percentage, or `None` when the denominator is unknown or
+    /// zero.
+    ///
+    /// Progress is never fabricated from a pagination page index: if
+    /// `total_units` is `None` or `0`, this returns `None`. Otherwise it
+    /// returns `((completed_units.min(total) * 100) / total)` clamped to `u8`.
+    #[must_use]
+    pub fn progress_percent(&self) -> Option<u8> {
+        let total = self.total_units?;
+        if total == 0 {
+            return None;
+        }
+        let clamped = self.completed_units.min(total) as u128;
+        Some(((clamped * 100) / u128::from(total)) as u8)
+    }
+}
+
+/// Persisted cross-module task registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedTaskRegistry {
+    /// State directory; not serialized into the registry file itself.
+    #[serde(skip)]
+    state_dir: PathBuf,
+    /// Tasks keyed by task id.
+    #[serde(default)]
+    tasks: BTreeMap<String, TaskEntry>,
+}
+
+impl UnifiedTaskRegistry {
+    /// Load the persisted registry from `<state_dir>/task_registry.json`, or an
+    /// empty registry when missing or unreadable.
+    #[must_use]
+    pub fn load_or_default(state_dir: &Path) -> Self {
+        let path = state_dir.join(TASK_REGISTRY_FILE_NAME);
+        let mut registry: Self = read_json_or_default(&path);
+        registry.state_dir = state_dir.to_path_buf();
+        registry
+    }
+
+    /// Persist the registry atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `state_dir` is not configured or writing fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("task registry state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(TASK_REGISTRY_FILE_NAME), self)
+    }
+
+    /// Start a task or update an existing task's fields and progress.
+    ///
+    /// The task moves to [`TaskStatus::Running`]. Any previously captured
+    /// `resume_cursor` is preserved so an interrupted pause sequence is not
+    /// lost by an ordinary progress update.
+    pub fn start_or_update_task(
+        &mut self,
+        task_id: &str,
+        kind: TaskKind,
+        title: &str,
+        detail: &str,
+        completed_units: u64,
+        total_units: Option<u64>,
+    ) -> TaskEntry {
+        let resume_cursor = self
+            .tasks
+            .get(task_id)
+            .and_then(|entry| entry.resume_cursor.clone());
+        let entry = TaskEntry {
+            task_id: task_id.to_string(),
+            kind,
+            title: title.to_string(),
+            detail: detail.to_string(),
+            status: TaskStatus::Running,
+            completed_units,
+            total_units,
+            resume_cursor,
+            updated_unix_ms: now_unix_ms(),
+        };
+        self.tasks.insert(task_id.to_string(), entry.clone());
+        let _ = self.save_atomic();
+        entry
+    }
+
+    /// Pause `task_id` and store its resume cursor.
+    ///
+    /// Returns the updated entry, or `None` when the task is unknown.
+    pub fn pause_task(&mut self, task_id: &str, cursor: impl Into<String>) -> Option<TaskEntry> {
+        let cursor = cursor.into();
+        let updated = {
+            let entry = self.tasks.get_mut(task_id)?;
+            entry.status = TaskStatus::Paused;
+            entry.resume_cursor = Some(cursor);
+            entry.updated_unix_ms = now_unix_ms();
+            entry.clone()
+        };
+        let _ = self.save_atomic();
+        Some(updated)
+    }
+
+    /// Resume the most recently updated paused task.
+    ///
+    /// The resumed task moves to [`TaskStatus::Running`] and keeps its
+    /// `resume_cursor` so the caller can continue from the stored cursor. The
+    /// updated state is persisted.
+    pub fn resume_last_paused(&mut self) -> Option<TaskEntry> {
+        let task_id = self
+            .tasks
+            .values()
+            .filter(|entry| entry.status == TaskStatus::Paused)
+            .max_by(|left, right| {
+                left.updated_unix_ms
+                    .cmp(&right.updated_unix_ms)
+                    .then_with(|| left.task_id.cmp(&right.task_id))
+            })?
+            .task_id
+            .clone();
+        let updated = {
+            let entry = self.tasks.get_mut(&task_id)?;
+            entry.status = TaskStatus::Running;
+            entry.updated_unix_ms = now_unix_ms();
+            entry.clone()
+        };
+        let _ = self.save_atomic();
+        Some(updated)
+    }
+
+    /// Set an arbitrary lifecycle status on a known task.
+    pub fn set_task_status(&mut self, task_id: &str, status: TaskStatus) -> Option<TaskEntry> {
+        let updated = {
+            let entry = self.tasks.get_mut(task_id)?;
+            entry.status = status;
+            entry.updated_unix_ms = now_unix_ms();
+            entry.clone()
+        };
+        let _ = self.save_atomic();
+        Some(updated)
+    }
+
+    /// Mark `task_id` completed and persist.
+    pub fn complete_task(&mut self, task_id: &str) -> Option<TaskEntry> {
+        self.set_task_status(task_id, TaskStatus::Completed)
+    }
+
+    /// Cancel `task_id` and persist.
+    pub fn cancel_task(&mut self, task_id: &str) -> Option<TaskEntry> {
+        self.set_task_status(task_id, TaskStatus::Cancelled)
+    }
+
+    /// Look up one task by id.
+    #[must_use]
+    pub fn task(&self, task_id: &str) -> Option<&TaskEntry> {
+        self.tasks.get(task_id)
+    }
+
+    /// Every task in deterministic task-id order.
+    #[must_use]
+    pub fn tasks(&self) -> Vec<TaskEntry> {
+        self.tasks.values().cloned().collect()
+    }
+}
+
+/// Lifecycle state of a persisted alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlertState {
+    /// Live and visible.
+    Active,
+    /// Acknowledged by the user.
+    Acknowledged,
+    /// Snoozed until later.
+    Snoozed,
+    /// Silenced (hidden) by the user.
+    Silenced,
+    /// Closed because the underlying issue was fixed.
+    ClosedFixed,
+}
+
+/// One persisted, deduplicated alert record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRecord {
+    /// Stable deterministic alert identifier.
+    pub alert_id: String,
+    /// Deduplication key.
+    pub key: String,
+    /// Project the alert belongs to.
+    pub project_id: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Human-readable detail.
+    pub detail: String,
+    /// Relative path of the affected file.
+    pub file_path: String,
+    /// 1-based line number of the affected assignment.
+    pub line_1based: usize,
+    /// Current lifecycle state.
+    pub state: AlertState,
+    /// Last update time in Unix milliseconds.
+    pub updated_unix_ms: u64,
+}
+
+/// Deterministic alert id derived from its deduplication key.
+fn alert_id_for_key(key: &str) -> String {
+    let digest = ContentRevision::of_bytes(key.as_bytes());
+    format!("alert-{}", digest.as_str().trim_start_matches("blake3:"))
+}
+
+/// Persisted deduplicated alert hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAlertHub {
+    /// State directory; not serialized into the store file itself.
+    #[serde(skip)]
+    state_dir: PathBuf,
+    /// Alerts keyed by deterministic alert id.
+    #[serde(default)]
+    alerts: BTreeMap<String, AlertRecord>,
+}
+
+impl PersistedAlertHub {
+    /// Load persisted alerts from `<state_dir>/alerts_store.json`, or an empty
+    /// hub when missing or unreadable.
+    #[must_use]
+    pub fn load_or_default(state_dir: &Path) -> Self {
+        let path = state_dir.join(ALERTS_STORE_FILE_NAME);
+        let mut hub: Self = read_json_or_default(&path);
+        hub.state_dir = state_dir.to_path_buf();
+        hub
+    }
+
+    /// Persist the alert store atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `state_dir` is not configured or writing fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("alert hub state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(ALERTS_STORE_FILE_NAME), self)
+    }
+
+    /// Remove every alert belonging to `project_id`, saving atomically when any
+    /// alert was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when alerts were removed and the atomic save fails.
+    pub fn remove_project(&mut self, project_id: &str) -> Result<usize, String> {
+        let before = self.alerts.len();
+        self.alerts.retain(|_, alert| alert.project_id != project_id);
+        let removed = before - self.alerts.len();
+        if removed > 0 {
+            self.save_atomic()?;
+        }
+        Ok(removed)
+    }
+
+    /// Insert or refresh alerts derived from [`MissedUpdateAlert`]s.
+    ///
+    /// Alerts are deduplicated by their stable key (project, file, line,
+    /// source change file, expected new value). Re-upserting an existing alert
+    /// refreshes its text/timestamp while preserving its lifecycle state (for
+    /// example, a `Silenced` alert stays silenced). New alerts start
+    /// [`AlertState::Active`]. The store is persisted after the batch.
+    pub fn upsert_missed_update_alerts(
+        &mut self,
+        alerts: &[MissedUpdateAlert],
+    ) -> Vec<AlertRecord> {
+        let now = now_unix_ms();
+        let mut upserted = Vec::with_capacity(alerts.len());
+        for alert in alerts {
+            let key = format!(
+                "missed_update\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                alert.project_id,
+                alert.rel_path,
+                alert.line_number_1based,
+                alert.source_change_file,
+                alert.expected_new_value
+            );
+            let alert_id = alert_id_for_key(&key);
+            let title = format!("Missed update in `{}`", alert.rel_path);
+            let detail = format!(
+                "`{}` line {} still has `{}`; expected `{}` after change in `{}`",
+                alert.rel_path,
+                alert.line_number_1based,
+                alert.excerpt,
+                alert.expected_new_value,
+                alert.source_change_file
+            );
+            let record = match self.alerts.get(&alert_id) {
+                Some(existing) => AlertRecord {
+                    alert_id: alert_id.clone(),
+                    key,
+                    project_id: alert.project_id.clone(),
+                    title,
+                    detail,
+                    file_path: alert.rel_path.clone(),
+                    line_1based: alert.line_number_1based,
+                    state: existing.state,
+                    updated_unix_ms: now,
+                },
+                None => AlertRecord {
+                    alert_id: alert_id.clone(),
+                    key,
+                    project_id: alert.project_id.clone(),
+                    title,
+                    detail,
+                    file_path: alert.rel_path.clone(),
+                    line_1based: alert.line_number_1based,
+                    state: AlertState::Active,
+                    updated_unix_ms: now,
+                },
+            };
+            self.alerts.insert(alert_id, record.clone());
+            upserted.push(record);
+        }
+        let _ = self.save_atomic();
+        upserted
+    }
+
+    /// Set the lifecycle state of a known alert, returning the updated record.
+    ///
+    /// Returns `None` when `alert_id` is unknown; nothing is persisted then.
+    pub fn set_state(&mut self, alert_id: &str, state: AlertState) -> Option<AlertRecord> {
+        let updated = {
+            let alert = self.alerts.get_mut(alert_id)?;
+            alert.state = state;
+            alert.updated_unix_ms = now_unix_ms();
+            alert.clone()
+        };
+        let _ = self.save_atomic();
+        Some(updated)
+    }
+
+    /// Restore a previously silenced alert back to [`AlertState::Active`].
+    ///
+    /// Only alerts currently in [`AlertState::Silenced`] are restored; an
+    /// unknown or non-silenced alert returns `None` and leaves the store
+    /// unchanged.
+    pub fn restore_silenced(&mut self, alert_id: &str) -> Option<AlertRecord> {
+        let updated = {
+            let alert = self.alerts.get_mut(alert_id)?;
+            if alert.state != AlertState::Silenced {
+                return None;
+            }
+            alert.state = AlertState::Active;
+            alert.updated_unix_ms = now_unix_ms();
+            alert.clone()
+        };
+        let _ = self.save_atomic();
+        Some(updated)
+    }
+
+    /// Look up one alert by id.
+    #[must_use]
+    pub fn alert(&self, alert_id: &str) -> Option<&AlertRecord> {
+        self.alerts.get(alert_id)
+    }
+
+    /// Every alert in deterministic alert-id order.
+    #[must_use]
+    pub fn alerts(&self) -> Vec<AlertRecord> {
+        self.alerts.values().cloned().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 18: long-term savings ledger
+// ---------------------------------------------------------------------------
+
+/// File name of the persisted [`LongTermSavingsLedger`].
+pub const SAVINGS_LEDGER_FILE_NAME: &str = "savings_ledger.json";
+
+/// Kind of one long-term savings ledger action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavingsActionKind {
+    /// Cross-volume quarantine reclaimed bytes from the original volume.
+    CrossVolumeReclaimed,
+    /// Same-volume quarantine moved bytes into staging without reclaiming
+    /// space.
+    SameVolumeMoveQuarantined,
+    /// A quarantined item was restored from staging.
+    RestoredFromQuarantine,
+    /// A candidate was superseded by a newer candidate before action.
+    SupersededCandidate,
+    /// A protected or retained item was deliberately kept.
+    ProtectedOrRetained,
+}
+
+/// One entry in the long-term savings ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavingsLedgerEntry {
+    /// Stable idempotency key of this ledger event.
+    pub event_id: String,
+    /// Project the event belongs to.
+    pub project_id: String,
+    /// Slash-normalized relative path of the affected item.
+    pub rel_path: String,
+    /// Kind of savings action recorded.
+    pub kind: SavingsActionKind,
+    /// Byte count associated with the recorded action.
+    pub bytes: u64,
+    /// Event observation time in Unix milliseconds.
+    pub timestamp_unix_ms: u64,
+    /// Human-readable note describing the event.
+    pub note: String,
+}
+
+/// Strictly non-overlapping byte totals computed from ledger entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavingsSummary {
+    /// Bytes actually freed, increased only by cross-volume reclamation.
+    pub actually_freed_bytes: u64,
+    /// Bytes moved within one volume into quarantine staging.
+    pub quarantined_same_volume_bytes: u64,
+    /// Bytes restored out of quarantine.
+    pub restored_bytes: u64,
+    /// Bytes associated with superseded candidates.
+    pub superseded_bytes: u64,
+    /// Bytes protected or deliberately retained.
+    pub protected_retained_bytes: u64,
+    /// Number of ledger entries contributing to this summary.
+    pub total_entries: usize,
+    /// Most recent entry timestamp in Unix milliseconds, when any exists.
+    pub last_updated_unix_ms: Option<u64>,
+}
+
+impl SavingsSummary {
+    /// Bytes currently quarantined on the same volume that were not yet
+    /// restored, computed as `quarantined_same_volume_bytes - restored_bytes`
+    /// saturating at zero.
+    #[must_use]
+    pub fn pending_quarantine_bytes(&self) -> u64 {
+        self.quarantined_same_volume_bytes
+            .saturating_sub(self.restored_bytes)
+    }
+}
+
+/// Atomically persisted long-term savings ledger keyed by idempotent event id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongTermSavingsLedger {
+    #[serde(skip)]
+    state_dir: PathBuf,
+    #[serde(default)]
+    entries: Vec<SavingsLedgerEntry>,
+}
+
+impl LongTermSavingsLedger {
+    /// Open the ledger at `<state_dir>/savings_ledger.json`, creating an empty
+    /// file when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the directory cannot be created, an existing file
+    /// cannot be read or decoded, or the initial write fails.
+    pub fn open_or_create(state_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(state_dir).map_err(|error| {
+            format!(
+                "create savings ledger directory {}: {error}",
+                state_dir.display()
+            )
+        })?;
+        let path = state_dir.join(SAVINGS_LEDGER_FILE_NAME);
+        if path.exists() {
+            let mut ledger: Self = read_json_required(&path)?;
+            ledger.state_dir = state_dir.to_path_buf();
+            Ok(ledger)
+        } else {
+            let ledger = Self {
+                state_dir: state_dir.to_path_buf(),
+                entries: Vec::new(),
+            };
+            ledger.save_atomic()?;
+            Ok(ledger)
+        }
+    }
+
+    /// Persist the ledger atomically to `<state_dir>/savings_ledger.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `state_dir` is not configured or writing fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("savings ledger state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(SAVINGS_LEDGER_FILE_NAME), self)
+    }
+
+    /// Record one ledger entry idempotently by `event_id`.
+    ///
+    /// Returns `Ok(false)` without rewriting the store when an entry with the
+    /// same `event_id` already exists, so retries never double-count bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when atomic persistence fails; the entry is removed
+    /// from memory on failure.
+    pub fn record_entry(&mut self, entry: SavingsLedgerEntry) -> Result<bool, String> {
+        if self
+            .entries
+            .iter()
+            .any(|existing| existing.event_id == entry.event_id)
+        {
+            return Ok(false);
+        }
+        self.entries.push(entry);
+        if let Err(error) = self.save_atomic() {
+            self.entries.pop();
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Record the savings outcome of one quarantine step.
+    ///
+    /// When `outcome.reclaimed_bytes > 0` the event is recorded as
+    /// [`SavingsActionKind::CrossVolumeReclaimed`]; otherwise when
+    /// `outcome.quarantined_bytes > 0` it is recorded as
+    /// [`SavingsActionKind::SameVolumeMoveQuarantined`] so same-volume moves
+    /// never inflate `actually_freed_bytes`. Returns `Ok(false)` when both
+    /// byte counts are zero or `event_id` was already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Propagates persistence errors from [`Self::record_entry`].
+    pub fn record_quarantine_outcome(
+        &mut self,
+        event_id: &str,
+        project_id: &str,
+        outcome: &crate::cleanup_quarantine::QuarantineOutcome,
+        timestamp_unix_ms: u64,
+    ) -> Result<bool, String> {
+        let (kind, bytes, note) = if outcome.reclaimed_bytes > 0 {
+            (
+                SavingsActionKind::CrossVolumeReclaimed,
+                outcome.reclaimed_bytes,
+                format!(
+                    "cross-volume quarantine reclaimed {} bytes from `{}` (staged at `{}`)",
+                    outcome.reclaimed_bytes, outcome.rel_path, outcome.staging_rel
+                ),
+            )
+        } else if outcome.quarantined_bytes > 0 {
+            (
+                SavingsActionKind::SameVolumeMoveQuarantined,
+                outcome.quarantined_bytes,
+                format!(
+                    "same-volume quarantine moved {} bytes of `{}` to `{}` without reclaiming space",
+                    outcome.quarantined_bytes, outcome.rel_path, outcome.staging_rel
+                ),
+            )
+        } else {
+            return Ok(false);
+        };
+        self.record_entry(SavingsLedgerEntry {
+            event_id: event_id.to_string(),
+            project_id: project_id.to_string(),
+            rel_path: outcome.rel_path.clone(),
+            kind,
+            bytes,
+            timestamp_unix_ms,
+            note,
+        })
+    }
+
+    /// Record the savings outcome of one restore step as
+    /// [`SavingsActionKind::RestoredFromQuarantine`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates persistence errors from [`Self::record_entry`].
+    pub fn record_restore_outcome(
+        &mut self,
+        event_id: &str,
+        project_id: &str,
+        outcome: &crate::cleanup_quarantine::RestoreOutcome,
+        timestamp_unix_ms: u64,
+    ) -> Result<bool, String> {
+        let note = format!(
+            "restored {} bytes of `{}` from quarantine to `{}`",
+            outcome.restored_bytes,
+            outcome.rel_path,
+            outcome.restored_to.display()
+        );
+        self.record_entry(SavingsLedgerEntry {
+            event_id: event_id.to_string(),
+            project_id: project_id.to_string(),
+            rel_path: outcome.rel_path.clone(),
+            kind: SavingsActionKind::RestoredFromQuarantine,
+            bytes: outcome.restored_bytes,
+            timestamp_unix_ms,
+            note,
+        })
+    }
+
+    /// Compute strictly non-overlapping totals across the five action kinds.
+    #[must_use]
+    pub fn summary(&self) -> SavingsSummary {
+        let mut summary = SavingsSummary::default();
+        for entry in &self.entries {
+            match entry.kind {
+                SavingsActionKind::CrossVolumeReclaimed => {
+                    summary.actually_freed_bytes =
+                        summary.actually_freed_bytes.saturating_add(entry.bytes);
+                }
+                SavingsActionKind::SameVolumeMoveQuarantined => {
+                    summary.quarantined_same_volume_bytes = summary
+                        .quarantined_same_volume_bytes
+                        .saturating_add(entry.bytes);
+                }
+                SavingsActionKind::RestoredFromQuarantine => {
+                    summary.restored_bytes = summary.restored_bytes.saturating_add(entry.bytes);
+                }
+                SavingsActionKind::SupersededCandidate => {
+                    summary.superseded_bytes = summary.superseded_bytes.saturating_add(entry.bytes);
+                }
+                SavingsActionKind::ProtectedOrRetained => {
+                    summary.protected_retained_bytes =
+                        summary.protected_retained_bytes.saturating_add(entry.bytes);
+                }
+            }
+            summary.last_updated_unix_ms = Some(match summary.last_updated_unix_ms {
+                Some(previous) => previous.max(entry.timestamp_unix_ms),
+                None => entry.timestamp_unix_ms,
+            });
+        }
+        summary.total_entries = self.entries.len();
+        summary
+    }
+
+    /// All recorded ledger entries in insertion order.
+    #[must_use]
+    pub fn entries(&self) -> &[SavingsLedgerEntry] {
+        &self.entries
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 20: continuous check scheduler, tray and quiet hours
+// ---------------------------------------------------------------------------
+
+/// File name of the persisted [`ContinuousCheckController`].
+pub const CONTINUOUS_CHECK_FILE_NAME: &str = "continuous_check.json";
+
+/// Cadence at which continuous checks may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckCadence {
+    /// Checks only run when the user triggers them manually.
+    ManualOnly,
+    /// Checks run every `n` minutes (minimum one minute).
+    EveryMinutes(u32),
+    /// Checks run once per hour.
+    Hourly,
+    /// Checks run once per day.
+    Daily,
+}
+
+impl CheckCadence {
+    /// Interval in milliseconds between automatic checks, or `None` when the
+    /// cadence is [`CheckCadence::ManualOnly`].
+    #[must_use]
+    pub fn interval_ms(self) -> Option<u64> {
+        match self {
+            CheckCadence::ManualOnly => None,
+            CheckCadence::EveryMinutes(minutes) => {
+                Some(u64::from(minutes.max(1)).saturating_mul(60_000))
+            }
+            CheckCadence::Hourly => Some(3_600_000),
+            CheckCadence::Daily => Some(86_400_000),
+        }
+    }
+}
+
+/// Do-not-disturb quiet hours window expressed in minutes of the day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursWindow {
+    /// Whether quiet hours are enforced.
+    pub enabled: bool,
+    /// Start minute of day (`0..1440`), inclusive.
+    pub start_minute_of_day: u16,
+    /// End minute of day (`0..1440`), exclusive.
+    pub end_minute_of_day: u16,
+}
+
+impl QuietHoursWindow {
+    /// Whether `minute_of_day` falls inside the quiet window.
+    ///
+    /// Supports both non-wrapping windows (`start < end`, treated as
+    /// `[start, end)`) and overnight wrapping windows (`start > end`, treated
+    /// as `[start, 1440) ∪ [0, end)`). Disabled windows and empty windows
+    /// (`start == end`) are never quiet.
+    #[must_use]
+    pub fn is_quiet_at_minute(&self, minute_of_day: u16) -> bool {
+        if !self.enabled || self.start_minute_of_day == self.end_minute_of_day {
+            return false;
+        }
+        let minute = minute_of_day % 1_440;
+        if self.start_minute_of_day < self.end_minute_of_day {
+            minute >= self.start_minute_of_day && minute < self.end_minute_of_day
+        } else {
+            minute >= self.start_minute_of_day || minute < self.end_minute_of_day
+        }
+    }
+}
+
+/// Decision of whether a continuous check is due now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckScheduleDecision {
+    /// The check is due and may run immediately.
+    DueNow,
+    /// The check is due but deferred because quiet hours are active.
+    DeferredQuietHours,
+    /// The cadence interval has not yet elapsed since the last run.
+    NotDueYet,
+    /// The cadence is manual-only, so the scheduler is inactive.
+    ManualModeOnly,
+}
+
+/// Persisted configuration and scheduler cursors for continuous checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuousCheckConfig {
+    /// Whether the tray icon is enabled.
+    pub tray_enabled: bool,
+    /// Whether closing the window minimizes to the tray.
+    pub close_to_tray: bool,
+    /// Configured check cadence.
+    pub cadence: CheckCadence,
+    /// Do-not-disturb quiet hours window.
+    pub quiet_hours: QuietHoursWindow,
+    /// Timestamp of the last completed check run in Unix milliseconds.
+    pub last_run_unix_ms: Option<u64>,
+    /// Timestamp of the last check deferred by quiet hours in Unix milliseconds.
+    pub last_deferred_unix_ms: Option<u64>,
+}
+
+impl Default for ContinuousCheckConfig {
+    fn default() -> Self {
+        Self {
+            tray_enabled: true,
+            close_to_tray: false,
+            cadence: CheckCadence::ManualOnly,
+            quiet_hours: QuietHoursWindow {
+                enabled: false,
+                start_minute_of_day: 22 * 60,
+                end_minute_of_day: 8 * 60,
+            },
+            last_run_unix_ms: None,
+            last_deferred_unix_ms: None,
+        }
+    }
+}
+
+/// Atomically persisted continuous check scheduler controller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuousCheckController {
+    #[serde(skip)]
+    state_dir: PathBuf,
+    #[serde(default)]
+    config: ContinuousCheckConfig,
+}
+
+impl ContinuousCheckController {
+    /// Open the controller at `<state_dir>/continuous_check.json`, creating a
+    /// default state file when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the directory cannot be created, an existing file
+    /// cannot be read or decoded, or the initial write fails.
+    pub fn open_or_create(state_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(state_dir).map_err(|error| {
+            format!(
+                "create continuous check directory {}: {error}",
+                state_dir.display()
+            )
+        })?;
+        let path = state_dir.join(CONTINUOUS_CHECK_FILE_NAME);
+        if path.exists() {
+            let mut controller: Self = read_json_required(&path)?;
+            controller.state_dir = state_dir.to_path_buf();
+            Ok(controller)
+        } else {
+            let controller = Self {
+                state_dir: state_dir.to_path_buf(),
+                config: ContinuousCheckConfig::default(),
+            };
+            controller.save_atomic()?;
+            Ok(controller)
+        }
+    }
+
+    fn save_atomic(&self) -> Result<(), String> {
+        if self.state_dir.as_os_str().is_empty() {
+            return Err("continuous check state_dir is not configured".to_string());
+        }
+        atomic_write_json(&self.state_dir.join(CONTINUOUS_CHECK_FILE_NAME), self)
+    }
+
+    /// Current controller configuration.
+    #[must_use]
+    pub fn config(&self) -> &ContinuousCheckConfig {
+        &self.config
+    }
+
+    /// Replace tray, close-to-tray, cadence and quiet-hours settings and
+    /// persist them atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when atomic persistence fails; the previous settings
+    /// are restored in that case.
+    pub fn update_settings(
+        &mut self,
+        tray_enabled: bool,
+        close_to_tray: bool,
+        cadence: CheckCadence,
+        quiet_hours: QuietHoursWindow,
+    ) -> Result<(), String> {
+        let previous = self.config.clone();
+        self.config.tray_enabled = tray_enabled;
+        self.config.close_to_tray = close_to_tray;
+        self.config.cadence = cadence;
+        self.config.quiet_hours = quiet_hours;
+        if let Err(error) = self.save_atomic() {
+            self.config = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Evaluate whether a check is due at `now_unix_ms` and
+    /// `minute_of_day`.
+    ///
+    /// Manual mode always returns [`CheckScheduleDecision::ManualModeOnly`].
+    /// Otherwise the cadence interval is checked against `last_run_unix_ms`;
+    /// not-yet-due evaluations return [`CheckScheduleDecision::NotDueYet`].
+    /// Due checks inside quiet hours update and persist `last_deferred_unix_ms`
+    /// before returning [`CheckScheduleDecision::DeferredQuietHours`]; due
+    /// checks outside quiet hours return [`CheckScheduleDecision::DueNow`].
+    pub fn evaluate_due(&mut self, now_unix_ms: u64, minute_of_day: u16) -> CheckScheduleDecision {
+        let Some(interval_ms) = self.config.cadence.interval_ms() else {
+            return CheckScheduleDecision::ManualModeOnly;
+        };
+        let due = match self.config.last_run_unix_ms {
+            None => true,
+            Some(last_run) => now_unix_ms.saturating_sub(last_run) >= interval_ms,
+        };
+        if !due {
+            return CheckScheduleDecision::NotDueYet;
+        }
+        if self.config.quiet_hours.is_quiet_at_minute(minute_of_day) {
+            self.config.last_deferred_unix_ms = Some(now_unix_ms);
+            let _ = self.save_atomic();
+            return CheckScheduleDecision::DeferredQuietHours;
+        }
+        CheckScheduleDecision::DueNow
+    }
+
+    /// Record a completed check run at `now_unix_ms`, update
+    /// `last_run_unix_ms` and persist atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when atomic persistence fails; the previous cursor is
+    /// restored in that case.
+    pub fn record_run_completed(&mut self, now_unix_ms: u64) -> Result<(), String> {
+        let previous = self.config.last_run_unix_ms;
+        self.config.last_run_unix_ms = Some(now_unix_ms);
+        if let Err(error) = self.save_atomic() {
+            self.config.last_run_unix_ms = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree_restore_engine::SnapshotEntry;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "workbench_hub_unit_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    fn write_test_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent directory");
+        }
+        fs::write(path, bytes).expect("write test file");
+    }
+
+    #[test]
+    fn create_manual_anchor_streams_multi_mb_compact_manifest_and_restores() {
+        let base = unique_temp_dir("p02_compact_anchor");
+        let state_dir = base.join("state");
+        let source = base.join("source");
+
+        // Conflict destination is created before source files so its mtime is
+        // not newer than the captured snapshot entry.
+        let conflict_dest = base.join("conflict_dest");
+        write_test_file(
+            &conflict_dest.join("nested/readme.txt"),
+            b"pre-existing conflict",
+        );
+
+        const MARKER: &[u8] = b"DIFFSPAN_RAW_PAYLOAD_MARKER_DO_NOT_STORE_IN_JSON";
+        let big_len = 2_200_000usize;
+        let mut big: Vec<u8> = (0..big_len)
+            .map(|index| ((index * 37 + 11) % 251 + 1) as u8)
+            .collect();
+        big[..MARKER.len()].copy_from_slice(MARKER);
+        let mid = big_len / 2;
+        big[mid..mid + MARKER.len()].copy_from_slice(MARKER);
+        let readme = b"nested readme contents".to_vec();
+        write_test_file(&source.join("big.bin"), &big);
+        write_test_file(&source.join("nested/readme.txt"), &readme);
+        write_test_file(&source.join(".git/config"), b"[core]\n\tbare = false\n");
+        write_test_file(
+            &source.join("node_modules/pkg/index.js"),
+            b"module.exports = 1;\n",
+        );
+        write_test_file(&source.join("target/debug/out.bin"), b"build output");
+
+        let mut timeline = UnifiedTimeMachine::load_or_default(&state_dir);
+        let entry = timeline
+            .create_manual_anchor("proj", "Project", "big anchor", &source, 5_000)
+            .expect("create manual anchor");
+        assert_eq!(entry.kind, TimelineKind::ManualAnchor);
+        assert_eq!(entry.verified_object_count, 2);
+        let expected_total = (big_len as u64) + (readme.len() as u64);
+        assert_eq!(entry.total_bytes, expected_total);
+        assert_eq!(
+            entry.covered_object_keys,
+            vec![
+                "proj::big.bin".to_string(),
+                "proj::nested/readme.txt".to_string()
+            ]
+        );
+        assert!(entry
+            .covered_object_keys
+            .iter()
+            .all(|key| !key.contains(".git")
+                && !key.contains("node_modules")
+                && !key.contains("target")));
+
+        // Anchor JSON is compact metadata only: no embedded file bytes.
+        let manifest_path = state_dir.join("anchors").join(format!("{}.json", entry.id));
+        let manifest_raw = fs::read(&manifest_path).expect("read anchor manifest");
+        assert!(
+            manifest_raw.len() < 64 * 1024,
+            "compact manifest must stay small, got {} bytes",
+            manifest_raw.len()
+        );
+        assert!(
+            !manifest_raw
+                .windows(MARKER.len())
+                .any(|window| window == MARKER),
+            "raw file content leaked into anchors/<id>.json"
+        );
+        let manifest_text = String::from_utf8(manifest_raw).expect("manifest utf8");
+        assert!(manifest_text.contains("\"schema\": \"diff-sdk/anchor-manifest/1\""));
+        assert!(manifest_text.contains("\"vault_snapshot_id\""));
+        assert!(manifest_text.contains("big.bin"));
+        assert!(manifest_text.contains("nested/readme.txt"));
+        assert!(!manifest_text.contains(".git/config"));
+        assert!(!manifest_text.contains("node_modules"));
+        assert!(!manifest_text.contains("target/debug"));
+
+        // Fresh destination preview reports exact bytes, no conflicts.
+        let fresh = base.join("fresh_preview");
+        let preview = timeline
+            .preview_checkpoint_restore(&entry.id, &fresh, Some(expected_total))
+            .expect("preview fresh");
+        assert_eq!(preview.file_count, 2);
+        assert_eq!(preview.required_bytes, expected_total);
+        assert_eq!(preview.disk_space_sufficient, Some(true));
+        assert!(preview.conflict_paths.is_empty());
+        assert!(preview.can_restore_to_new_dir);
+
+        // Existing destination file is reported as a conflict.
+        let conflict_preview = timeline
+            .preview_checkpoint_restore(&entry.id, &conflict_dest, None)
+            .expect("preview conflict");
+        assert_eq!(
+            conflict_preview.conflict_paths,
+            vec!["nested/readme.txt".to_string()]
+        );
+        assert_eq!(conflict_preview.required_bytes, expected_total);
+        assert!(conflict_preview.can_restore_to_new_dir);
+
+        // Restore streams every file back byte-for-byte.
+        let restore_dir = base.join("restore");
+        let outcome = timeline
+            .restore_checkpoint_to_dir(&entry.id, &restore_dir)
+            .expect("restore anchor");
+        assert!(outcome.verified_complete);
+        assert_eq!(outcome.verified_entries.len(), 2);
+        assert_eq!(
+            fs::read(restore_dir.join("big.bin")).expect("read restored big.bin"),
+            big
+        );
+        assert_eq!(
+            fs::read(restore_dir.join("nested/readme.txt")).expect("read restored readme"),
+            readme
+        );
+        assert!(!restore_dir.join(".git").exists());
+        assert!(!restore_dir.join("node_modules").exists());
+        assert!(!restore_dir.join("target").exists());
+
+        // Failure scenario: a missing chunk makes the restore fail closed
+        // before writing anything into a fresh destination.
+        let chunks_dir = state_dir.join("history_vault").join("chunks");
+        let mut chunk_files: Vec<PathBuf> = fs::read_dir(&chunks_dir)
+            .expect("read chunks dir")
+            .filter_map(Result::ok)
+            .map(|scanned| scanned.path())
+            .filter(|path| path.is_file())
+            .collect();
+        assert!(!chunk_files.is_empty());
+        chunk_files.sort();
+        fs::remove_file(&chunk_files[0]).expect("remove one vault chunk");
+        let failed_dest = base.join("restore_after_missing_chunk");
+        let error = timeline
+            .restore_checkpoint_to_dir(&entry.id, &failed_dest)
+            .expect_err("missing chunk must fail restore");
+        assert!(
+            error.contains("not restorable")
+                || error.contains("missing")
+                || error.contains("verification"),
+            "unexpected restore error: {error}"
+        );
+        assert!(
+            !failed_dest.exists(),
+            "failed restore must not create the destination"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_tree_snapshot_blob_still_loads_previews_and_restores() {
+        let base = unique_temp_dir("p02_legacy_anchor");
+        let state_dir = base.join("state");
+        let payload = b"legacy snapshot payload".to_vec();
+        let snapshot = TreeSnapshot::new(
+            7,
+            "legacy",
+            123,
+            true,
+            vec![SnapshotEntry::new(
+                "legacy.txt",
+                SnapshotEntryKind::File,
+                Some(payload.clone()),
+                Some(ContentRevision::of_bytes(&payload)),
+            )],
+        );
+        let blob_path = state_dir.join(ANCHORS_DIR_NAME).join("legacy-anchor.json");
+        atomic_write_json(&blob_path, &snapshot).expect("write legacy blob");
+
+        let mut timeline = UnifiedTimeMachine::load_or_default(&state_dir);
+        timeline.entries.push(UnifiedTimelineEntry {
+            id: "legacy-anchor".to_string(),
+            project_id: "proj".to_string(),
+            project_name: "Project".to_string(),
+            kind: TimelineKind::ManualAnchor,
+            label: "legacy".to_string(),
+            created_unix_ms: 123_000,
+            covered_object_keys: vec!["proj::legacy.txt".to_string()],
+            verified_object_count: 1,
+            total_bytes: payload.len() as u64,
+            quarantine_journal_path: None,
+        });
+        let summary = timeline.protection_summary(&["proj::legacy.txt".to_string()]);
+        assert_eq!(summary.protected_unique_objects, 1);
+        assert!(summary.gap_object_keys.is_empty());
+
+        let fresh = base.join("fresh");
+        let preview = timeline
+            .preview_checkpoint_restore("legacy-anchor", &fresh, Some(payload.len() as u64))
+            .expect("preview legacy anchor");
+        assert_eq!(preview.file_count, 1);
+        assert_eq!(preview.required_bytes, payload.len() as u64);
+        assert!(preview.can_restore_to_new_dir);
+
+        let restore_dir = base.join("restore");
+        let outcome = timeline
+            .restore_checkpoint_to_dir("legacy-anchor", &restore_dir)
+            .expect("restore legacy anchor");
+        assert!(outcome.verified_complete);
+        assert_eq!(
+            fs::read(restore_dir.join("legacy.txt")).expect("read restored legacy file"),
+            payload
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

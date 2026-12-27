@@ -1,0 +1,16 @@
+[package]
+name = "ca-table"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[dependencies]
+ca-diff = { path = "../ca-diff" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

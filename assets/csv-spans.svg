@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 188" width="820" height="188" role="img" aria-labelledby="title desc">
+  <title id="title">One CSV field changed as two records swapped places</title>
+  <desc id="desc">The record with id 1 moves from the first to the second data row. Its score changes from 10.00 at bytes [11, 16) to 10.04 at bytes [19, 24).</desc>
+  <style>
+    @media (max-width: 540px) {
+      g[font-size="19"] { font-size: 26px }
+      g[font-size="14"], g[font-size="16"] { font-size: 20px }
+      g[font-size="15"] { font-size: 18px }
+    }
+  </style>
+  <defs>
+    <linearGradient id="change">
+      <stop stop-color="#ff896d"/>
+      <stop offset="1" stop-color="#46dfb7"/>
+    </linearGradient>
+  </defs>
+  <rect width="820" height="188" rx="12" fill="#0b1527"/>
+  <g font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace">
+    <g font-size="14" fill="#b7c7de">
+      <text x="23" y="29">before/scores.csv</text>
+      <text x="506" y="29">after/scores.csv</text>
+      <text x="330" y="29" text-anchor="end">25 B</text>
+      <text x="796" y="29" text-anchor="end">25 B</text>
+    </g>
+    <path d="M22 43H334M486 43H798" stroke="#36465f"/>
+    <g font-size="16" font-weight="600" fill="#96abc8">
+      <text x="48" y="68">id</text><text x="119" y="68">score</text>
+      <text x="508" y="68">id</text><text x="578" y="68">score</text>
+    </g>
+    <path d="M331 144C400 144 413 97 490 97" fill="none" stroke="#566780" stroke-width="1.7" stroke-dasharray="4 5"/>
+    <rect x="22" y="78" width="309" height="38" rx="6" fill="#ff896d" fill-opacity=".13"/>
+    <rect x="490" y="125" width="308" height="38" rx="6" fill="#46dfb7" fill-opacity=".13"/>
+    <g font-size="19" font-weight="600" fill="#ff9c83">
+      <text x="52" y="104">1</text><text x="119" y="104">10.00</text>
+    </g>
+    <g font-size="19" font-weight="600" fill="#5ee6c2">
+      <text x="512" y="151">1</text><text x="578" y="151">10.04</text>
+    </g>
+    <g font-size="19" fill="#adbed6">
+      <text x="52" y="151">2</text><text x="119" y="151">20.00</text>
+      <text x="512" y="104">2</text><text x="578" y="104">20.00</text>
+    </g>
+    <g font-size="15">
+      <text x="227" y="103" fill="#ffb59f">[11, 16)</text>
+      <text x="686" y="150" fill="#92ebd3">[19, 24)</text>
+    </g>
+    <path d="M331 97C401 97 418 144 490 144" fill="none" stroke="url(#change)" stroke-width="3"/>
+    <circle cx="331" cy="97" r="4.75" fill="#ff896d"/><circle cx="490" cy="144" r="4.75" fill="#46dfb7"/>
+    <rect x="371" y="105" width="79" height="31" rx="15.5" fill="#17263e" stroke="#65758c"/>
+    <text x="410.5" y="126" text-anchor="middle" font-size="16" font-weight="600" fill="#f5f8ff">+0.04</text>
+  </g>
+</svg>

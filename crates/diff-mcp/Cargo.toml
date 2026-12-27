@@ -1,0 +1,35 @@
+[package]
+name = "diff-mcp"
+description = "Minimal read-only MCP stdio adapter for DiffSpan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["directory"]
+directory = ["diff-sdk/directory"]
+
+[dependencies]
+ca-diff = { workspace = true }
+csv = { workspace = true }
+diff-core = { path = "../diff-core" }
+diff-plan = { path = "../diff-plan" }
+diff-sdk = { path = "../diff-sdk", default-features = false }
+imara-diff = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml_edit = { workspace = true }
+
+[[test]]
+name = "mcp_basic"
+path = "tests/mcp_basic.rs"
+
+[[test]]
+name = "tool_limits"
+path = "tests/tool_limits/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

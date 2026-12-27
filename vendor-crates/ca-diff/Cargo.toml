@@ -1,0 +1,17 @@
+[package]
+name = "ca-diff"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[dependencies]
+imara-diff = "0.1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+unicode-segmentation = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

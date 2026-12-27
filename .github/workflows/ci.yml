@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Show Rust toolchain
+        run: rustc --version --verbose
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (minimal)
+        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test the minimal build
+        run: cargo test --workspace --no-default-features --locked
+      - name: Test all features
+        run: cargo test --workspace --all-features --locked
+      - name: Run parity evidence example
+        run: cargo run --locked -p diff-local --features directory --example parity_evidence
+      - name: Build release CLI
+        run: cargo build --release --locked -p diff-cli
+
+  msrv:
+    name: MSRV 1.94.0 on Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.94.0
+        run: rustup toolchain install 1.94.0 --profile minimal && rustup default 1.94.0
+      - name: Test all features on MSRV 1.94.0
+        run: cargo test --workspace --all-features --locked

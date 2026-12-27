@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "diff-cabi"
+description = "C ABI cdylib/staticlib wrapper over safe diff_sdk::cabi_exports"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[lib]
+name = "diff_sdk_cabi"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+diff-sdk = { path = "../../crates/diff-sdk", features = ["cabi"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"

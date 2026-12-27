@@ -1,0 +1,30 @@
+[package]
+name = "diff-plan"
+description = "Read-only three-way merge and patch preview planner for DiffSpan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ca-diff = { workspace = true }
+diff-core = { path = "../diff-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "diff-plan-cli"
+path = "src/bin/diff-plan-cli.rs"
+
+[[test]]
+name = "merge"
+path = "tests/merge/main.rs"
+
+[[test]]
+name = "patch"
+path = "tests/patch/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

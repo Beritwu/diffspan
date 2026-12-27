@@ -1,0 +1,574 @@
+{
+  "schema_version": "diff-engine/1",
+  "batch_id": "review-6",
+  "total": 6,
+  "succeeded": 4,
+  "failed": 2,
+  "responses": [
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "within",
+      "format": "csv",
+      "status": "completed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "within",
+          "scope": "scores.csv",
+          "state": "completed",
+          "mode": "semantic",
+          "profile_id": "csv-score",
+          "rule_revision": "1",
+          "adapter_version": "csv-table/1",
+          "semantic_adapter_invoked": true,
+          "left": {
+            "locator": "before/scores.csv",
+            "revision": "blake3:c135a8a0ad24af8123924841380ad1a48fe8c53bbb0d457314522d42c0dea4dc",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/scores.csv",
+            "revision": "blake3:e854cd0ab85c093e6be50263179bcac7f79265bd9aef68a498f84e361006181b",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "different",
+            "basis": "bytewise",
+            "coverage": "complete"
+          },
+          "semantic": {
+            "verdict": "equivalent",
+            "basis": "csv_cells",
+            "coverage": "complete"
+          },
+          "coverage": {
+            "state": "complete",
+            "bytes": "complete",
+            "semantic": "complete",
+            "checked_left": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "checked_right": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "unchecked_left": [],
+            "unchecked_right": [],
+            "reason": null
+          },
+          "changes": [
+            {
+              "kind": "changed",
+              "importance": "minor",
+              "left": {
+                "span": {
+                  "start": 11,
+                  "end": 16
+                }
+              },
+              "right": {
+                "span": {
+                  "start": 19,
+                  "end": 24
+                }
+              },
+              "row_key": "1",
+              "column": "score",
+              "left_value": "10.00",
+              "right_value": "10.04",
+              "left_record": 1,
+              "right_record": 2
+            }
+          ],
+          "total_changes": 1,
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [],
+          "limits_applied": {
+            "read_bytes": 67108864,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    },
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "edge",
+      "format": "csv",
+      "status": "completed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "edge",
+          "scope": "scores.csv",
+          "state": "completed",
+          "mode": "semantic",
+          "profile_id": "csv-score",
+          "rule_revision": "1",
+          "adapter_version": "csv-table/1",
+          "semantic_adapter_invoked": true,
+          "left": {
+            "locator": "before/scores.csv",
+            "revision": "blake3:c135a8a0ad24af8123924841380ad1a48fe8c53bbb0d457314522d42c0dea4dc",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/scores.csv",
+            "revision": "blake3:3d0a1ff73f14c19ff03ab377913732bd4808f9baedf02c6e623db6df06868eaf",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "different",
+            "basis": "bytewise",
+            "coverage": "complete"
+          },
+          "semantic": {
+            "verdict": "equivalent",
+            "basis": "csv_cells",
+            "coverage": "complete"
+          },
+          "coverage": {
+            "state": "complete",
+            "bytes": "complete",
+            "semantic": "complete",
+            "checked_left": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "checked_right": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "unchecked_left": [],
+            "unchecked_right": [],
+            "reason": null
+          },
+          "changes": [
+            {
+              "kind": "changed",
+              "importance": "minor",
+              "left": {
+                "span": {
+                  "start": 11,
+                  "end": 16
+                }
+              },
+              "right": {
+                "span": {
+                  "start": 19,
+                  "end": 24
+                }
+              },
+              "row_key": "1",
+              "column": "score",
+              "left_value": "10.00",
+              "right_value": "10.05",
+              "left_record": 1,
+              "right_record": 2
+            }
+          ],
+          "total_changes": 1,
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [],
+          "limits_applied": {
+            "read_bytes": 67108864,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    },
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "outside",
+      "format": "csv",
+      "status": "completed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "outside",
+          "scope": "scores.csv",
+          "state": "completed",
+          "mode": "semantic",
+          "profile_id": "csv-score",
+          "rule_revision": "1",
+          "adapter_version": "csv-table/1",
+          "semantic_adapter_invoked": true,
+          "left": {
+            "locator": "before/scores.csv",
+            "revision": "blake3:c135a8a0ad24af8123924841380ad1a48fe8c53bbb0d457314522d42c0dea4dc",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/scores.csv",
+            "revision": "blake3:9771409cacc80f5ffda36aaecace13fe964d0c7aeadeb9728e7d504c66295baa",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "different",
+            "basis": "bytewise",
+            "coverage": "complete"
+          },
+          "semantic": {
+            "verdict": "different",
+            "basis": "csv_cells",
+            "coverage": "complete"
+          },
+          "coverage": {
+            "state": "complete",
+            "bytes": "complete",
+            "semantic": "complete",
+            "checked_left": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "checked_right": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "unchecked_left": [],
+            "unchecked_right": [],
+            "reason": null
+          },
+          "changes": [
+            {
+              "kind": "changed",
+              "importance": "major",
+              "left": {
+                "span": {
+                  "start": 11,
+                  "end": 16
+                }
+              },
+              "right": {
+                "span": {
+                  "start": 19,
+                  "end": 24
+                }
+              },
+              "row_key": "1",
+              "column": "score",
+              "left_value": "10.00",
+              "right_value": "10.06",
+              "left_record": 1,
+              "right_record": 2
+            }
+          ],
+          "total_changes": 1,
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [],
+          "limits_applied": {
+            "read_bytes": 67108864,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    },
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "duplicate",
+      "format": "csv",
+      "status": "failed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "duplicate",
+          "scope": "scores.csv",
+          "state": "failed",
+          "mode": "semantic",
+          "profile_id": "csv-score",
+          "rule_revision": "1",
+          "semantic_adapter_invoked": true,
+          "left": {
+            "locator": "before/scores.csv",
+            "revision": "blake3:c135a8a0ad24af8123924841380ad1a48fe8c53bbb0d457314522d42c0dea4dc",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/scores.csv",
+            "revision": "blake3:0be12621e926433e796b10703e7ca12bd0c00c25554d405fcd8d38b37aa967d9",
+            "size_bytes": 25,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "different",
+            "basis": "bytewise",
+            "coverage": "complete"
+          },
+          "semantic": {
+            "verdict": "unknown",
+            "basis": "none",
+            "coverage": "none"
+          },
+          "coverage": {
+            "state": "partial",
+            "bytes": "complete",
+            "semantic": "none",
+            "checked_left": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "checked_right": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "unchecked_left": [],
+            "unchecked_right": [],
+            "reason": "ambiguous_key"
+          },
+          "changes": [],
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [
+            {
+              "code": "ambiguous_key",
+              "message": "duplicate key pairing is ambiguous: key `1` (left_rows=1, right_rows=2)"
+            }
+          ],
+          "limits_applied": {
+            "read_bytes": 67108864,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    },
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "unread",
+      "format": "csv",
+      "status": "failed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "unread",
+          "scope": "scores.csv",
+          "state": "failed",
+          "mode": "semantic",
+          "profile_id": "csv-score",
+          "rule_revision": "1",
+          "left": {
+            "locator": "before/scores.csv",
+            "revision": null,
+            "size_bytes": null,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/scores.csv",
+            "revision": null,
+            "size_bytes": null,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "unknown",
+            "basis": "none",
+            "coverage": "none"
+          },
+          "semantic": {
+            "verdict": "unknown",
+            "basis": "none",
+            "coverage": "none"
+          },
+          "coverage": {
+            "state": "none",
+            "bytes": "none",
+            "semantic": "none",
+            "checked_left": [],
+            "checked_right": [],
+            "unchecked_left": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "unchecked_right": [
+              {
+                "start": 0,
+                "end": 25
+              }
+            ],
+            "reason": "limit_exceeded"
+          },
+          "changes": [],
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [
+            {
+              "code": "limit_exceeded",
+              "message": "left input length 25 exceeds read_bytes budget 0",
+              "side": "left",
+              "limit": "read_bytes"
+            }
+          ],
+          "limits_applied": {
+            "read_bytes": 0,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    },
+    {
+      "schema_version": "diff-engine/1",
+      "request_id": "budget-change",
+      "format": "text",
+      "status": "completed",
+      "read_only": true,
+      "applicable": false,
+      "outcome": {
+        "kind": "pair",
+        "result": {
+          "schema_version": "diff-engine/1",
+          "request_id": "budget-change",
+          "scope": "settings.txt",
+          "state": "completed",
+          "mode": "semantic",
+          "profile_id": "text/default",
+          "rule_revision": "1",
+          "adapter_version": "text-rules/1",
+          "semantic_adapter_invoked": true,
+          "left": {
+            "locator": "before/settings.txt",
+            "revision": "blake3:bc2e73b5c23c403e0e99fcff920f9b9d6775812c8f78848dec5bccaad0720c1d",
+            "size_bytes": 22,
+            "modified_unix_seconds": null
+          },
+          "right": {
+            "locator": "after/settings.txt",
+            "revision": "blake3:b501b8d372db28f7f7be074a478b676d17b94fbbfd0b16e541f3bec0e22ccc4b",
+            "size_bytes": 22,
+            "modified_unix_seconds": null
+          },
+          "bytes": {
+            "verdict": "different",
+            "basis": "bytewise",
+            "coverage": "complete"
+          },
+          "semantic": {
+            "verdict": "different",
+            "basis": "text_rules",
+            "coverage": "complete"
+          },
+          "coverage": {
+            "state": "complete",
+            "bytes": "complete",
+            "semantic": "complete",
+            "checked_left": [
+              {
+                "start": 0,
+                "end": 22
+              }
+            ],
+            "checked_right": [
+              {
+                "start": 0,
+                "end": 22
+              }
+            ],
+            "unchecked_left": [],
+            "unchecked_right": [],
+            "reason": null
+          },
+          "changes": [
+            {
+              "kind": "changed",
+              "importance": "major",
+              "left": {
+                "span": {
+                  "start": 12,
+                  "end": 22
+                },
+                "line": 2,
+                "normalized": {
+                  "start": 12,
+                  "end": 21
+                }
+              },
+              "right": {
+                "span": {
+                  "start": 12,
+                  "end": 22
+                },
+                "line": 2,
+                "normalized": {
+                  "start": 12,
+                  "end": 21
+                }
+              }
+            }
+          ],
+          "total_changes": 1,
+          "changes_truncated": false,
+          "has_more": false,
+          "applicable": false,
+          "errors": [],
+          "limits_applied": {
+            "read_bytes": 67108864,
+            "decode_item_bytes": 4194304,
+            "return_bytes": 4194304,
+            "max_changes": 10000,
+            "time_ms": 60000
+          }
+        }
+      }
+    }
+  ]
+}

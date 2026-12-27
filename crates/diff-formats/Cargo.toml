@@ -1,0 +1,48 @@
+[package]
+name = "diff-formats"
+description = "Structured format adapters (JSON, XML) with source spans for DiffSpan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+calamine = { workspace = true }
+cfb = "0.17.0"
+crc32fast = { workspace = true }
+csv = { workspace = true }
+diff-core = { path = "../diff-core" }
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+html5ever = { workspace = true }
+image = { workspace = true }
+imara-diff = { workspace = true }
+lz4_flex = { workspace = true }
+mp4 = { workspace = true }
+ocrs = { workspace = true }
+pdf_oxide = { workspace = true }
+quick-xml = { workspace = true }
+rten = { workspace = true }
+rten-tensor = { workspace = true }
+rusqlite = { workspace = true }
+ruzstd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+snap = { workspace = true }
+syntect = { workspace = true }
+tar = { workspace = true }
+undoc = { workspace = true }
+zip = { workspace = true }
+
+[[test]]
+name = "json"
+path = "tests/json/main.rs"
+
+[[test]]
+name = "xml"
+path = "tests/xml/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

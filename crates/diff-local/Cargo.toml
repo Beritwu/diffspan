@@ -1,0 +1,59 @@
+[package]
+name = "diff-local"
+description = "Local directory enumeration and scheduling layer for Diff Engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Enables the read-only local directory enumeration/pairing layer. Kept out of
+# the default build so the default member build stays free of directory I/O
+# code paths. The scanner is pure std::fs; no external filesystem crate.
+directory = [
+    "dep:diff-core",
+    "dep:serde",
+    "dep:ignore",
+    "dep:notify",
+    "dep:redb",
+    "dep:fs2",
+    "dep:blake3",
+    "dep:fastcdc",
+    "dep:image",
+    "dep:image_hasher",
+]
+
+[dependencies]
+diff-core = { path = "../diff-core", optional = true }
+serde = { workspace = true, optional = true }
+ignore = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
+redb = { workspace = true, optional = true }
+fs2 = { version = "0.4.0", optional = true }
+blake3 = { workspace = true, optional = true }
+fastcdc = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+image_hasher = { workspace = true, optional = true }
+unicode-normalization = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[[test]]
+name = "directory"
+path = "tests/directory/main.rs"
+required-features = ["directory"]
+
+[[example]]
+name = "parity_evidence"
+path = "examples/parity_evidence.rs"
+required-features = ["directory"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

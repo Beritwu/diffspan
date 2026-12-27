@@ -1,0 +1,49 @@
+{
+  "format": "text",
+  "request": {
+    "schema_version": "diff-engine/1",
+    "request_id": "budget-change",
+    "scope": "settings.txt",
+    "left": {
+      "locator": "before/settings.txt"
+    },
+    "right": {
+      "locator": "after/settings.txt"
+    },
+    "mode": "semantic",
+    "profile": {
+      "id": "text/default",
+      "rule_revision": "1"
+    },
+    "rules": {
+      "text": {
+        "ignore_case": false,
+        "ignore_line_endings": true
+      }
+    },
+    "options": {
+      "include_changes": true
+    },
+    "limits": {
+      "read_bytes": 67108864,
+      "decode_item_bytes": 4194304,
+      "return_bytes": 4194304,
+      "max_changes": 10000,
+      "time_ms": 60000
+    },
+    "fallbacks": {
+      "allow_byte_fallback_on_decode_error": true
+    }
+  },
+  "input": {
+    "kind": "inline",
+    "left": {
+      "encoding": "utf8",
+      "data": "model=local\nlimit=100\n"
+    },
+    "right": {
+      "encoding": "utf8",
+      "data": "model=local\nlimit=200\n"
+    }
+  }
+}

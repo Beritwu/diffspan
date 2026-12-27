@@ -1,0 +1,123 @@
+[package]
+name = "diff-cli"
+description = "Lightweight JSON/JSONL protocol CLI for the DiffSpan SDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = ["directory"]
+directory = ["diff-sdk/directory", "diff-mcp/directory"]
+enterprise-self-host = ["diff-sdk/enterprise-self-host"]
+multi-device-sync = ["diff-sdk/multi-device-sync"]
+cabi = ["diff-sdk/cabi"]
+cli-legacy = ["diff-sdk/cli-legacy"]
+eval-lab = ["diff-sdk/eval-lab"]
+legacy-enterprise = ["diff-sdk/legacy-enterprise"]
+
+[dependencies]
+diff-mcp = { path = "../diff-mcp", default-features = false }
+diff-sdk = { path = "../diff-sdk", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[[bin]]
+name = "diff-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "diffspan"
+path = "src/bin/diffspan.rs"
+
+[[test]]
+name = "wire"
+path = "tests/wire/main.rs"
+
+[[test]]
+name = "change_facts_wire"
+path = "tests/change_facts_wire.rs"
+
+[[test]]
+name = "compound_csv_wire"
+path = "tests/compound_csv_wire.rs"
+
+[[test]]
+name = "csv_rules_contract"
+path = "tests/csv_rules_contract.rs"
+
+[[test]]
+name = "document_syntax_media_wire"
+path = "tests/document_syntax_media_wire.rs"
+
+[[test]]
+name = "host_neutral"
+path = "tests/host_neutral.rs"
+
+[[test]]
+name = "local_ops_wire"
+path = "tests/local_ops_wire.rs"
+required-features = ["cli-legacy"]
+
+[[test]]
+name = "mcp_stdio_consumer"
+path = "tests/mcp_stdio_consumer.rs"
+
+[[test]]
+name = "private_ops_wire"
+path = "tests/private_ops_wire.rs"
+required-features = ["eval-lab", "legacy-enterprise", "cabi"]
+
+[[test]]
+name = "quick_cli"
+path = "tests/quick_cli.rs"
+
+[[test]]
+name = "quickstart"
+path = "tests/quickstart.rs"
+
+[[test]]
+name = "rule_negotiation_wire"
+path = "tests/rule_negotiation_wire.rs"
+
+[[test]]
+name = "s2_14_diffspan_mcp_cli"
+path = "tests/s2_14_diffspan_mcp_cli.rs"
+
+[[test]]
+name = "secret_vault_cli_consumer"
+path = "tests/secret_vault_cli_consumer.rs"
+
+[[test]]
+name = "session"
+path = "tests/session/main.rs"
+
+[[test]]
+name = "structured_session"
+path = "tests/structured_session.rs"
+
+[[test]]
+name = "structured_wire"
+path = "tests/structured_wire.rs"
+
+[[test]]
+name = "tabular_stream_data_wire"
+path = "tests/tabular_stream_data_wire.rs"
+
+[[test]]
+name = "workbook_image_wire"
+path = "tests/workbook_image_wire.rs"
+
+[[example]]
+name = "wire_evidence"
+path = "examples/wire_evidence.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

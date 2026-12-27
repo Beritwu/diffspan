@@ -1,0 +1,167 @@
+[package]
+name = "diff-sdk"
+description = "Read-only DiffSpan SDK: capabilities, compare, batch and wire protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Optional local directory backend. Kept off by default so the SDK core stays
+# free of ca-fs / VFS dependencies unless a caller opts in.
+directory = ["dep:diff-local", "diff-local/directory"]
+# Opt-in enterprise self-host surfaces (default-disabled in V1).
+enterprise-self-host = []
+# Opt-in multi-device sync surfaces (default-disabled in V1).
+multi-device-sync = []
+# Opt-in C ABI exports feature.
+cabi = []
+# Opt-in legacy CLI surfaces.
+cli-legacy = []
+# Opt-in evaluation lab surfaces.
+eval-lab = []
+# Opt-in legacy enterprise surfaces (combines enterprise self-host + multi-device sync).
+legacy-enterprise = ["enterprise-self-host", "multi-device-sync"]
+
+[dependencies]
+argon2 = { workspace = true }
+base64 = { workspace = true }
+ca-diff = { workspace = true }
+ca-table = { workspace = true }
+calamine = { workspace = true }
+chacha20poly1305 = { workspace = true }
+csv = { workspace = true }
+diff-core = { path = "../diff-core" }
+diff-formats = { path = "../diff-formats" }
+diff-local = { path = "../diff-local", default-features = false, optional = true }
+diff-plan = { path = "../diff-plan" }
+encoding_rs = { workspace = true }
+globset = { workspace = true }
+ignore = { workspace = true }
+imara-diff = { workspace = true }
+kondo-lib = { workspace = true }
+quick-xml = { workspace = true }
+redact-core = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = { workspace = true }
+
+[[test]]
+name = "sdk"
+path = "tests/sdk/main.rs"
+
+[[test]]
+name = "enterprise_release_pack_consumer"
+path = "tests/enterprise_release_pack_consumer.rs"
+required-features = ["enterprise-self-host"]
+
+[[test]]
+name = "project_isolation_consumer"
+path = "tests/project_isolation_consumer.rs"
+required-features = ["enterprise-self-host"]
+
+[[test]]
+name = "self_host_service_consumer"
+path = "tests/self_host_service_consumer.rs"
+required-features = ["enterprise-self-host"]
+
+[[test]]
+name = "sync_conflict_soak_consumer"
+path = "tests/sync_conflict_soak_consumer.rs"
+required-features = ["multi-device-sync"]
+
+[[test]]
+name = "sync_endpoint_engine_consumer"
+path = "tests/sync_endpoint_engine_consumer.rs"
+required-features = ["multi-device-sync"]
+
+[[test]]
+name = "abi_core_tests"
+path = "tests/abi_core_tests.rs"
+required-features = ["cabi"]
+
+[[test]]
+name = "eval_baseline_consumer"
+path = "tests/eval_baseline_consumer.rs"
+required-features = ["eval-lab"]
+
+[[test]]
+name = "eval_ci_release_consumer"
+path = "tests/eval_ci_release_consumer.rs"
+required-features = ["eval-lab"]
+
+[[test]]
+name = "eval_history_replay_consumer"
+path = "tests/eval_history_replay_consumer.rs"
+required-features = ["eval-lab"]
+
+[[test]]
+name = "eval_thresholds_consumer"
+path = "tests/eval_thresholds_consumer.rs"
+required-features = ["eval-lab"]
+
+[[test]]
+name = "rerank_bench_consumer"
+path = "tests/rerank_bench_consumer.rs"
+required-features = ["eval-lab"]
+
+[[test]]
+name = "read_amplification_consumer"
+path = "tests/read_amplification_consumer.rs"
+required-features = ["directory", "eval-lab"]
+
+[[test]]
+name = "audit_retention_acceptance_consumer"
+path = "tests/audit_retention_acceptance_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "desktop_workbench_readonly_consumer"
+path = "tests/desktop_workbench_readonly_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "host_workspace_pilot_consumer"
+path = "tests/host_workspace_pilot_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "policy_governance_consumer"
+path = "tests/policy_governance_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "scale_concurrency_consumer"
+path = "tests/scale_concurrency_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "stale_recheck_consumer"
+path = "tests/stale_recheck_consumer.rs"
+required-features = ["legacy-enterprise"]
+
+[[test]]
+name = "session_report_consumer"
+path = "tests/session_report_consumer.rs"
+required-features = ["cli-legacy"]
+
+[[example]]
+name = "review"
+path = "examples/review.rs"
+
+[[example]]
+name = "sdk_evidence"
+path = "examples/sdk_evidence.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

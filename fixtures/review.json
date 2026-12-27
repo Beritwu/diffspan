@@ -1,0 +1,131 @@
+{
+  "schema_version": "draft-1",
+  "profile": {
+    "id": "csv-score",
+    "revision": "1",
+    "key": "id",
+    "key_type": "text",
+    "order": "unordered",
+    "column": "score",
+    "type": "decimal",
+    "absolute_tolerance": "0.05",
+    "duplicate_keys": "ambiguous"
+  },
+  "mtime_seconds": 1700000000,
+  "cases": [
+    {
+      "request_id": "within",
+      "scope": "within.csv",
+      "mode": "semantic",
+      "lhs": "id,score\n1,10.00\n2,20.00\n",
+      "rhs": "id,score\n2,20.00\n1,10.04\n",
+      "expected": {
+        "bytes": {
+          "basis": "bytewise",
+          "verdict": "different"
+        },
+        "semantic": {
+          "basis": "csv_cells",
+          "verdict": "equivalent"
+        },
+        "coverage": "complete",
+        "changes": [
+          {
+            "row_key": "1",
+            "column": "score",
+            "left_value": "10.00",
+            "right_value": "10.04",
+            "left_record": 1,
+            "right_record": 2,
+            "left_span": [
+              11,
+              16
+            ],
+            "right_span": [
+              19,
+              24
+            ],
+            "importance": "minor"
+          }
+        ],
+        "applicable": false
+      }
+    },
+    {
+      "request_id": "boundary",
+      "scope": "boundary.csv",
+      "mode": "semantic",
+      "lhs": "id,score\n1,10.00\n2,20.00\n",
+      "rhs": "id,score\n2,20.00\n1,10.05\n",
+      "expected": {
+        "bytes": {
+          "basis": "bytewise",
+          "verdict": "different"
+        },
+        "semantic": {
+          "basis": "csv_cells",
+          "verdict": "equivalent"
+        },
+        "coverage": "complete",
+        "changes": [
+          {
+            "row_key": "1",
+            "column": "score",
+            "left_value": "10.00",
+            "right_value": "10.05",
+            "left_record": 1,
+            "right_record": 2,
+            "left_span": [
+              11,
+              16
+            ],
+            "right_span": [
+              19,
+              24
+            ],
+            "importance": "minor"
+          }
+        ],
+        "applicable": false
+      }
+    },
+    {
+      "request_id": "outside",
+      "scope": "outside.csv",
+      "mode": "semantic",
+      "lhs": "id,score\n1,10.00\n2,20.00\n",
+      "rhs": "id,score\n2,20.00\n1,10.06\n",
+      "expected": {
+        "bytes": {
+          "basis": "bytewise",
+          "verdict": "different"
+        },
+        "semantic": {
+          "basis": "csv_cells",
+          "verdict": "different"
+        },
+        "coverage": "complete",
+        "changes": [
+          {
+            "row_key": "1",
+            "column": "score",
+            "left_value": "10.00",
+            "right_value": "10.06",
+            "left_record": 1,
+            "right_record": 2,
+            "left_span": [
+              11,
+              16
+            ],
+            "right_span": [
+              19,
+              24
+            ],
+            "importance": "major"
+          }
+        ],
+        "applicable": false
+      }
+    }
+  ]
+}

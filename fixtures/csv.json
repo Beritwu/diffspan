@@ -1,0 +1,54 @@
+{
+  "format": "csv",
+  "request": {
+    "schema_version": "diff-engine/1",
+    "request_id": "score-check",
+    "scope": "scores.csv",
+    "left": {
+      "locator": "before/scores.csv"
+    },
+    "right": {
+      "locator": "after/scores.csv"
+    },
+    "mode": "semantic",
+    "profile": {
+      "id": "csv-score",
+      "rule_revision": "1"
+    },
+    "rules": {
+      "csv": {
+        "key": "id",
+        "key_type": "text",
+        "order": "unordered",
+        "column": "score",
+        "type": "decimal",
+        "absolute_tolerance": "0.05",
+        "duplicate_keys": "ambiguous"
+      }
+    },
+    "options": {
+      "include_changes": true
+    },
+    "limits": {
+      "read_bytes": 67108864,
+      "decode_item_bytes": 4194304,
+      "return_bytes": 4194304,
+      "max_changes": 10000,
+      "time_ms": 60000
+    },
+    "fallbacks": {
+      "allow_byte_fallback_on_decode_error": true
+    }
+  },
+  "input": {
+    "kind": "inline",
+    "left": {
+      "encoding": "utf8",
+      "data": "id,score\n1,10.00\n2,20.00\n"
+    },
+    "right": {
+      "encoding": "utf8",
+      "data": "id,score\n2,20.00\n1,10.04\n"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">DiffSpan</title>
+  <rect x="1" y="1" width="126" height="126" rx="29" fill="#0b1527" stroke="#263851" stroke-width="2"/>
+  <g fill-rule="evenodd">
+    <path fill="#ff896d" d="M25 25a5 5 0 0 1 5-5h34c24.6 0 41.5 15.7 44.5 40H25z M39 36h28v8H39z"/>
+    <path fill="#46dfb7" d="M25 68h83.5c-3 24.3-19.9 40-44.5 40H30a5 5 0 0 1-5-5z M49 74h8v10h10v8H57v10h-8V92H39v-8h10z"/>
+  </g>
+</svg>

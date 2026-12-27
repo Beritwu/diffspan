@@ -1,0 +1,30 @@
+name: Comparison or CLI bug
+description: Report a wrong result, missing edit, crash or build failure.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: >
+        This report is public. Use synthetic inputs and redact paths, keys and account details.
+        For a build problem, include the Cargo command and the first relevant error.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: Include a small input pair, the selected rules and the command or SDK call.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and observed behavior
+      description: For a comparison, include byte and rule verdicts, coverage and the source position you expected.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Environment
+      placeholder: "OS, Rust version, commit or CLI version, enabled features"
+    validations:
+      required: true
