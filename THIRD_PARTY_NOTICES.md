@@ -47,12 +47,7 @@ No dependency is fetched from a remote git checkout at build time.
 
 The local vendored `ca-diff` and `ca-table` crates form the pure-Rust Phase 2
 Compare All core subset. They are resolved by path from `vendor-crates/` and do
-not require a remote checkout. `crates/diff-cli/src/private_ops/ca_report.rs`
-also reuses execution-report types (`StepOutcome`, `StepResult`,
-`ExecutionReport`) adapted from Compare All (`MIT`, commit
-`dd40c384d61f7c7149802d8b5d3d99503ce771e5`, `ca-fs/src/ops/exec.rs`,
-Copyright (c) 2026 Jason Ulbright, `vendor-crates/LICENSE`) without introducing
-any `ca-fs` crate dependency.
+not require a remote checkout.
 
 ## Core direct permissive crates
 

@@ -1458,12 +1458,6 @@ impl StdioToolServer {
         Ok(canon)
     }
 
-    fn current_context_pack_capabilities(
-        &self,
-    ) -> diff_sdk::membership_lifecycle::ProductTierCapability {
-        crate::ds_gateway_redact::context_pack_capabilities_for_state_dir(self.state_dir.as_deref())
-    }
-
     fn run_context_pack(&mut self, params: &Value) -> Result<Value, (i64, String, Option<Value>)> {
         if params
             .get("cursor")
@@ -1498,9 +1492,7 @@ impl StdioToolServer {
             ));
         }
 
-        let caps = self.current_context_pack_capabilities();
         let (max_bytes, max_fragments) = crate::ds_gateway_redact::clamp_context_pack_budget(
-            &caps,
             self.max_response_bytes,
             params
                 .get("max_bytes")
@@ -1679,9 +1671,7 @@ impl StdioToolServer {
         let revoked = stored.revoked || param_revoked;
         let expired = stored.expired || param_expired;
 
-        let caps = self.current_context_pack_capabilities();
         let (max_bytes, max_fragments) = crate::ds_gateway_redact::clamp_context_pack_budget(
-            &caps,
             self.max_response_bytes,
             params
                 .get("max_bytes")
@@ -7007,64 +6997,24 @@ mod tests {
     }
 
     #[test]
-    fn context_pack_and_gateway_clamp_free_tier_and_allow_pro_tier_budgets() {
-        use diff_sdk::membership_lifecycle::{
-            plan_capability_matrix, MembershipPlanKind, FREE_CONTEXT_PACK_MAX_BYTES,
-            FREE_CONTEXT_PACK_MAX_FRAGMENTS, MEMBERSHIP_STATE_FILE_NAME,
-            PRO_CONTEXT_PACK_MAX_BYTES, PRO_CONTEXT_PACK_MAX_FRAGMENTS,
-        };
-
-        let free_caps = plan_capability_matrix(MembershipPlanKind::Free);
-        let annual_caps = plan_capability_matrix(MembershipPlanKind::AnnualPro);
-        let lifetime_caps = plan_capability_matrix(MembershipPlanKind::LifetimePro);
-
-        // Free tier clamps oversized requests and defaults to 8 KiB / 6 fragments.
+    fn context_pack_and_gateway_clamp_to_max_response_bytes() {
         assert_eq!(
-            crate::ds_gateway_redact::clamp_context_pack_budget(&free_caps, 128 * 1024, None, None),
-            (FREE_CONTEXT_PACK_MAX_BYTES, FREE_CONTEXT_PACK_MAX_FRAGMENTS)
+            crate::ds_gateway_redact::clamp_context_pack_budget(128 * 1024, None, None),
+            (128 * 1024, usize::MAX)
         );
         assert_eq!(
             crate::ds_gateway_redact::clamp_context_pack_budget(
-                &free_caps,
                 128 * 1024,
                 Some(64 * 1024),
                 Some(32),
             ),
-            (FREE_CONTEXT_PACK_MAX_BYTES, FREE_CONTEXT_PACK_MAX_FRAGMENTS)
+            (64 * 1024, 32)
         );
         assert_eq!(
-            crate::ds_gateway_redact::clamp_context_pack_budget(
-                &free_caps,
-                4_096,
-                Some(64 * 1024),
-                Some(3),
-            ),
+            crate::ds_gateway_redact::clamp_context_pack_budget(4_096, Some(64 * 1024), Some(3),),
             (4_096, 3)
         );
 
-        // Annual Pro and Lifetime Pro both allow 40 KiB / 24 fragments, still bounded by max_response_bytes.
-        for pro_caps in [&annual_caps, &lifetime_caps] {
-            assert_eq!(
-                crate::ds_gateway_redact::clamp_context_pack_budget(
-                    pro_caps,
-                    128 * 1024,
-                    Some(64 * 1024),
-                    Some(50),
-                ),
-                (PRO_CONTEXT_PACK_MAX_BYTES, PRO_CONTEXT_PACK_MAX_FRAGMENTS)
-            );
-            assert_eq!(
-                crate::ds_gateway_redact::clamp_context_pack_budget(
-                    pro_caps,
-                    32 * 1024,
-                    Some(40 * 1024),
-                    Some(18),
-                ),
-                (32 * 1024, 18)
-            );
-        }
-
-        // End-to-end StdioToolServer with missing, corrupt, and unsigned forged membership state.
         let root = create_temp_dir();
         let state_dir = create_temp_dir();
         for idx in 0..10 {
@@ -7084,105 +7034,28 @@ mod tests {
         )
         .expect("server");
 
-        // 1. Missing membership_state.json -> Free clamp (8 KiB / 6 fragments).
-        let pack_missing = server
+        let pack = server
             .run_context_pack(&json!({
                 "query": "alpha_query",
                 "max_bytes": 65_536,
                 "budget_fragments": 24,
             }))
-            .expect("context_pack with missing membership state");
-        assert_eq!(
-            pack_missing["budget"]["max_bytes"],
-            json!(FREE_CONTEXT_PACK_MAX_BYTES)
-        );
-        assert_eq!(
-            pack_missing["budget"]["max_fragments"],
-            json!(FREE_CONTEXT_PACK_MAX_FRAGMENTS)
-        );
-        assert!(
-            pack_missing["fragments"].as_array().unwrap().len() <= FREE_CONTEXT_PACK_MAX_FRAGMENTS
-        );
+            .expect("context_pack");
+        assert_eq!(pack["budget"]["max_bytes"], json!(65_536));
+        assert_eq!(pack["budget"]["max_fragments"], json!(24));
 
-        // 2. Continuation with oversized params remains clamped to Free tier.
-        if let Some(cursor) = pack_missing["continuation"]["token"].as_str() {
+        if let Some(cursor) = pack["continuation"]["token"].as_str() {
             let cont = server
                 .run_context_pack_continue(&json!({
                     "cursor": cursor,
                     "max_bytes": 65_536,
                     "budget_fragments": 24,
                 }))
-                .expect("context_pack_continue with Free state");
-            assert_eq!(
-                cont["budget"]["max_bytes"],
-                json!(FREE_CONTEXT_PACK_MAX_BYTES)
-            );
-            assert_eq!(
-                cont["budget"]["max_fragments"],
-                json!(FREE_CONTEXT_PACK_MAX_FRAGMENTS)
-            );
+                .expect("context_pack_continue");
+            assert_eq!(cont["budget"]["max_bytes"], json!(65_536));
+            assert_eq!(cont["budget"]["max_fragments"], json!(24));
         }
 
-        // 3. Corrupt membership_state.json degrades safely to Free without panicking.
-        fs::write(
-            state_dir.join(MEMBERSHIP_STATE_FILE_NAME),
-            b"{not valid json",
-        )
-        .unwrap();
-        let pack_corrupt = server
-            .run_context_pack(&json!({
-                "query": "alpha_query",
-                "max_bytes": 65_536,
-                "budget_fragments": 24,
-            }))
-            .expect("context_pack with corrupt membership state");
-        assert_eq!(
-            pack_corrupt["budget"]["max_bytes"],
-            json!(FREE_CONTEXT_PACK_MAX_BYTES)
-        );
-        assert_eq!(
-            pack_corrupt["budget"]["max_fragments"],
-            json!(FREE_CONTEXT_PACK_MAX_FRAGMENTS)
-        );
-
-        // 4. Forged unsigned Pro claim without DSPRO1 token remains Free.
-        fs::write(
-            state_dir.join(MEMBERSHIP_STATE_FILE_NAME),
-            json!({
-                "raw_signed_token": null,
-                "active_license": {
-                    "version": 1,
-                    "license_id": "forged",
-                    "tier": "pro",
-                    "issued_at_ms": 1,
-                    "expires_at_ms": 9_999_999_999_999u64,
-                    "subject_hint": "forged",
-                    "features": []
-                },
-                "gift_grants": {},
-                "gift_grant_tokens": {},
-                "downgraded_from_expiry": false
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let pack_forged = server
-            .run_context_pack(&json!({
-                "query": "alpha_query",
-                "max_bytes": 65_536,
-                "budget_fragments": 24,
-            }))
-            .expect("context_pack with unsigned forged membership state");
-        assert_eq!(
-            pack_forged["budget"]["max_bytes"],
-            json!(FREE_CONTEXT_PACK_MAX_BYTES)
-        );
-        assert_eq!(
-            pack_forged["budget"]["max_fragments"],
-            json!(FREE_CONTEXT_PACK_MAX_FRAGMENTS)
-        );
-
-        // 5. ds_redact_context also enforces the Free-tier clamp.
         let mut ds_state = crate::ds_gateway_redact::DsGatewayState::load(Some(state_dir.clone()));
         let canon_root = root.canonicalize().unwrap();
         let gateway_out = crate::ds_gateway_redact::handle_ds_redact_context(
@@ -7195,14 +7068,14 @@ mod tests {
                 "budget_fragments": 24,
             }),
         )
-        .expect("ds_redact_context with Free state");
+        .expect("ds_redact_context");
         assert_eq!(
             gateway_out["context_pack"]["budget"]["max_bytes"],
-            json!(FREE_CONTEXT_PACK_MAX_BYTES)
+            json!(65_536)
         );
         assert_eq!(
             gateway_out["context_pack"]["budget"]["max_fragments"],
-            json!(FREE_CONTEXT_PACK_MAX_FRAGMENTS)
+            json!(24)
         );
 
         cleanup_temp_dir(&root);

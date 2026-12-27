@@ -46,8 +46,6 @@ pub use diff_plan;
 pub mod abi_core;
 pub mod action_pr_runner;
 pub mod ai_draft_groups;
-#[cfg(feature = "legacy-enterprise")]
-pub mod audit_retention_acceptance;
 pub mod bm25_index;
 #[cfg(feature = "cabi")]
 pub mod cabi_exports;
@@ -74,8 +72,6 @@ pub mod desktop_workbench_readonly;
 pub mod draft_retain_merge;
 /// Streaming authenticated `.dsvault` container and crash-recovery session ledger.
 pub mod dsvault_container;
-#[cfg(feature = "enterprise-self-host")]
-pub mod enterprise_release_pack;
 #[cfg(feature = "eval-lab")]
 pub mod eval_baseline;
 #[cfg(feature = "eval-lab")]
@@ -99,30 +95,19 @@ pub mod html_report;
 pub mod leak_detectors;
 /// Line-by-line outbound secret, PII, and local path scanner.
 pub mod leak_text_scan;
-pub mod membership_lifecycle;
 pub mod multi_draft_composer;
 /// Outbound leak gate across archives, Office docs, PDFs, and text.
 pub mod outbound_leak_gate;
-#[cfg(feature = "legacy-enterprise")]
-pub mod policy_governance;
-#[cfg(feature = "enterprise-self-host")]
-pub mod project_isolation;
 pub mod proof_bundle;
 #[cfg(feature = "eval-lab")]
 pub mod rerank_bench;
 pub mod rule_contract;
 pub mod rule_receipt;
-#[cfg(feature = "legacy-enterprise")]
-pub mod scale_concurrency;
-#[cfg(feature = "legacy-enterprise")]
-pub mod scope_isolation_guard;
 pub mod searchable_segments;
 /// `.env.ds` secret placeholder resolver and real-time concurrent child stream scrubber.
 pub mod secret_vault;
 /// Encrypted local Key Vault storage (`XChaCha20-Poly1305`, `Argon2id`, and Windows keyring).
 pub mod secret_vault_store;
-#[cfg(feature = "enterprise-self-host")]
-pub mod self_host_service;
 #[cfg(feature = "cli-legacy")]
 pub mod session_report;
 /// Cross-format tabular reconciliation, disk external sort, and cell editing.
