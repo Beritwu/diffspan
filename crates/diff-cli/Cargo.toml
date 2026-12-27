@@ -12,7 +12,6 @@ autotests = false
 [features]
 default = ["directory"]
 directory = ["diff-sdk/directory", "diff-mcp/directory"]
-enterprise-self-host = ["diff-sdk/enterprise-self-host"]
 multi-device-sync = ["diff-sdk/multi-device-sync"]
 cabi = ["diff-sdk/cabi"]
 cli-legacy = ["diff-sdk/cli-legacy"]
@@ -68,11 +67,6 @@ required-features = ["cli-legacy"]
 [[test]]
 name = "mcp_stdio_consumer"
 path = "tests/mcp_stdio_consumer.rs"
-
-[[test]]
-name = "private_ops_wire"
-path = "tests/private_ops_wire.rs"
-required-features = ["eval-lab", "legacy-enterprise", "cabi"]
 
 [[test]]
 name = "quick_cli"

@@ -8,8 +8,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod private_ops;
-
 use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 
@@ -27,7 +25,6 @@ USAGE:
     diff-cli facts [--pretty]
     diff-cli verify-facts [--pretty]
     diff-cli local-op [--pretty]
-    diff-cli private-op [--pretty]
     diff-cli jsonl
     diff-cli session
     diff-cli run [options] -- <cmd> [args...]
@@ -43,7 +40,6 @@ COMMANDS:
     facts           Read one JSON SdkRequest from stdin, run compare and emit a ChangeFactsEnvelope
     verify-facts    Read one JSON {envelope, mode, left_utf8, right_utf8, rule_utf8} from stdin, emit ReplayVerdict
     local-op        Read one JSON LocalOpRequest from stdin and execute read-only SDK local operation
-    private-op      Read one JSON private operation request from stdin and execute read-only SDK operation
     jsonl           Read JSONL SdkRequests from stdin, print started/item/finished events
     session         Read JSONL diff-sdk/2 job commands (job.create/next_page/job.status/cancel/release), print one JSON reply line per command; jobs live only in this process session.
     vault/open      Manage the encrypted secret vault or open a .dsvault edit session (see `--open`/`vault --help`)
@@ -640,53 +636,6 @@ fn run_local_op(_pretty: bool) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn run_private_op(pretty: bool) -> ExitCode {
-    if !pretty {
-        return private_ops::execute_private_op_from_stdio();
-    }
-    let raw = match read_stdin_bytes() {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let code_name = if is_input_limit_error(&error) {
-                "limit_exceeded"
-            } else {
-                "invalid_json"
-            };
-            let err = serde_json::json!({
-                "ok": false,
-                "read_only": true,
-                "applicable": false,
-                "op": "",
-                "result": serde_json::Value::Null,
-                "error": { "code": code_name, "message": format!("failed to read stdin: {error}") }
-            });
-            let _ = emit_encoded(serde_json::to_string_pretty(&err));
-            return ExitCode::from(1);
-        }
-    };
-    let text = match std::str::from_utf8(&raw) {
-        Ok(s) => s,
-        Err(error) => {
-            let err = serde_json::json!({
-                "ok": false,
-                "read_only": true,
-                "applicable": false,
-                "op": "",
-                "result": serde_json::Value::Null,
-                "error": { "code": "invalid_json", "message": format!("stdin is not valid UTF-8: {error}") }
-            });
-            let _ = emit_encoded(serde_json::to_string_pretty(&err));
-            return ExitCode::from(1);
-        }
-    };
-    let (resp, code) = private_ops::execute_private_op_json(text);
-    if emit_encoded(serde_json::to_string_pretty(&resp)) {
-        ExitCode::from(u8::try_from(code).unwrap_or(1))
-    } else {
-        ExitCode::from(1)
-    }
-}
-
 fn run_verify_facts(pretty: bool) -> ExitCode {
     let raw = match read_stdin_bytes() {
         Ok(bytes) => bytes,
@@ -1015,10 +964,6 @@ fn main() -> ExitCode {
         "local-op" => match parse_pretty_flags(rest) {
             Some(pretty) => run_local_op(pretty),
             None => usage_error("unknown argument for `local-op` (expected optional --pretty)"),
-        },
-        "private-op" => match parse_pretty_flags(rest) {
-            Some(pretty) => run_private_op(pretty),
-            None => usage_error("unknown argument for `private-op` (expected optional --pretty)"),
         },
         "jsonl" => {
             if rest.is_empty() {

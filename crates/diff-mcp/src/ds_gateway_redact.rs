@@ -7,10 +7,6 @@ use diff_sdk::context_pack::{
     build_task_context_pack, ContextBudget, ContextCandidate, ContextCandidateKind, ContextSeed,
 };
 use diff_sdk::leak_text_scan::{scan_text_for_leaks, scan_with_redact_core};
-use diff_sdk::membership_lifecycle::{
-    plan_capability_matrix, MembershipPlanKind, PersistedMembershipStore, ProductTierCapability,
-    MEMBERSHIP_STATE_FILE_NAME,
-};
 use diff_sdk::multi_hop_impact::{
     verify_impact_with_reread, BridgeEdge, ImpactBudget, ImpactCandidate, ImpactHitStatus,
     ImpactObject, ImpactReviewRequest, ImpactVerifyBudget, IMPACT_SCHEMA_VERSION,
@@ -866,46 +862,16 @@ fn ctx_candidate(
         kind,
     }
 }
-fn current_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
-}
-/// Evaluate live membership `context_pack` capabilities for `state_dir`.
-///
-/// Missing, symlinked, corrupt, or unsigned state degrades safely to the Free
-/// capability matrix without panicking.
-pub(crate) fn context_pack_capabilities_for_state_dir(
-    state_dir: Option<&Path>,
-) -> ProductTierCapability {
-    let Some(dir) = state_dir else {
-        return plan_capability_matrix(MembershipPlanKind::Free);
-    };
-    let state_path = dir.join(MEMBERSHIP_STATE_FILE_NAME);
-    if is_symlink(dir) || is_symlink(&state_path) || !state_path.exists() {
-        return plan_capability_matrix(MembershipPlanKind::Free);
-    }
-    PersistedMembershipStore::open_or_free(dir)
-        .snapshot_at(current_unix_ms())
-        .capabilities
-}
-/// Clamp requested `context_pack` byte and fragment budgets to both the live
-/// membership tier capability matrix and `max_response_bytes`.
+/// Clamp requested `context_pack` byte and fragment budgets to `max_response_bytes`.
 pub(crate) fn clamp_context_pack_budget(
-    caps: &ProductTierCapability,
     max_response_bytes: usize,
     requested_bytes: Option<usize>,
     requested_fragments: Option<usize>,
 ) -> (usize, usize) {
-    let tier_max_bytes = caps.context_pack_max_bytes.min(max_response_bytes);
-    let tier_max_fragments = caps.context_pack_max_fragments;
     let max_bytes = requested_bytes
-        .unwrap_or(tier_max_bytes)
-        .min(tier_max_bytes);
-    let max_fragments = requested_fragments
-        .unwrap_or(tier_max_fragments)
-        .min(tier_max_fragments);
+        .unwrap_or(max_response_bytes)
+        .min(max_response_bytes);
+    let max_fragments = requested_fragments.unwrap_or(usize::MAX);
     (max_bytes, max_fragments)
 }
 /// Handle the `@ds` redacted context tool: read bounded files under `canon_root`, redact before building impact objects/candidates, verify impact with re-read, build a context pack, and verify zero raw leaks on the wire payload.
@@ -924,9 +890,7 @@ pub fn handle_ds_redact_context(
         str_array(params, "sensitive_secrets"),
         str_array(params, "sensitive_entities"),
     );
-    let caps = context_pack_capabilities_for_state_dir(state.state_dir.as_deref());
     let (max_bytes, max_fragments) = clamp_context_pack_budget(
-        &caps,
         max_response_bytes,
         params
             .get("max_bytes")
