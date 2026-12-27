@@ -1065,16 +1065,17 @@ fn unix_now_ms() -> u64 {
 const MAX_WALK_DEPTH: usize = diff_local::watch_monitor::MAX_WATCH_DEPTH;
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || windows_reparse_point(meta)
+}
+
+#[cfg(windows)]
+fn windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    (meta.file_attributes() & 0x0400) != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -1558,10 +1559,7 @@ impl Read for LengthCheckedReader {
 
 /// Stage B short fingerprint using BLAKE3. Files `<= 64 KB` are read in full
 /// with no length prefix so the result is already the exact full-file revision.
-fn short_fingerprint_head_tail(
-    path: &Path,
-    expected_len: u64,
-) -> Result<ContentRevision, String> {
+fn short_fingerprint_head_tail(path: &Path, expected_len: u64) -> Result<ContentRevision, String> {
     let mut file = File::open(path).map_err(|err| err.to_string())?;
     let actual_len = file.metadata().map_err(|err| err.to_string())?.len();
     if actual_len != expected_len {
@@ -1574,8 +1572,7 @@ fn short_fingerprint_head_tail(
         let len = expected_len as usize;
         let mut buf = vec![0u8; len];
         if len > 0 {
-            file.read_exact(&mut buf)
-                .map_err(|err| err.to_string())?;
+            file.read_exact(&mut buf).map_err(|err| err.to_string())?;
         }
         return Ok(ContentRevision::of_bytes(&buf));
     }
@@ -1584,15 +1581,13 @@ fn short_fingerprint_head_tail(
     head_tail.extend_from_slice(&expected_len.to_le_bytes());
 
     let mut buf = [0u8; DUP_SAMPLE_BYTES];
-    file.read_exact(&mut buf)
-        .map_err(|err| err.to_string())?;
+    file.read_exact(&mut buf).map_err(|err| err.to_string())?;
     head_tail.extend_from_slice(&buf);
 
     let tail_start = expected_len - DUP_SAMPLE_BYTES as u64;
     file.seek(SeekFrom::Start(tail_start))
         .map_err(|err| err.to_string())?;
-    file.read_exact(&mut buf)
-        .map_err(|err| err.to_string())?;
+    file.read_exact(&mut buf).map_err(|err| err.to_string())?;
     head_tail.extend_from_slice(&buf);
 
     Ok(ContentRevision::of_bytes(&head_tail))
@@ -1730,8 +1725,7 @@ where
                     }
                     let rec = &records[idx];
                     if let Some(pid) = rec.physical_id {
-                        if let Some(cached) = full_phys_cache.get(&(pid.volume_id, pid.object_id))
-                        {
+                        if let Some(cached) = full_phys_cache.get(&(pid.volume_id, pid.object_id)) {
                             map.entry(cached.clone()).or_default().push(idx);
                             continue;
                         }

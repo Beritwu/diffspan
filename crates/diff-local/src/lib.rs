@@ -1,9 +1,9 @@
-//! Diff Engine local directory layer.
+//! Core DiffSpan local directory layer.
 //!
-//! The optional `directory` feature enables a pure-`std` read-only local
-//! directory enumeration and scheduling layer through [`scan`]. The core
-//! comparison kernel stays in `diff-core` and is free of directory/VFS
-//! dependencies.
+//! The optional `directory` feature enables local tree enumeration, pairing,
+//! snapshots, watching, and history storage. Comparison verdicts still come
+//! from `diff-core`. Upper-level organizer and workbench flows live in
+//! `diff-sdk`, not here.
 
 #![forbid(unsafe_code)]
 

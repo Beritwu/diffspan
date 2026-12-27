@@ -395,10 +395,8 @@ impl WorkspaceChangeIndex {
         files: &[(String, Vec<u8>)],
         now_unix_ms: u64,
     ) -> Vec<RecordedValueChange> {
-        let incoming_paths: BTreeSet<String> = files
-            .iter()
-            .map(|(rel_path, _)| rel_path.clone())
-            .collect();
+        let incoming_paths: BTreeSet<String> =
+            files.iter().map(|(rel_path, _)| rel_path.clone()).collect();
         let mut emitted = Vec::new();
         for (rel_path, bytes) in files {
             let Ok(text) = std::str::from_utf8(bytes) else {
@@ -769,16 +767,17 @@ fn is_link_or_placeholder(meta: &fs::Metadata) -> bool {
 
 /// Whether metadata is a symlink or reparse point (destination safety check).
 fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_attributes() & 0x0000_0400 != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || windows_reparse_point(meta)
+}
+
+#[cfg(windows)]
+fn windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    meta.file_attributes() & 0x0000_0400 != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -2073,7 +2072,8 @@ impl PersistedAlertHub {
     /// Returns an error when alerts were removed and the atomic save fails.
     pub fn remove_project(&mut self, project_id: &str) -> Result<usize, String> {
         let before = self.alerts.len();
-        self.alerts.retain(|_, alert| alert.project_id != project_id);
+        self.alerts
+            .retain(|_, alert| alert.project_id != project_id);
         let removed = before - self.alerts.len();
         if removed > 0 {
             self.save_atomic()?;

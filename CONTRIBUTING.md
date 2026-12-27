@@ -3,7 +3,7 @@
 Please use synthetic samples small enough for a reviewer to verify by hand. Do not include personal files, absolute machine paths, customer data or service credentials.
 
 1. Start with the [roadmap](ROADMAP.md) and [wire contract](docs/protocol.md). Describe the expected byte and semantic verdicts, coverage and source locations. Include a failure case.
-2. Keep comparison logic in `diff-core`, local traversal in `diff-local`, the typed API in `diff-sdk` and transport in `diff-cli`. A partial scan must never become proof of equality.
+2. Keep the core engine in `diff-core`, `diff-formats`, `diff-local`, `diff-plan`, and the MCP stdio server in `diff-mcp`. Keep workflow and host integration (`desktop_organizer_flows`, `git_style_organizer`, vault/sync helpers, workbench/pilot modules) in `diff-sdk`. Transport stays in `diff-cli`. A partial scan must never become proof of equality. See [ARCHITECTURE.md](ARCHITECTURE.md).
 3. Run the following checks from the repository root. Include OS and Rust versions along with any skipped checks.
 
 ```sh

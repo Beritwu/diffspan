@@ -2214,7 +2214,7 @@ mod tests {
         .expect("cold reconcile");
 
         let locked_path = tree.left.join(rel);
-        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o0)).unwrap();
         let still_readable = fs::read(&locked_path).is_ok();
         if !still_readable {
             let (mut state, _) = open_or_recover_store(&tree.store, DEFAULT_ROOT_LABEL);

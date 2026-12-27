@@ -225,7 +225,10 @@ fn restore_preview_exposes_missing_originals_case_conflicts_and_overwrite_blocks
     .expect("broad-only preview");
     assert!(broad_only.blocked);
     assert!(
-        broad_only.overwrite_blocks.iter().any(|b| b.path == "keep.txt"),
+        broad_only
+            .overwrite_blocks
+            .iter()
+            .any(|b| b.path == "keep.txt"),
         "broad authorization still reports keep.txt overwrite block"
     );
     assert!(
@@ -256,7 +259,10 @@ fn restore_preview_exposes_missing_originals_case_conflicts_and_overwrite_blocks
         "per-path authorization clears keep.txt overwrite block"
     );
     assert!(
-        authorized.planned_entries.iter().any(|p| p.path == "keep.txt"),
+        authorized
+            .planned_entries
+            .iter()
+            .any(|p| p.path == "keep.txt"),
         "keep.txt remains planned after authorization"
     );
     assert!(
@@ -507,10 +513,7 @@ fn staged_restore_handles_cjk_empty_dirs_interrupts_resume_and_reconciles_exact_
     // Re-running against the populated destination: on unprivileged Windows
     // the degraded symlink is a regular file on disk, so strict E6 requires
     // explicit per-path revision authorization to overwrite it.
-    let re_run_auth = if outcome
-        .degraded_links
-        .contains(&"link.txt".to_string())
-    {
+    let re_run_auth = if outcome.degraded_links.contains(&"link.txt".to_string()) {
         RestoreAuthorization {
             overwrite_newer_edits: false,
             authorized_overwrites: BTreeMap::from([(
@@ -586,13 +589,8 @@ fn e4_scope_validation_and_sibling_isolation_zero_writes_on_invalid_or_missing()
         std::fs::create_dir_all(&dest).unwrap();
         let target = destination_state(&dest);
 
-        let report = preview_restore(
-            &snapshot,
-            &target,
-            &scope,
-            &RestoreAuthorization::default(),
-        )
-        .unwrap();
+        let report =
+            preview_restore(&snapshot, &target, &scope, &RestoreAuthorization::default()).unwrap();
         assert!(report.blocked);
         assert!(!report.blocking_reasons.is_empty());
         assert!(report.planned_entries.is_empty());
@@ -605,8 +603,7 @@ fn e4_scope_validation_and_sibling_isolation_zero_writes_on_invalid_or_missing()
             &RestoreAuthorization::default(),
             &FaultInjection::default(),
         )
-        .err()
-        .expect("invalid or missing scope must block restore");
+        .expect_err("invalid or missing scope must block restore");
         assert!(matches!(error, RestoreError::Blocked { .. }));
         assert!(!dest.join("sub/a.txt").exists());
         assert!(!ckpt.exists());
@@ -629,10 +626,7 @@ fn e4_scope_validation_and_sibling_isolation_zero_writes_on_invalid_or_missing()
     )
     .unwrap();
     assert!(outcome.verified_complete);
-    assert_eq!(
-        std::fs::read(dest_ok.join("sub/a.txt")).unwrap(),
-        b"sub-a"
-    );
+    assert_eq!(std::fs::read(dest_ok.join("sub/a.txt")).unwrap(), b"sub-a");
     assert!(!dest_ok.join("sub2").exists());
 }
 
@@ -798,10 +792,9 @@ fn e6_r12_r13_r14_r15_per_path_authorization_drift_and_identical_skip() {
     );
 
     let mut auth_a = RestoreAuthorization::default();
-    auth_a.authorized_overwrites.insert(
-        "a.txt".to_string(),
-        ContentRevision::of_bytes(b"disk-a"),
-    );
+    auth_a
+        .authorized_overwrites
+        .insert("a.txt".to_string(), ContentRevision::of_bytes(b"disk-a"));
     let ckpt_full = root.join("full.restore-ckpt");
     let full_result = execute_staged_restore(
         &snapshot,
@@ -833,10 +826,9 @@ fn e6_r12_r13_r14_r15_per_path_authorization_drift_and_identical_skip() {
     assert_eq!(std::fs::read(dest2.join("b.txt")).unwrap(), b"disk-b");
 
     let mut auth_b = RestoreAuthorization::default();
-    auth_b.authorized_overwrites.insert(
-        "b.txt".to_string(),
-        ContentRevision::of_bytes(b"disk-b"),
-    );
+    auth_b
+        .authorized_overwrites
+        .insert("b.txt".to_string(), ContentRevision::of_bytes(b"disk-b"));
     std::fs::write(dest2.join("b.txt"), b"disk-b-mutated").unwrap();
     let selected_b = RestoreScope::SelectedPaths {
         paths: vec!["b.txt".to_string()],
@@ -876,10 +868,7 @@ fn e6_r12_r13_r14_r15_per_path_authorization_drift_and_identical_skip() {
         &FaultInjection::default(),
     )
     .unwrap();
-    assert_eq!(
-        outcome.skipped_already_present,
-        vec!["a.txt".to_string()]
-    );
+    assert_eq!(outcome.skipped_already_present, vec!["a.txt".to_string()]);
 }
 
 // ---------------------------------------------------------------------------

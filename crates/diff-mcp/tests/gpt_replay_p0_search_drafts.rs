@@ -676,56 +676,59 @@ fn r3_security_legacy_tools_and_diff_block_sensitive_files_and_dirs() {
         "compare_files leaked marker: {files_serialized}"
     );
 
-    let dir_blocked = call_tool(
-        &mut legacy,
-        4,
-        "compare_directories",
-        json!({"left": "secrets", "right": "clean"}),
-    );
-    assert_eq!(dir_blocked["error"]["code"], json!(-32603), "{dir_blocked}");
-    assert_eq!(
-        dir_blocked["error"]["data"]["abort_reason"],
-        json!("sensitive_file_blocked"),
-        "{dir_blocked}"
-    );
-    let dir_blocked_serialized = dir_blocked.to_string();
-    for forbidden in [
-        "prod.txt",
-        "id_rsa",
-        "creds.csv",
-        "SECRETS_PROD_MARKER_888",
-        "RSA_MARKER_999",
-        "CREDS_CSV_SECRET_777",
-    ] {
-        assert!(
-            !dir_blocked_serialized.contains(forbidden),
-            "compare_directories leaked `{forbidden}`: {dir_blocked_serialized}"
+    #[cfg(feature = "directory")]
+    {
+        let dir_blocked = call_tool(
+            &mut legacy,
+            4,
+            "compare_directories",
+            json!({"left": "secrets", "right": "clean"}),
         );
-    }
+        assert_eq!(dir_blocked["error"]["code"], json!(-32603), "{dir_blocked}");
+        assert_eq!(
+            dir_blocked["error"]["data"]["abort_reason"],
+            json!("sensitive_file_blocked"),
+            "{dir_blocked}"
+        );
+        let dir_blocked_serialized = dir_blocked.to_string();
+        for forbidden in [
+            "prod.txt",
+            "id_rsa",
+            "creds.csv",
+            "SECRETS_PROD_MARKER_888",
+            "RSA_MARKER_999",
+            "CREDS_CSV_SECRET_777",
+        ] {
+            assert!(
+                !dir_blocked_serialized.contains(forbidden),
+                "compare_directories leaked `{forbidden}`: {dir_blocked_serialized}"
+            );
+        }
 
-    let dir_filtered = call_tool(
-        &mut legacy,
-        5,
-        "compare_directories",
-        json!({"left": "parent_left", "right": "parent_right"}),
-    );
-    assert!(dir_filtered.get("error").is_none(), "{dir_filtered}");
-    let dir_filtered_serialized = dir_filtered.to_string();
-    assert!(
-        dir_filtered_serialized.contains("ok.txt"),
-        "{dir_filtered_serialized}"
-    );
-    for forbidden in [
-        "secrets/prod.txt",
-        "prod.txt",
-        ".env",
-        "NESTED_SECRET_111",
-        "ENV_SECRET_222",
-    ] {
-        assert!(
-            !dir_filtered_serialized.contains(forbidden),
-            "compare_directories leaked `{forbidden}`: {dir_filtered_serialized}"
+        let dir_filtered = call_tool(
+            &mut legacy,
+            5,
+            "compare_directories",
+            json!({"left": "parent_left", "right": "parent_right"}),
         );
+        assert!(dir_filtered.get("error").is_none(), "{dir_filtered}");
+        let dir_filtered_serialized = dir_filtered.to_string();
+        assert!(
+            dir_filtered_serialized.contains("ok.txt"),
+            "{dir_filtered_serialized}"
+        );
+        for forbidden in [
+            "secrets/prod.txt",
+            "prod.txt",
+            ".env",
+            "NESTED_SECRET_111",
+            "ENV_SECRET_222",
+        ] {
+            assert!(
+                !dir_filtered_serialized.contains(forbidden),
+                "compare_directories leaked `{forbidden}`: {dir_filtered_serialized}"
+            );
+        }
     }
 
     let mut hl = StdioToolServer::new_high_leverage(root.to_path_buf(), 1_048_576, vec![], None)

@@ -1335,7 +1335,9 @@ fn run_invocation(cmd: &QuickInvocation) -> std::process::ExitCode {
                      pass --overwrite-html to replace it"
                 );
             } else {
-                eprintln!("diffspan: error: failed to write HTML report to `{report_path}`: {error}");
+                eprintln!(
+                    "diffspan: error: failed to write HTML report to `{report_path}`: {error}"
+                );
             }
             return std::process::ExitCode::from(EXIT_DIFFERENT);
         }
@@ -1984,13 +1986,9 @@ mod tests {
 
     #[test]
     fn html_report_option_is_parsed_and_combined_with_json() {
-        let cmd = QuickInvocation::from_args(&s(&[
-            "left.txt",
-            "right.txt",
-            "--html-report",
-            "out.html",
-        ]))
-        .expect("--html-report must parse");
+        let cmd =
+            QuickInvocation::from_args(&s(&["left.txt", "right.txt", "--html-report", "out.html"]))
+                .expect("--html-report must parse");
         assert_eq!(cmd.html_report.as_deref(), Some("out.html"));
 
         let cmd = QuickInvocation::from_args(&s(&[
@@ -2011,13 +2009,9 @@ mod tests {
             .expect_err("missing --html-report value must be rejected");
         assert_eq!(error.kind, QuickCliErrorKind::MissingValue);
 
-        let error = QuickInvocation::from_args(&s(&[
-            "left.txt",
-            "right.txt",
-            "--html-report",
-            "   ",
-        ]))
-        .expect_err("whitespace-only --html-report value must be rejected");
+        let error =
+            QuickInvocation::from_args(&s(&["left.txt", "right.txt", "--html-report", "   "]))
+                .expect_err("whitespace-only --html-report value must be rejected");
         assert_eq!(error.kind, QuickCliErrorKind::MissingValue);
 
         let error = QuickInvocation::from_args(&s(&[

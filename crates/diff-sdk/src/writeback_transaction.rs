@@ -245,15 +245,31 @@ impl fmt::Display for WritebackTxError {
             Self::EmptyOperations => write!(f, "writeback transaction has no operations or edits"),
             Self::DuplicateTarget(p) => write!(f, "duplicate writeback target: {}", p.display()),
             Self::RecursiveExportRejected(p) => {
-                write!(f, "refusing writeback into sanitized export path: {}", p.display())
+                write!(
+                    f,
+                    "refusing writeback into sanitized export path: {}",
+                    p.display()
+                )
             }
             Self::SymlinkRejected(p) => {
-                write!(f, "rejected symlink, reparse point, or non-regular file: {}", p.display())
+                write!(
+                    f,
+                    "rejected symlink, reparse point, or non-regular file: {}",
+                    p.display()
+                )
             }
             Self::TargetAlreadyExists(p) => {
-                write!(f, "target already exists and will not be overwritten: {}", p.display())
+                write!(
+                    f,
+                    "target already exists and will not be overwritten: {}",
+                    p.display()
+                )
             }
-            Self::StaleSource { path, expected, actual } => write!(
+            Self::StaleSource {
+                path,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "stale source {}: expected {}, actual {}",
                 path.display(),
@@ -321,7 +337,9 @@ pub fn execute_writeback_and_export_tx_with_fault(
     // Reject recursive writeback into sanitized exports.
     for op in ops {
         if is_sanitized_export_path(&op.source_path) {
-            return Err(WritebackTxError::RecursiveExportRejected(op.source_path.clone()));
+            return Err(WritebackTxError::RecursiveExportRejected(
+                op.source_path.clone(),
+            ));
         }
     }
 
@@ -415,8 +433,7 @@ pub fn execute_writeback_and_export_tx_with_fault(
     fs::create_dir_all(&request.journal_dir).map_err(io_err)?;
     let staging_dir = create_fresh_staging_dir(&request.journal_dir, &safe_id)?;
     let stage_backups = staging_dir.join("stage-backups");
-    fs::create_dir_all(&stage_backups)
-        .map_err(|e| aborted(&staging_dir, io_err(e)))?;
+    fs::create_dir_all(&stage_backups).map_err(|e| aborted(&staging_dir, io_err(e)))?;
 
     // Phase 1: stage originals and apply edits.
     let mut pending: Vec<Pending> = Vec::new();
@@ -444,7 +461,10 @@ pub fn execute_writeback_and_export_tx_with_fault(
             .map_err(|e| {
                 aborted(
                     &staging_dir,
-                    WritebackTxError::StageFailed(format!("edit {}: {e}", op.source_path.display())),
+                    WritebackTxError::StageFailed(format!(
+                        "edit {}: {e}",
+                        op.source_path.display()
+                    )),
                 )
             })?;
         }
@@ -550,9 +570,10 @@ pub fn execute_writeback_and_export_tx_with_fault(
 
     if fault == Some(TxFaultPoint::BeforeJournalWrite) {
         remove_dir_if_exists(&staging_dir);
-        return Err(WritebackTxError::InjectedFault(TxFaultPoint::BeforeJournalWrite));
+        return Err(WritebackTxError::InjectedFault(
+            TxFaultPoint::BeforeJournalWrite,
+        ));
     }
-
 
     let mut journal = TxJournal {
         schema_version: WRITEBACK_TX_SCHEMA_VERSION.to_string(),
@@ -567,7 +588,9 @@ pub fn execute_writeback_and_export_tx_with_fault(
     journal.phase = TxPhase::Staged;
     persist_journal(&journal_path, &journal)?;
     if fault == Some(TxFaultPoint::AfterJournalStaged) {
-        return Err(WritebackTxError::InjectedFault(TxFaultPoint::AfterJournalStaged));
+        return Err(WritebackTxError::InjectedFault(
+            TxFaultPoint::AfterJournalStaged,
+        ));
     }
 
     // Phase 4: journaled commit with .bak protection.
@@ -689,7 +712,9 @@ pub fn execute_writeback_and_export_tx_with_fault(
         persist_journal(&journal_path, &journal)?;
 
         if idx == 0 && fault == Some(TxFaultPoint::AfterFirstCommit) {
-            return Err(WritebackTxError::InjectedFault(TxFaultPoint::AfterFirstCommit));
+            return Err(WritebackTxError::InjectedFault(
+                TxFaultPoint::AfterFirstCommit,
+            ));
         }
         if idx + 1 == total && fault == Some(TxFaultPoint::AfterLastCommitBeforeVerify) {
             return Err(WritebackTxError::InjectedFault(
@@ -723,7 +748,9 @@ pub fn execute_writeback_and_export_tx_with_fault(
     journal.phase = TxPhase::Committed;
     persist_journal(&journal_path, &journal)?;
     if fault == Some(TxFaultPoint::BeforeManifestFinalize) {
-        return Err(WritebackTxError::InjectedFault(TxFaultPoint::BeforeManifestFinalize));
+        return Err(WritebackTxError::InjectedFault(
+            TxFaultPoint::BeforeManifestFinalize,
+        ));
     }
 
     cleanup_backups_and_staging(&journal);
@@ -945,7 +972,8 @@ fn validate_staging_dir_under_journal_parent(
 }
 
 fn persist_journal(journal_path: &Path, journal: &TxJournal) -> Result<(), WritebackTxError> {
-    let json = serde_json::to_vec_pretty(journal).map_err(|e| WritebackTxError::Io(e.to_string()))?;
+    let json =
+        serde_json::to_vec_pretty(journal).map_err(|e| WritebackTxError::Io(e.to_string()))?;
     if let Some(parent) = journal_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(io_err)?;
@@ -1063,7 +1091,10 @@ fn rollback_existing_entry(
                 } else if &live == post {
                     let _ = fs::remove_file(target);
                     fs::rename(bak_path, target).map_err(|e| {
-                        WritebackTxError::RecoveryFailed(format!("restore {}: {e}", target.display()))
+                        WritebackTxError::RecoveryFailed(format!(
+                            "restore {}: {e}",
+                            target.display()
+                        ))
                     })?;
                     verify_pre(target, &pre)?;
                     restored.push(target.clone());
@@ -1114,7 +1145,10 @@ fn backup_receipt_for(journal: &TxJournal, idx: usize) -> Option<&PreWriteBackup
 fn verify_pre(target: &Path, pre: &Option<ContentRevision>) -> Result<(), WritebackTxError> {
     if let Some(expected) = pre {
         let live = read_revision(target)?.ok_or_else(|| {
-            WritebackTxError::RecoveryFailed(format!("restored target missing: {}", target.display()))
+            WritebackTxError::RecoveryFailed(format!(
+                "restored target missing: {}",
+                target.display()
+            ))
         })?;
         if &live != expected {
             return Err(WritebackTxError::RecoveryFailed(format!(
@@ -1235,17 +1269,18 @@ fn safe_tx_id(tx_id: &str) -> String {
 }
 
 fn is_link_like(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || windows_reparse_point(meta)
+}
+
+#[cfg(windows)]
+fn windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -1304,10 +1339,7 @@ mod tests {
             ""
         };
         let note_value_cell = match visible_secret {
-            Some(secret) => format!(
-                r#"<c r="C2" t="inlineStr"><is><t>{}</t></is></c>"#,
-                secret
-            ),
+            Some(secret) => format!(r#"<c r="C2" t="inlineStr"><is><t>{}</t></is></c>"#, secret),
             None => String::new(),
         };
 
@@ -1352,8 +1384,8 @@ mod tests {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         {
             let mut add = |name: &str, data: &str| {
-                let options = SimpleFileOptions::default()
-                    .compression_method(CompressionMethod::Stored);
+                let options =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
                 zip.start_file(name, options).unwrap();
                 zip.write_all(data.as_bytes()).unwrap();
             };
@@ -1419,12 +1451,12 @@ mod tests {
         fs::write(&original, &original_bytes).unwrap();
 
         let req = tx_request("tx-joint", &dir, &original, Some(clean.clone()));
-        let receipt = execute_writeback_and_export_tx(&req).expect("joint writeback should succeed");
+        let receipt =
+            execute_writeback_and_export_tx(&req).expect("joint writeback should succeed");
         assert_eq!(receipt.phase, TxPhase::Verified);
 
-        let original_proj =
-            load_projection_from_path(&original, &ProjectionLoadOptions::default())
-                .expect("load original projection");
+        let original_proj = load_projection_from_path(&original, &ProjectionLoadOptions::default())
+            .expect("load original projection");
         let clean_proj = load_projection_from_path(&clean, &ProjectionLoadOptions::default())
             .expect("load clean projection");
 
@@ -1496,8 +1528,7 @@ mod tests {
 
             let tx_id = format!("tx-fault-{:?}", point);
             let req = tx_request(&tx_id, &dir, &original, Some(clean.clone()));
-            let result =
-                execute_writeback_and_export_tx_with_fault(&req, Some(point.clone()));
+            let result = execute_writeback_and_export_tx_with_fault(&req, Some(point));
             match result {
                 Err(WritebackTxError::InjectedFault(actual)) => assert_eq!(actual, point),
                 other => panic!("expected InjectedFault({:?}), got {:?}", point, other),
@@ -1530,8 +1561,7 @@ mod tests {
                 }
             }
 
-            let second =
-                recover_tx_journal(&journal_path).expect("second recovery should succeed");
+            let second = recover_tx_journal(&journal_path).expect("second recovery should succeed");
             assert!(second.idempotent_noop);
             assert_eq!(second.final_phase, first.final_phase);
 
@@ -1688,7 +1718,10 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
-        assert_eq!(fs::read(&failed_journal_path).unwrap(), failed_journal_before);
+        assert_eq!(
+            fs::read(&failed_journal_path).unwrap(),
+            failed_journal_before
+        );
         assert_eq!(fs::read(&sentinel).unwrap(), b"retain-me".to_vec());
         let _ = fs::remove_dir_all(&failed_dir);
 
@@ -1696,8 +1729,7 @@ mod tests {
         fs::create_dir_all(&no_clobber_dir).unwrap();
         let no_clobber_source = no_clobber_dir.join("budget_v1.xlsx");
         fs::write(&no_clobber_source, build_budget_xlsx("30", false, None)).unwrap();
-        let no_clobber_req =
-            tx_request("tx-no-clobber", &no_clobber_dir, &no_clobber_source, None);
+        let no_clobber_req = tx_request("tx-no-clobber", &no_clobber_dir, &no_clobber_source, None);
         let existing_staging = no_clobber_req.journal_dir.join("staging-tx-no-clobber");
         fs::create_dir_all(&existing_staging).unwrap();
         let keep_file = existing_staging.join("keep.txt");
@@ -1745,11 +1777,7 @@ mod tests {
         let mut journal = load_tx_journal(&seed_journal_path).unwrap();
         journal.phase = TxPhase::Committing;
         journal.staging_dir = external_victim.clone();
-        fs::write(
-            &journal_path,
-            serde_json::to_vec_pretty(&journal).unwrap(),
-        )
-        .unwrap();
+        fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
 
         let err = recover_tx_journal(&journal_path)
             .expect_err("out-of-bounds staging_dir must be rejected");
@@ -1764,11 +1792,7 @@ mod tests {
 
         journal.phase = TxPhase::Committing;
         journal.staging_dir = journal_dir.clone();
-        fs::write(
-            &journal_path,
-            serde_json::to_vec_pretty(&journal).unwrap(),
-        )
-        .unwrap();
+        fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
 
         let err = recover_tx_journal(&journal_path)
             .expect_err("journal_dir itself must not be deleted as staging_dir");

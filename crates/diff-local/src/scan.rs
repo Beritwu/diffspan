@@ -2822,25 +2822,21 @@ fn snapshot_to_manifest(
     snapshot: &DirectorySnapshot,
     scan_issues: &[ScanIssue],
 ) -> diff_core::manifest_delta::ManifestSnapshot {
-    use diff_core::manifest_delta::{
-        DeltaEntry, DeltaEntryKind, ManifestSnapshot,
-    };
+    use diff_core::manifest_delta::{DeltaEntry, DeltaEntryKind, ManifestSnapshot};
 
     let entries = snapshot
         .entries
         .iter()
         .filter(|entry| !entry.rel.is_empty())
         .map(|entry| {
-            let kind = if entry.error.is_some()
-                || entry.is_special
-                || (entry.is_link && !entry.is_dir)
-            {
-                DeltaEntryKind::Unreadable
-            } else if entry.is_dir {
-                DeltaEntryKind::Directory
-            } else {
-                DeltaEntryKind::File
-            };
+            let kind =
+                if entry.error.is_some() || entry.is_special || (entry.is_link && !entry.is_dir) {
+                    DeltaEntryKind::Unreadable
+                } else if entry.is_dir {
+                    DeltaEntryKind::Directory
+                } else {
+                    DeltaEntryKind::File
+                };
             DeltaEntry {
                 path: entry.rel.clone(),
                 kind,
@@ -4557,11 +4553,7 @@ mod tests {
 
         assert!(report.results_valid);
         let analysis = report.move_analysis.expect("move analysis present");
-        assert!(
-            analysis.candidates.is_empty(),
-            "{:?}",
-            analysis.candidates
-        );
+        assert!(analysis.candidates.is_empty(), "{:?}", analysis.candidates);
         assert_eq!(analysis.deterministic_moves.len(), 1);
         let moved = &analysis.deterministic_moves[0];
         assert_eq!(

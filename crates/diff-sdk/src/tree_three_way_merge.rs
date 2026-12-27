@@ -511,8 +511,7 @@ fn committed_map_from_records(records: &[JournalRecord]) -> BTreeMap<String, Jou
 
 /// Generate a fresh batch identifier unique across processes and calls.
 pub fn generate_batch_id() -> String {
-    static BATCH_COUNTER: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static BATCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = BATCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2353,7 +2352,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-        // P2-2: undo, resume, journal isolation, and unresolved conflicts
+    // P2-2: undo, resume, journal isolation, and unresolved conflicts
     // ------------------------------------------------------------------
 
     const P22_A: &[u8] = b"alpha-left\n";
@@ -2401,14 +2400,7 @@ mod tests {
             left: left_root.to_path_buf(),
             right: right_root.to_path_buf(),
         };
-        execute_merge_plan_with_batch(
-            plan,
-            &sources,
-            target_root,
-            journal,
-            stop_after,
-            batch_id,
-        )
+        execute_merge_plan_with_batch(plan, &sources, target_root, journal, stop_after, batch_id)
     }
 
     struct P22Env {
@@ -2483,10 +2475,7 @@ mod tests {
             "b.txt should have been undone"
         );
         assert_eq!(undo.undone_paths, vec!["b.txt".to_string()]);
-        assert_eq!(
-            undo.skipped_modified_paths,
-            vec!["a.txt".to_string()]
-        );
+        assert_eq!(undo.skipped_modified_paths, vec!["a.txt".to_string()]);
         assert!(!undo.completed);
     }
 
@@ -2534,10 +2523,7 @@ mod tests {
             quarantine.exists(),
             "quarantine must survive an occupied-target undo"
         );
-        assert_eq!(
-            undo.skipped_occupied_paths,
-            vec!["drop.txt".to_string()]
-        );
+        assert_eq!(undo.skipped_occupied_paths, vec!["drop.txt".to_string()]);
         assert!(undo.undone_paths.is_empty());
         assert!(!undo.completed);
     }
@@ -2627,15 +2613,9 @@ mod tests {
             .unwrap();
 
             assert_eq!(p22_read(&env.target, "a.txt"), user_bytes);
-            assert!(rerun
-                .externally_modified
-                .contains(&"a.txt".to_string()));
-            assert!(!rerun
-                .already_committed
-                .contains(&"a.txt".to_string()));
-            assert!(rerun
-                .already_committed
-                .contains(&"b.txt".to_string()));
+            assert!(rerun.externally_modified.contains(&"a.txt".to_string()));
+            assert!(!rerun.already_committed.contains(&"a.txt".to_string()));
+            assert!(rerun.already_committed.contains(&"b.txt".to_string()));
             assert!(!rerun.is_complete());
         }
 
@@ -2662,11 +2642,7 @@ mod tests {
             assert!(first.is_complete());
 
             // Move one committed file and delete another.
-            std::fs::rename(
-                env.target.join("a.txt"),
-                env.target.join("a.txt.moved"),
-            )
-            .unwrap();
+            std::fs::rename(env.target.join("a.txt"), env.target.join("a.txt.moved")).unwrap();
             std::fs::remove_file(env.target.join("b.txt")).unwrap();
 
             let rerun = p22_execute(
@@ -2683,25 +2659,16 @@ mod tests {
             assert!(!env.target.join("a.txt").exists());
             assert!(env.target.join("a.txt.moved").exists());
             assert!(!env.target.join("b.txt").exists());
-            assert!(rerun
-                .missing_or_moved
-                .contains(&"a.txt".to_string()));
-            assert!(rerun
-                .missing_or_moved
-                .contains(&"b.txt".to_string()));
-            assert!(!rerun
-                .already_committed
-                .contains(&"a.txt".to_string()));
-            assert!(!rerun
-                .already_committed
-                .contains(&"b.txt".to_string()));
+            assert!(rerun.missing_or_moved.contains(&"a.txt".to_string()));
+            assert!(rerun.missing_or_moved.contains(&"b.txt".to_string()));
+            assert!(!rerun.already_committed.contains(&"a.txt".to_string()));
+            assert!(!rerun.already_committed.contains(&"b.txt".to_string()));
             assert!(!rerun.is_complete());
         }
     }
 
     #[test]
-    fn journal_isolation_rejects_mismatched_target_plan_source_resolution_batch_and_legacy()
-    {
+    fn journal_isolation_rejects_mismatched_target_plan_source_resolution_batch_and_legacy() {
         let env = P22Env::new(&[("a.txt", P22_A), ("b.txt", P22_B)], &[]);
         let plan = p22_plan(
             &[],
@@ -2770,10 +2737,7 @@ mod tests {
         );
 
         // Different plan because the resolution differs.
-        let env2 = P22Env::new(
-            &[("c.txt", b"left-c\n")],
-            &[("c.txt", b"right-c\n")],
-        );
+        let env2 = P22Env::new(&[("c.txt", b"left-c\n")], &[("c.txt", b"right-c\n")]);
         let base_c: &[(&str, &[u8])] = &[("c.txt", &b"base-c\n"[..])];
         let left_c: &[(&str, &[u8])] = &[("c.txt", &b"left-c\n"[..])];
         let right_c: &[(&str, &[u8])] = &[("c.txt", &b"right-c\n"[..])];
@@ -2911,26 +2875,16 @@ mod tests {
         const CONFLICT_LEFT: &[u8] = b"conflict-left\n";
         const CONFLICT_RIGHT: &[u8] = b"conflict-right\n";
 
-        let base: &[(&str, &[u8])] = &[
-            ("clean.txt", CLEAN_BASE),
-            ("conflict.txt", CONFLICT_BASE),
-        ];
-        let left: &[(&str, &[u8])] = &[
-            ("clean.txt", CLEAN_LEFT),
-            ("conflict.txt", CONFLICT_LEFT),
-        ];
-        let right: &[(&str, &[u8])] = &[
-            ("clean.txt", CLEAN_BASE),
-            ("conflict.txt", CONFLICT_RIGHT),
-        ];
+        let base: &[(&str, &[u8])] = &[("clean.txt", CLEAN_BASE), ("conflict.txt", CONFLICT_BASE)];
+        let left: &[(&str, &[u8])] = &[("clean.txt", CLEAN_LEFT), ("conflict.txt", CONFLICT_LEFT)];
+        let right: &[(&str, &[u8])] =
+            &[("clean.txt", CLEAN_BASE), ("conflict.txt", CONFLICT_RIGHT)];
 
         let plan = p22_plan(base, left, right, &BTreeMap::new());
         assert!(plan
             .unresolved_conflicts
             .contains(&"conflict.txt".to_string()));
-        assert!(!plan
-            .unresolved_conflicts
-            .contains(&"clean.txt".to_string()));
+        assert!(!plan.unresolved_conflicts.contains(&"clean.txt".to_string()));
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].target, "clean.txt");
 
@@ -2956,10 +2910,7 @@ mod tests {
 
     #[test]
     fn undo_executes_in_strict_reverse_journal_commit_order() {
-        let env = P22Env::new(
-            &[("a.txt", P22_A), ("b.txt", P22_B), ("c.txt", P22_C)],
-            &[],
-        );
+        let env = P22Env::new(&[("a.txt", P22_A), ("b.txt", P22_B), ("c.txt", P22_C)], &[]);
         let plan = p22_plan(
             &[],
             &[("a.txt", P22_A), ("b.txt", P22_B), ("c.txt", P22_C)],
@@ -2980,11 +2931,8 @@ mod tests {
         .unwrap();
         assert!(committed.is_complete());
 
-        let planned_order: Vec<String> = plan
-            .steps
-            .iter()
-            .map(|step| step.target.clone())
-            .collect();
+        let planned_order: Vec<String> =
+            plan.steps.iter().map(|step| step.target.clone()).collect();
         assert_eq!(committed.committed, planned_order);
 
         let mut expected_undo = committed.committed.clone();

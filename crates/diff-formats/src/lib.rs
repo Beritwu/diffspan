@@ -1,9 +1,11 @@
-//! Structured format comparison adapters (`diff-formats`).
+//! Core DiffSpan structured-format adapters.
 //!
-//! Provides pure-Rust, read-only structural parsing and comparison for JSON
-//! (with RFC 6901 pointer paths and duplicate-key policy), XML (with
-//! namespace URI resolution and element/attribute source spans), XLSX
-//! workbooks, HTML tables, keyed JSON Pointer diffs, and JSONL streams.
+//! Pure-Rust parsers and comparators for JSON, JSONL, XML, CSV-family tables,
+//! XLSX/XLSM workbooks, HTML tables, DOCX/PPTX/PDF/legacy DOC extraction,
+//! archives, images, media containers, SQLite, Parquet, source syntax, and
+//! optional local OCR. Visible-text equivalence and original-byte identity
+//! are reported on independent axes. Parse failures keep byte evidence
+//! instead of claiming equality.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

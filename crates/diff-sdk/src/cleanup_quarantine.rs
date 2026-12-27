@@ -700,7 +700,7 @@ fn is_read_only(path: &Path, is_dir: bool) -> bool {
             // A directory needs write permission on itself to be removable.
             return mode & 0o200 == 0;
         }
-        return mode & 0o222 == 0;
+        mode & 0o222 == 0
     }
     #[cfg(not(unix))]
     {
@@ -1232,32 +1232,7 @@ impl QuarantineSandboxExecutor {
         Ok(())
     }
 
-    /// Append one journal record and flush.
     #[allow(clippy::too_many_arguments)]
-    fn append_record(
-        &mut self,
-        kind: JournalRecordKind,
-        rel_path: &str,
-        staging_rel: Option<String>,
-        bytes: u64,
-        cross_volume: bool,
-        is_dir: bool,
-        tree_entries: BTreeMap<String, ContentRevision>,
-        tree_dirs: BTreeSet<String>,
-    ) -> Result<u64, String> {
-        self.append_record_with_revision(
-            kind,
-            rel_path,
-            staging_rel,
-            bytes,
-            cross_volume,
-            is_dir,
-            tree_entries,
-            tree_dirs,
-            None,
-        )
-    }
-
     fn append_record_with_revision(
         &mut self,
         kind: JournalRecordKind,
@@ -1495,8 +1470,8 @@ impl QuarantineSandboxExecutor {
             } else {
                 match record.original_revision.as_ref() {
                     Some(expected) => {
-                        let file = fs::File::open(&target)
-                            .map_err(|e| format!("open restored: {e}"))?;
+                        let file =
+                            fs::File::open(&target).map_err(|e| format!("open restored: {e}"))?;
                         ContentRevision::of_reader(file)
                             .map_err(|e| format!("revision restored: {e}"))?
                             == *expected
@@ -1574,8 +1549,7 @@ impl QuarantineSandboxExecutor {
             let expected = original_revision.as_ref().ok_or_else(|| {
                 format!("legacy quarantine for `{rel_norm}` has no original revision")
             })?;
-            let staged_file = fs::File::open(&staged)
-                .map_err(|e| format!("open staged: {e}"))?;
+            let staged_file = fs::File::open(&staged).map_err(|e| format!("open staged: {e}"))?;
             let staged_revision = ContentRevision::of_reader(staged_file)
                 .map_err(|e| format!("revision staged: {e}"))?;
             if &staged_revision != expected {
@@ -1671,8 +1645,8 @@ impl QuarantineSandboxExecutor {
             let expected = original_revision.as_ref().ok_or_else(|| {
                 format!("legacy quarantine for `{rel_norm}` has no original revision")
             })?;
-            let restored_file = fs::File::open(&target)
-                .map_err(|e| format!("open restored: {e}"))?;
+            let restored_file =
+                fs::File::open(&target).map_err(|e| format!("open restored: {e}"))?;
             let restored_revision = ContentRevision::of_reader(restored_file)
                 .map_err(|e| format!("revision restored: {e}"))?;
             exact_ok && &restored_revision == expected
@@ -1738,8 +1712,8 @@ impl QuarantineSandboxExecutor {
                     let expected = record.original_revision.as_ref().ok_or_else(|| {
                         format!("legacy quarantine for `{rel}` has no original revision")
                     })?;
-                    let file = fs::File::open(&original)
-                        .map_err(|e| format!("open restored: {e}"))?;
+                    let file =
+                        fs::File::open(&original).map_err(|e| format!("open restored: {e}"))?;
                     let revision = ContentRevision::of_reader(file)
                         .map_err(|e| format!("revision restored: {e}"))?;
                     &revision == expected

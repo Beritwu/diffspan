@@ -8,6 +8,7 @@
 //! receipt reload, full undo back to the original bytes, and path traversal
 //! rejection.
 
+#![cfg(feature = "directory")]
 #![forbid(unsafe_code)]
 
 use std::fs;

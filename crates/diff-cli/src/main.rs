@@ -1,9 +1,10 @@
-//! `diff-cli`: lightweight JSON/JSONL protocol front-end for `diff-sdk`.
+//! `diff-cli`: JSON/JSONL protocol front-end for `diff-sdk`.
 //!
-//! The CLI only handles argument parsing, standard input/output framing and
-//! serialization; all comparison and protocol decisions come from `diff-sdk`.
-//! Standard output carries protocol messages only (or help/version text for
-//! `--help`/`--version`); all diagnostics go to standard error.
+//! This binary handles argument parsing, standard input/output framing and
+//! serialization. Comparison verdicts come from `diff-sdk`. The companion
+//! `diffspan` binary is the positional quick-compare, MCP, and vault entry
+//! point. Standard output carries protocol messages only (or help/version
+//! text for `--help`/`--version`); diagnostics go to standard error.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

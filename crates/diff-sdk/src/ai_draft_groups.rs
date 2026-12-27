@@ -533,9 +533,11 @@ pub struct RemovalBlockReason {
     /// Coverage gaps attached to the removed drafts.
     pub coverage_gaps: Vec<CoverageGap>,
     /// Whether the block was caused by a substantive rewrite or loss of line order/multiplicity.
-    #[serde(default)] pub substantive_rewrite_or_order_loss: bool,
+    #[serde(default)]
+    pub substantive_rewrite_or_order_loss: bool,
     /// Machine-readable block reason codes (e.g. `substantive_rewrite_or_order_loss`).
-    #[serde(default)] pub block_reasons: Vec<String>,
+    #[serde(default)]
+    pub block_reasons: Vec<String>,
 }
 
 /// Decision about removing one draft or one pair of drafts.
@@ -1863,7 +1865,7 @@ fn order_or_multiplicity_loss_units(
         .fold(None, |best: Option<Vec<usize>>, unmatched| {
             if best
                 .as_ref()
-                .map_or(true, |prev| unmatched.len() < prev.len())
+                .is_none_or(|prev| unmatched.len() < prev.len())
             {
                 Some(unmatched)
             } else {
@@ -1875,14 +1877,16 @@ fn order_or_multiplicity_loss_units(
     unmatched
         .into_iter()
         .filter_map(|cand_idx| {
-            cand_entries.get(cand_idx).map(|(line, raw, norm)| UniqueContentUnit {
-                kind: UniqueUnitKind::UniqueParagraph,
-                line: Some(*line),
-                original_content: raw.clone(),
-                normalized_content: norm.clone(),
-                draft_name: member.draft.name.clone(),
-                draft_index: index,
-            })
+            cand_entries
+                .get(cand_idx)
+                .map(|(line, raw, norm)| UniqueContentUnit {
+                    kind: UniqueUnitKind::UniqueParagraph,
+                    line: Some(*line),
+                    original_content: raw.clone(),
+                    normalized_content: norm.clone(),
+                    draft_name: member.draft.name.clone(),
+                    draft_index: index,
+                })
         })
         .collect()
 }
@@ -2197,10 +2201,7 @@ fn assess_one(
                 order_or_multiplicity_loss_units(member, index, members, &surviving, rules);
             if !order_loss_units.is_empty() {
                 substantive_rewrite_or_order_loss = true;
-                push_reason_unique(
-                    &mut block_reasons,
-                    "substantive_rewrite_or_order_loss",
-                );
+                push_reason_unique(&mut block_reasons, "substantive_rewrite_or_order_loss");
                 for unit in order_loss_units {
                     if seen.insert(unit_dedup_key(&unit)) {
                         lost_units.push(unit);
@@ -2222,25 +2223,23 @@ fn assess_one(
     let unique_content_loss = surviving_empty || !lost_units.is_empty();
     let unreadable_or_truncated = !gaps.is_empty();
 
-    let decision = if unique_content_loss
-        || substantive_rewrite_or_order_loss
-        || unreadable_or_truncated
-    {
-        RemovalDecision::Blocked(RemovalBlockReason {
-            member_index: removed[0],
-            member_name: removed_names[0].clone(),
-            second_index: removed.get(1).copied(),
-            second_name: removed_names.get(1).cloned(),
-            unique_content_loss,
-            unreadable_or_truncated,
-            lost_units,
-            coverage_gaps: gaps,
-            substantive_rewrite_or_order_loss,
-            block_reasons,
-        })
-    } else {
-        RemovalDecision::Allowed
-    };
+    let decision =
+        if unique_content_loss || substantive_rewrite_or_order_loss || unreadable_or_truncated {
+            RemovalDecision::Blocked(RemovalBlockReason {
+                member_index: removed[0],
+                member_name: removed_names[0].clone(),
+                second_index: removed.get(1).copied(),
+                second_name: removed_names.get(1).cloned(),
+                unique_content_loss,
+                unreadable_or_truncated,
+                lost_units,
+                coverage_gaps: gaps,
+                substantive_rewrite_or_order_loss,
+                block_reasons,
+            })
+        } else {
+            RemovalDecision::Allowed
+        };
 
     let remaining_sum: f64 = coverage_of
         .iter()
@@ -2623,7 +2622,7 @@ mod tests {
                 .collect()
         }
 
-        fn assessment_for<'a>(report: &'a RemovalReport, idx: usize) -> &'a RemovalAssessment {
+        fn assessment_for(report: &RemovalReport, idx: usize) -> &RemovalAssessment {
             report
                 .assessments
                 .iter()

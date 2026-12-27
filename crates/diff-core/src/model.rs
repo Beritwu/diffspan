@@ -1533,7 +1533,7 @@ impl CompareResult {
                     if self.total_changes.is_some()
                         && self.changes.is_empty()
                         && !self.changes_truncated
-                        && !self.total_changes.is_some_and(|total| total > 0)
+                        && self.total_changes == Some(0)
                     {
                         return Err(
                             "completed exact results with bytes.different must evidence the difference"
@@ -1584,7 +1584,7 @@ impl CompareResult {
                     && self.total_changes.is_some()
                     && self.changes.is_empty()
                     && !self.changes_truncated
-                    && !self.total_changes.is_some_and(|total| total > 0)
+                    && self.total_changes == Some(0)
                 {
                     return Err(
                         "completed semantic.different results must evidence the difference"

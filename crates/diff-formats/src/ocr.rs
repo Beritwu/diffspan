@@ -492,13 +492,7 @@ fn scrub_env_user(text: String, var_name: &str, case_insensitive: bool) -> Strin
         Ok(value) if value.chars().count() >= 3 => value,
         _ => return text,
     };
-    replace_literal(
-        &text,
-        &value,
-        "<redacted-user>",
-        case_insensitive,
-        true,
-    )
+    replace_literal(&text, &value, "<redacted-user>", case_insensitive, true)
 }
 
 /// Removes local filesystem paths and usernames from an OCR diagnostic message.
@@ -597,12 +591,13 @@ struct PaddleOcrEngine {
 }
 
 enum LoadedOcrBackend {
-    Paddle(PaddleOcrEngine),
-    Ocrs(ocrs::OcrEngine),
+    Paddle(Box<PaddleOcrEngine>),
+    Ocrs(Box<ocrs::OcrEngine>),
 }
 
-static ENGINE_CACHE: OnceLock<Mutex<Option<(PathBuf, ModelSuite, Arc<LoadedOcrBackend>)>>> =
-    OnceLock::new();
+type EngineCacheEntry = (PathBuf, ModelSuite, Arc<LoadedOcrBackend>);
+
+static ENGINE_CACHE: OnceLock<Mutex<Option<EngineCacheEntry>>> = OnceLock::new();
 
 fn load_or_get_engine(config: &OcrConfig) -> Result<Arc<LoadedOcrBackend>, OcrError> {
     let model_dir = resolve_ocr_model_dir(config)
@@ -631,25 +626,25 @@ fn load_or_get_engine(config: &OcrConfig) -> Result<Arc<LoadedOcrBackend>, OcrEr
             let loaded = catch_unwind(AssertUnwindSafe(
                 || -> Result<LoadedOcrBackend, OcrError> {
                     let det_model =
-                        rten::Model::load_file(&model_dir.join(det_name)).map_err(|error| {
+                        rten::Model::load_file(model_dir.join(det_name)).map_err(|error| {
                             OcrError::ModelLoad(format!(
                                 "failed to load OCR detection model {det_name}: {}",
                                 sanitize_diagnostic_message(&error.to_string())
                             ))
                         })?;
                     let rec_model =
-                        rten::Model::load_file(&model_dir.join(rec_name)).map_err(|error| {
+                        rten::Model::load_file(model_dir.join(rec_name)).map_err(|error| {
                             OcrError::ModelLoad(format!(
                                 "failed to load OCR recognition model {rec_name}: {}",
                                 sanitize_diagnostic_message(&error.to_string())
                             ))
                         })?;
 
-                    Ok(LoadedOcrBackend::Paddle(PaddleOcrEngine {
+                    Ok(LoadedOcrBackend::Paddle(Box::new(PaddleOcrEngine {
                         det_model,
                         rec_model,
                         dict: entries,
-                    }))
+                    })))
                 },
             ));
 
@@ -697,7 +692,7 @@ fn load_or_get_engine(config: &OcrConfig) -> Result<Arc<LoadedOcrBackend>, OcrEr
                         ))
                     })?;
 
-                    Ok(LoadedOcrBackend::Ocrs(engine))
+                    Ok(LoadedOcrBackend::Ocrs(Box::new(engine)))
                 },
             ));
 
@@ -956,16 +951,15 @@ impl PaddleOcrEngine {
                         ))
                     })?;
                 let output = outputs.pop().ok_or_else(|| {
-                    OcrError::InferenceFailed(
-                        "OCR detection produced no output tensor".to_string(),
-                    )
+                    OcrError::InferenceFailed("OCR detection produced no output tensor".to_string())
                 })?;
-                let prob: NdTensor<f32, 4> = NdTensor::<f32, 4>::try_from(output).map_err(|error| {
-                    OcrError::InferenceFailed(format!(
-                        "unexpected OCR detection output: {}",
-                        sanitize_diagnostic_message(&error.to_string())
-                    ))
-                })?;
+                let prob: NdTensor<f32, 4> =
+                    NdTensor::<f32, 4>::try_from(output).map_err(|error| {
+                        OcrError::InferenceFailed(format!(
+                            "unexpected OCR detection output: {}",
+                            sanitize_diagnostic_message(&error.to_string())
+                        ))
+                    })?;
                 Ok(prob)
             },
         ));
@@ -1082,16 +1076,11 @@ impl PaddleOcrEngine {
             let box_h = b.y1 - b.y0;
             let crop = image::imageops::crop_imm(&rgb_img, b.x0, b.y0, box_w, box_h).to_image();
 
-            let rec_w =
-                ((REC_H as f32 * crop.width() as f32 / crop.height() as f32).ceil() as u32)
-                    .clamp(1, 2048);
+            let rec_w = ((REC_H as f32 * crop.width() as f32 / crop.height() as f32).ceil() as u32)
+                .clamp(1, 2048);
             let pad_w = rec_w.max(320);
-            let resized = image::imageops::resize(
-                &crop,
-                rec_w,
-                REC_H,
-                image::imageops::FilterType::Triangle,
-            );
+            let resized =
+                image::imageops::resize(&crop, rec_w, REC_H, image::imageops::FilterType::Triangle);
 
             let mut rec_input: NdTensor<f32, 4> =
                 NdTensor::zeros([1, 3, REC_H as usize, pad_w as usize]);
@@ -1100,8 +1089,7 @@ impl PaddleOcrEngine {
                     let pixel = resized.get_pixel(x as u32, y as u32);
                     let bgr = [pixel[2], pixel[1], pixel[0]];
                     for c in 0..3 {
-                        rec_input[[0, c, y, x]] =
-                            (f32::from(bgr[c]) / 255.0 - 0.5) / 0.5;
+                        rec_input[[0, c, y, x]] = (f32::from(bgr[c]) / 255.0 - 0.5) / 0.5;
                     }
                 }
             }
@@ -1405,8 +1393,8 @@ mod tests {
         const GLYPH_GAP: u32 = 2;
 
         let chars: Vec<char> = word.chars().collect();
-        let bitmap_width = (chars.len() as u32) * GLYPH_WIDTH
-            + (chars.len().saturating_sub(1) as u32) * GLYPH_GAP;
+        let bitmap_width =
+            (chars.len() as u32) * GLYPH_WIDTH + (chars.len().saturating_sub(1) as u32) * GLYPH_GAP;
         let rendered_width = bitmap_width * SCALE;
         let rendered_height = GLYPH_HEIGHT * SCALE;
 
@@ -1416,8 +1404,7 @@ mod tests {
 
         for (char_index, ch) in chars.iter().enumerate() {
             let glyph = test_glyph(*ch).expect("test word uses supported glyphs");
-            let glyph_origin_x =
-                origin_x + (char_index as u32) * (GLYPH_WIDTH + GLYPH_GAP) * SCALE;
+            let glyph_origin_x = origin_x + (char_index as u32) * (GLYPH_WIDTH + GLYPH_GAP) * SCALE;
 
             for (row, pattern) in glyph.iter().enumerate() {
                 for (col, bit) in pattern.bytes().enumerate() {
@@ -1496,12 +1483,7 @@ mod tests {
             let ox = start_x + i as u32 * (CELL + GAP);
             let oy = start_y;
             let strokes: &[(u32, u32, u32, u32)] = match ch {
-                '王' => &[
-                    (3, 2, 10, 2),
-                    (4, 7, 8, 2),
-                    (2, 12, 12, 2),
-                    (7, 2, 2, 12),
-                ],
+                '王' => &[(3, 2, 10, 2), (4, 7, 8, 2), (2, 12, 12, 2), (7, 2, 2, 12)],
                 '中' => &[
                     (3, 2, 2, 9),
                     (11, 2, 2, 9),
@@ -1555,10 +1537,22 @@ mod tests {
         assert!(resolved.is_none());
         match result {
             Err(OcrError::ModelsNotFound(msg)) => {
-                assert!(msg.contains(OCR_MODEL_DIR_ENV), "missing env name in: {msg}");
-                assert!(msg.contains(PPOCR_V5_DICT_FILENAME), "missing v5 dict in: {msg}");
-                assert!(msg.contains(PPOCR_V5_DET_FILENAME), "missing v5 det in: {msg}");
-                assert!(msg.contains(DETECTION_MODEL_FILENAME), "missing generic det in: {msg}");
+                assert!(
+                    msg.contains(OCR_MODEL_DIR_ENV),
+                    "missing env name in: {msg}"
+                );
+                assert!(
+                    msg.contains(PPOCR_V5_DICT_FILENAME),
+                    "missing v5 dict in: {msg}"
+                );
+                assert!(
+                    msg.contains(PPOCR_V5_DET_FILENAME),
+                    "missing v5 det in: {msg}"
+                );
+                assert!(
+                    msg.contains(DETECTION_MODEL_FILENAME),
+                    "missing generic det in: {msg}"
+                );
                 assert!(
                     !msg.contains(dir_display.as_str()),
                     "diagnostic leaked temp dir {dir_display:?}: {msg}"
@@ -1589,7 +1583,10 @@ mod tests {
                     !msg.contains(dir_a_display.as_str()),
                     "diagnostic leaked temp dir {dir_a_display:?}: {msg}"
                 );
-                assert!(msg.contains("empty"), "expected empty-dict diagnostic: {msg}");
+                assert!(
+                    msg.contains("empty"),
+                    "expected empty-dict diagnostic: {msg}"
+                );
             }
             Err(_) => panic!("expected ModelLoad error for empty dict"),
             Ok(_) => panic!("expected ModelLoad error for empty dict, got Ok"),
@@ -1768,7 +1765,7 @@ mod tests {
         assert!(
             cjk_text
                 .chars()
-                .any(|ch| ch >= '\u{4E00}' && ch <= '\u{9FFF}'),
+                .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
             "CJK decode had no CJK ideograph: {cjk_text:?}"
         );
     }

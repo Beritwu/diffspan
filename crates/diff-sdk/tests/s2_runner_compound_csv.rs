@@ -1,5 +1,3 @@
-#![cfg(feature = "directory")]
-
 //! Adversarial regression test for the `compound_csv` directory routing bug in
 //! `runner::directory_pair_fn`.
 //!
@@ -24,6 +22,8 @@
 //! fixes a mixed directory in place: only `.csv`/`.tsv` files may use the
 //! compound CSV adapter; structured formats keep their own adapters and plain
 //! text stays text.
+
+#![cfg(feature = "directory")]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

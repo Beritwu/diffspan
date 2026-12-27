@@ -1,4 +1,3 @@
-#![cfg(feature = "directory")]
 //! Stage 2 items 06, 07 and 08 integration coverage.
 //!
 //! Exercises the public `workspace_lifecycle` surface against real temporary
@@ -6,6 +5,7 @@
 //! growth attribution and progressive scanning with exclusions, duplicate
 //! detection, protection and cancellation.
 
+#![cfg(feature = "directory")]
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;

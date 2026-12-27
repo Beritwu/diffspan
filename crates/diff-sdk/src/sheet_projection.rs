@@ -975,6 +975,7 @@ pub fn edit_spreadsheet_cell_in_place(
 /// Returns [`SheetProjectionError::Write`] for unsupported formats, missing
 /// coordinates, backup failures, or backend write errors, and propagates
 /// backend decode/IO errors.
+#[allow(clippy::too_many_arguments)]
 pub fn edit_spreadsheet_cell_with_backup(
     file_path: &Path,
     backup_dir: Option<&Path>,
@@ -1236,9 +1237,17 @@ mod tests {
         let csv = root.join("data.csv");
         let csv_before = b"id,value\n1,old\n".to_vec();
         std::fs::write(&csv, &csv_before).unwrap();
-        let csv_edit =
-            edit_spreadsheet_cell_with_backup(&csv, None, None, None, Some(0), Some(1), "new", false)
-                .unwrap();
+        let csv_edit = edit_spreadsheet_cell_with_backup(
+            &csv,
+            None,
+            None,
+            None,
+            Some(0),
+            Some(1),
+            "new",
+            false,
+        )
+        .unwrap();
         assert!(csv_edit.backup_receipt.verified);
         assert_eq!(csv_edit.backup_receipt.bytes, csv_before.len() as u64);
         assert_eq!(

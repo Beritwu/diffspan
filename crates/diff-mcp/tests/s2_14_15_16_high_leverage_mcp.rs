@@ -1111,15 +1111,18 @@ fn secret_files_blocked_and_json_secrets_redacted_across_mcp_tools() {
     assert_no_secret(&reply, "diffspan_diff semantic");
     assert!(!reply.to_string().contains(".env"));
 
-    let reply = call_tool(
-        &mut server,
-        8,
-        "diffspan_diff",
-        json!({"left": "dir_left", "right": "dir_right"}),
-    );
-    assert!(reply.get("error").is_none(), "diffspan_diff dir: {reply}");
-    assert_no_secret(&reply, "diffspan_diff dir");
-    assert!(!reply.to_string().contains(".env"));
+    #[cfg(feature = "directory")]
+    {
+        let reply = call_tool(
+            &mut server,
+            8,
+            "diffspan_diff",
+            json!({"left": "dir_left", "right": "dir_right"}),
+        );
+        assert!(reply.get("error").is_none(), "diffspan_diff dir: {reply}");
+        assert_no_secret(&reply, "diffspan_diff dir");
+        assert!(!reply.to_string().contains(".env"));
+    }
 
     for (id, (left, right)) in [
         (9, (".env", "config.json")),

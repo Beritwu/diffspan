@@ -13,13 +13,13 @@ use ca_table::detect::{detect_format, DetectOptions};
 use ca_table::parse::FieldSyntax;
 use calamine::{Data, DataRef, Ods, Reader, SheetVisible, Xls, Xlsb, Xlsx};
 use diff_formats::parquet_scan::read_parquet_table;
-use zip::ZipArchive;
 use diff_formats::sqlite_rusqlite::{
     list_tables_in_conn, open_sqlite_path_readonly, read_table_from_conn,
     validate_header_and_open_bytes,
 };
 use diff_formats::sqlite_snapshot::SnapshotError;
 use rusqlite::Connection;
+use zip::ZipArchive;
 
 use crate::sheet_projection_text::{
     decode_table_text, load_csv_or_tsv, load_fixed_width, load_html_table, load_json_or_jsonl,
@@ -154,16 +154,20 @@ fn decode_sniff_prefix(bytes: &[u8]) -> Option<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE][..]) {
         let end = rest.len().min(SNIFF_PREFIX_BYTES) & !1;
         let units: Vec<u16> = rest[..end]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         return Some(String::from_utf16_lossy(&units));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF][..]) {
         let end = rest.len().min(SNIFF_PREFIX_BYTES) & !1;
         let units: Vec<u16> = rest[..end]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         return Some(String::from_utf16_lossy(&units));
     }
@@ -477,10 +481,7 @@ where
             if normalized.is_empty() {
                 continue;
             }
-            let pos = (
-                formula_start_row + r as u32,
-                formula_start_col + c as u32,
-            );
+            let pos = (formula_start_row + r as u32, formula_start_col + c as u32);
             formulas_by_row.insert(pos, normalized);
             grid.entry(pos).or_insert(ProjectedCell::Null);
         }
@@ -880,7 +881,7 @@ mod tests {
         let p2 = load_projection_from_bytes("budget.ods", &v2, &detail_opts)
             .expect("Detail ODS projection v2 should load");
         assert_eq!(p1.table_name, "Detail");
-        assert!(p1.rows[0].formulas.get("doubled").is_some());
+        assert!(p1.rows[0].formulas.contains_key("doubled"));
 
         let loose = reconcile_projections(&p1, &p2, &diff_options("0.01"))
             .expect("loose reconcile should succeed");

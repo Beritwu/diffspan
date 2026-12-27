@@ -1630,10 +1630,7 @@ fn content_stream_has_unextracted_visuals(content: &[u8]) -> bool {
         match content[index] {
             b'%' => {
                 index += 1;
-                while index < content.len()
-                    && content[index] != b'\n'
-                    && content[index] != b'\r'
-                {
+                while index < content.len() && content[index] != b'\n' && content[index] != b'\r' {
                     index += 1;
                 }
             }
@@ -1751,9 +1748,8 @@ fn extract_pdf_pages_impl(
     let total_pages = match page_count_result {
         Ok(Ok(count)) => count,
         Ok(Err(error)) => {
-            let message = crate::ocr::sanitize_diagnostic_message(&format!(
-                "PDF page count failed: {error}"
-            ));
+            let message =
+                crate::ocr::sanitize_diagnostic_message(&format!("PDF page count failed: {error}"));
             return Err(DocumentExtractError::InvalidContainer(message));
         }
         Err(_) => {
@@ -1773,8 +1769,8 @@ fn extract_pdf_pages_impl(
     let mut total_budget = 0usize;
     for page_index in 0..pages_to_read {
         let remaining = limits.max_uncompressed_bytes.saturating_sub(total_budget);
-        let page_result =
-            catch_unwind(AssertUnwindSafe(|| -> Result<(String, usize), Option<String>> {
+        let page_result = catch_unwind(AssertUnwindSafe(
+            || -> Result<(String, usize), Option<String>> {
                 let stream_bytes = verify_page_streams(&doc, page_index, remaining)
                     .map_err(|_| Some("failed to verify PDF page streams".to_string()))?;
                 let content = doc.get_page_content_data(page_index).map_err(|error| {
@@ -1847,14 +1843,15 @@ fn extract_pdf_pages_impl(
                             }
                         }
                         Err(err) => {
-                            return Err(Some(crate::ocr::sanitize_diagnostic_message(
-                                &format!("failed to extract PDF page images for OCR: {err}"),
-                            )));
+                            return Err(Some(crate::ocr::sanitize_diagnostic_message(&format!(
+                                "failed to extract PDF page images for OCR: {err}"
+                            ))));
                         }
                     }
                 }
                 Ok((text.trim_end().to_string(), page_bytes))
-            }));
+            },
+        ));
         match page_result {
             Ok(Ok((text, used))) => {
                 total_budget = total_budget.saturating_add(used);
@@ -1942,8 +1939,7 @@ pub fn extract_doc_parts(
             .open_stream("/WordDocument")
             .map_err(|error| error.to_string())?;
         let mut fib = [0u8; 12];
-        std::io::Read::read_exact(&mut stream, &mut fib)
-            .map_err(|error| error.to_string())?;
+        std::io::Read::read_exact(&mut stream, &mut fib).map_err(|error| error.to_string())?;
         Ok::<_, String>(fib)
     })) {
         Ok(Ok(fib)) => fib,
@@ -3215,8 +3211,7 @@ mod tests {
     #[test]
     fn pptx_identical_package_reports_equivalent() {
         let limits = DocumentExtractLimits::default();
-        let slide =
-            r#"<p:sld><p:cSld><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:cSld></p:sld>"#;
+        let slide = r#"<p:sld><p:cSld><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:cSld></p:sld>"#;
         let notes =
             r#"<p:notes><p:cSld><a:p><a:r><a:t>Speaker note</a:t></a:r></a:p></p:cSld></p:notes>"#;
         let comment = r#"<p:cmLst><p:cm><p:text>A comment</p:text></p:cm></p:cmLst>"#;
@@ -3448,10 +3443,7 @@ mod tests {
         let limits = DocumentExtractLimits::default();
         let garbage = b"not a zip archive at all, just plain text".to_vec();
         let report = diff_pptx(&garbage, &garbage, &limits);
-        assert!(matches!(
-            report.coverage,
-            DocumentCoverage::Partial { .. }
-        ));
+        assert!(matches!(report.coverage, DocumentCoverage::Partial { .. }));
         assert!(!report.visible_text_equivalent);
         assert!(!report.original_bytes_equivalent);
         assert!(report.truncated);
@@ -3909,8 +3901,12 @@ mod tests {
             return;
         };
 
-        if !model_dir.join(crate::ocr::DETECTION_MODEL_FILENAME).is_file()
-            || !model_dir.join(crate::ocr::RECOGNITION_MODEL_FILENAME).is_file()
+        if !model_dir
+            .join(crate::ocr::DETECTION_MODEL_FILENAME)
+            .is_file()
+            || !model_dir
+                .join(crate::ocr::RECOGNITION_MODEL_FILENAME)
+                .is_file()
         {
             return;
         }
@@ -4103,10 +4099,7 @@ mod tests {
         );
         let xobject_pdf = build_single_page_pdf_with_content(b"q /Fm1 Do Q");
 
-        for (label, pdf) in [
-            ("inline image", inline_pdf),
-            ("form xobject", xobject_pdf),
-        ] {
+        for (label, pdf) in [("inline image", inline_pdf), ("form xobject", xobject_pdf)] {
             let report = diff_pdf(&pdf, &pdf, &limits);
             assert!(report.coverage_incomplete, "{label}");
             assert!(!report.visible_text_equivalent, "{label}");
@@ -4129,10 +4122,8 @@ mod tests {
         let (rgb, width, height) = render_ascii_banner_rgb("HELLO");
         let scanned = build_scanned_image_pdf(&rgb, width, height);
 
-        let test_root = std::env::temp_dir().join(format!(
-            "diffspan-ocr-model-guard-{}",
-            std::process::id()
-        ));
+        let test_root =
+            std::env::temp_dir().join(format!("diffspan-ocr-model-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_root);
         std::fs::create_dir_all(&test_root).expect("create temp test root");
 
@@ -4155,10 +4146,8 @@ mod tests {
 
         let empty_dict_dir = test_root.join("empty-dict");
         std::fs::create_dir_all(&empty_dict_dir).expect("create empty dict model dir");
-        std::fs::write(empty_dict_dir.join(det_name), b"dummy-det")
-            .expect("write det placeholder");
-        std::fs::write(empty_dict_dir.join(rec_name), b"dummy-rec")
-            .expect("write rec placeholder");
+        std::fs::write(empty_dict_dir.join(det_name), b"dummy-det").expect("write det placeholder");
+        std::fs::write(empty_dict_dir.join(rec_name), b"dummy-rec").expect("write rec placeholder");
         std::fs::write(empty_dict_dir.join(dict_name), b"").expect("write empty dict");
 
         let host_leak_fragments = ["C:\\Users\\", "/Users/", "/home/"];

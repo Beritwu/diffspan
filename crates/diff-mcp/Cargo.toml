@@ -1,6 +1,6 @@
 [package]
 name = "diff-mcp"
-description = "Minimal read-only MCP stdio adapter for DiffSpan"
+description = "Core DiffSpan MCP stdio server for agent comparison, investigation, and draft review"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,6 +29,11 @@ path = "tests/mcp_basic.rs"
 [[test]]
 name = "tool_limits"
 path = "tests/tool_limits/main.rs"
+
+[[test]]
+name = "ds_gateway_consumer"
+path = "tests/ds_gateway_consumer.rs"
+required-features = ["directory"]
 
 [lints.rust]
 unsafe_code = "forbid"

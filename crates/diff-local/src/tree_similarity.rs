@@ -808,10 +808,8 @@ fn minhash_update_feature(lanes: &mut [u64; MINHASH_DIMS], feature: &[u8]) {
     let mut reader = hasher.finalize_xof();
     let mut buf = [0u8; MINHASH_DIMS * 8];
     reader.fill(&mut buf);
-    for (lane, chunk) in lanes.iter_mut().zip(buf.chunks_exact(8)) {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(chunk);
-        let value = u64::from_le_bytes(bytes);
+    for (lane, chunk) in lanes.iter_mut().zip(buf.as_chunks::<8>().0) {
+        let value = u64::from_le_bytes(*chunk);
         if value < *lane {
             *lane = value;
         }

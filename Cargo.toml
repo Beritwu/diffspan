@@ -35,8 +35,6 @@ ignore = "0.4.25"
 notify = "9.0.0"
 redb = "2.6.4"
 redact-core = "0.13.1"
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
-base64 = "0.23.1"
 crc32fast = "1.5.5"
 csv = "1.4.0"
 encoding_rs = "0.8.44"

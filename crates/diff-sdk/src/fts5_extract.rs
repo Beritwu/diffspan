@@ -1028,13 +1028,9 @@ mod tests {
             let mut writer = zip::ZipWriter::new(&mut cursor);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("ppt/presentation.xml", options)
-                .unwrap();
+            writer.start_file("ppt/presentation.xml", options).unwrap();
             writer.write_all(b"<p:presentation/>").unwrap();
-            writer
-                .start_file("ppt/slides/slide1.xml", options)
-                .unwrap();
+            writer.start_file("ppt/slides/slide1.xml", options).unwrap();
             writer
                 .write_all(
                     b"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide body text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
@@ -1078,8 +1074,7 @@ mod tests {
             .unwrap();
         assert_eq!(comment.1, "First comment\nSecond comment");
 
-        let extracted =
-            extract_office_or_pdf_text_from_bytes(Path::new("deck.pptx"), &pptx_bytes);
+        let extracted = extract_office_or_pdf_text_from_bytes(Path::new("deck.pptx"), &pptx_bytes);
         let extracted = format!("{extracted:?}");
         assert!(extracted.contains("Slide body text"));
         assert!(extracted.contains("Speaker note text"));
@@ -1100,20 +1095,11 @@ mod tests {
         let (doc_kind, chunks, metadata_only) = result.unwrap();
         assert_eq!(doc_kind, "pptx");
         assert!(!metadata_only);
-        let slide_chunk = chunks
-            .iter()
-            .find(|c| c.page_or_row == "slide")
-            .unwrap();
+        let slide_chunk = chunks.iter().find(|c| c.page_or_row == "slide").unwrap();
         assert!(slide_chunk.text.contains("Slide body text"));
-        let notes_chunk = chunks
-            .iter()
-            .find(|c| c.page_or_row == "notes")
-            .unwrap();
+        let notes_chunk = chunks.iter().find(|c| c.page_or_row == "notes").unwrap();
         assert!(notes_chunk.text.contains("Speaker note text"));
-        let comment_chunk = chunks
-            .iter()
-            .find(|c| c.page_or_row == "comment")
-            .unwrap();
+        let comment_chunk = chunks.iter().find(|c| c.page_or_row == "comment").unwrap();
         assert!(comment_chunk.text.contains("First comment"));
         assert!(comment_chunk.text.contains("Second comment"));
     }
@@ -1195,8 +1181,7 @@ mod tests {
         }
 
         let slide = r#"<p:sld><a:p><a:r><a:t>Slide body</a:t></a:r></a:p></p:sld>"#;
-        let authors =
-            r#"<p:cmAuthorLst><p:cmAuthor id="0" name="Reviewer"/></p:cmAuthorLst>"#;
+        let authors = r#"<p:cmAuthorLst><p:cmAuthor id="0" name="Reviewer"/></p:cmAuthorLst>"#;
         let modern = r#"<p188:cmLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main"><p188:cm><p188:txBody><a:p><a:r><a:t>Modern review note</a:t></a:r></a:p></p188:txBody></p188:cm></p188:cmLst>"#;
         let pptx_bytes = stored_zip(&[
             ("ppt/slides/slide1.xml", slide),
@@ -1244,6 +1229,7 @@ mod tests {
             buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn make_entry(
             name: &str,
             object_type: u8,
@@ -1279,9 +1265,8 @@ mod tests {
             const NOSTREAM: u32 = 0xFFFF_FFFF;
 
             let mut ordered = streams.to_vec();
-            ordered.sort_by_key(|&(name, _)| {
-                (name.encode_utf16().count(), name.to_ascii_uppercase())
-            });
+            ordered
+                .sort_by_key(|&(name, _)| (name.encode_utf16().count(), name.to_ascii_uppercase()));
             let n = ordered.len();
             assert!(n <= 3, "test builder supports at most three streams");
 
@@ -1290,8 +1275,7 @@ mod tests {
             let mut total_sectors = 2usize;
             for &(_, bytes) in &ordered {
                 let padded_len = bytes.len().max(4096);
-                let padded_len =
-                    (padded_len + SECTOR_SIZE - 1) / SECTOR_SIZE * SECTOR_SIZE;
+                let padded_len = padded_len.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
                 let sector_count = padded_len / SECTOR_SIZE;
                 let start = total_sectors;
                 total_sectors += sector_count;
@@ -1301,10 +1285,7 @@ mod tests {
                 data[..bytes.len()].copy_from_slice(bytes);
                 datas.push(data);
             }
-            assert!(
-                total_sectors <= 128,
-                "test CFB must fit in one FAT sector"
-            );
+            assert!(total_sectors <= 128, "test CFB must fit in one FAT sector");
 
             let mut fat = vec![FREESECT; 128];
             fat[0] = FATSECT;
@@ -1445,9 +1426,7 @@ mod tests {
             base[2..4].copy_from_slice(&(((0xFFFu16) << 4) | 1u16).to_le_bytes());
             let mut std = Vec::new();
             std.extend_from_slice(&base);
-            std.extend_from_slice(
-                &("Normal".encode_utf16().count() as u16).to_le_bytes(),
-            );
+            std.extend_from_slice(&("Normal".encode_utf16().count() as u16).to_le_bytes());
             for unit in "Normal".encode_utf16() {
                 std.extend_from_slice(&unit.to_le_bytes());
             }
@@ -1461,11 +1440,7 @@ mod tests {
             let mut wd = vec![0u8; fkp_at + 512];
             set_u16_at(&mut wd, 0x00, 0xA5EC);
             set_u16_at(&mut wd, 0x02, 0x00C1);
-            set_u16_at(
-                &mut wd,
-                0x0A,
-                if encrypted { 0x0100 } else { 0 },
-            );
+            set_u16_at(&mut wd, 0x0A, if encrypted { 0x0100 } else { 0 });
             set_u16_at(&mut wd, 32, 14);
             set_u16_at(&mut wd, 62, 22);
             set_u32_at(&mut wd, 64 + 12, ccp_text);
@@ -1559,9 +1534,7 @@ mod tests {
             .any(|reason| reason == "doc_coverage_partial"));
 
         assert!(extract_chunks_from_path(&encrypted_path, "encrypted.doc", 1_000_000).is_err());
-        assert!(
-            extract_office_or_pdf_text_from_bytes(&encrypted_path, &encrypted_bytes).is_none()
-        );
+        assert!(extract_office_or_pdf_text_from_bytes(&encrypted_path, &encrypted_bytes).is_none());
         let flags = extract_office_structural_coverage_flags(&encrypted_path, &encrypted_bytes);
         assert!(flags.parse_incomplete);
         assert!(flags

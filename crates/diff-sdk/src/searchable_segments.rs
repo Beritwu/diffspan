@@ -254,13 +254,11 @@ fn object_authorization(entry: &SegmentInput, authorized_scopes: &[&str]) -> Opt
     // never part of an authorized object: an object inside them is recorded
     // with location metadata only, even when reached through `.`/`..`
     // components or `\` separators.
-    if segments
-        .iter()
-        .any(|segment| is_sensitive_path_segment(segment))
-    {
-        return Some(false);
-    }
-    Some(true)
+    Some(
+        !segments
+            .iter()
+            .any(|segment| is_sensitive_path_segment(segment)),
+    )
 }
 
 /// Whether one normalized path segment names a sensitive tree or secret file.

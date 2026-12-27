@@ -1,6 +1,6 @@
 [package]
 name = "diff-formats"
-description = "Structured format adapters (JSON, XML) with source spans for DiffSpan"
+description = "Core DiffSpan format parsers: Office, PDF, OCR, archives, images, and legacy encodings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

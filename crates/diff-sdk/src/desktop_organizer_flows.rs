@@ -4375,7 +4375,10 @@ mod tests {
             Ok(())
         })
         .expect_err("symlink inside source must fail closed");
-        assert!(error.contains("symlink not supported"), "{error}");
+        assert!(
+            error.contains("symlink or reparse point not supported"),
+            "{error}"
+        );
         assert!(!copy_called.load(Ordering::SeqCst));
         assert!(!to.exists());
         assert_eq!(
@@ -4719,10 +4722,7 @@ mod tests {
             matches!(&error, DesktopDraftsError::TargetOccupied(_)),
             "unexpected error: {error:?}"
         );
-        assert_eq!(
-            fs::read(&raced).expect("read raced target"),
-            b"raced bytes"
-        );
+        assert_eq!(fs::read(&raced).expect("read raced target"), b"raced bytes");
         fs::remove_dir_all(&root).expect("clean occupied root");
     }
 
@@ -4792,12 +4792,9 @@ mod tests {
         };
 
         let root = make_root("conflict-gate");
-        std::fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n")
-            .expect("write d1 draft");
-        std::fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n")
-            .expect("write d2 draft");
-        std::fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n")
-            .expect("write d3 draft");
+        std::fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n").expect("write d1 draft");
+        std::fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n").expect("write d2 draft");
+        std::fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n").expect("write d3 draft");
 
         let mut config = DesktopDraftsConfig::new(root.clone());
         config.baseline_name = Some("d1.md".to_string());

@@ -6,17 +6,15 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::types::{CompareOutcome, CompareResponse, ResponseStatus, SdkError};
+#[cfg(feature = "directory")]
+use diff_core::manifest_delta::{MoveAnalysisReport, MoveCandidate, MoveStatus};
 use diff_core::{
     BytesVerdict, Change, ChangeKind, CompareError, CompareMode, CompareResult, CoverageState,
     ErrorCode, Importance, SemanticVerdict, Side,
 };
 #[cfg(feature = "directory")]
-use diff_core::manifest_delta::{MoveAnalysisReport, MoveCandidate, MoveStatus};
-#[cfg(feature = "directory")]
-use diff_local::scan::{
-    DirectoryReport, DirectoryState, PairOutcome, SemanticSkip, UnknownReason,
-};
-use crate::types::{CompareOutcome, CompareResponse, ResponseStatus, SdkError};
+use diff_local::scan::{DirectoryReport, DirectoryState, PairOutcome, SemanticSkip, UnknownReason};
 
 const PATH_TOKEN: &str = "\u{E000}";
 const USER_TOKEN: &str = "\u{E001}";
@@ -27,10 +25,10 @@ pub fn sanitize_report_text(raw: &str) -> String {
     let mut env_paths: Vec<String> = ["USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())
-        .map(|value| value.trim_end_matches(|c| c == '\\' || c == '/').to_string())
+        .map(|value| value.trim_end_matches(['\\', '/']).to_string())
         .filter(|value| value.chars().count() >= 2)
         .collect();
-    env_paths.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    env_paths.sort_by_key(|value| std::cmp::Reverse(value.chars().count()));
     env_paths.dedup();
     for value in &env_paths {
         text = replace_ci(&text, value, PATH_TOKEN);
@@ -48,7 +46,7 @@ pub fn sanitize_report_text(raw: &str) -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| value.chars().count() >= 2)
         .collect();
-    env_users.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    env_users.sort_by_key(|value| std::cmp::Reverse(value.chars().count()));
     env_users.dedup();
     for value in &env_users {
         text = replace_ci_word_boundary(&text, value, USER_TOKEN);
@@ -475,7 +473,11 @@ fn unknown_reason_label(reason: UnknownReason) -> &'static str {
 #[cfg(feature = "directory")]
 fn pair_outcome_label(outcome: &PairOutcome) -> String {
     match outcome {
-        PairOutcome::Compared { result, semantic_skip, .. } => match semantic_skip {
+        PairOutcome::Compared {
+            result,
+            semantic_skip,
+            ..
+        } => match semantic_skip {
             Some(SemanticSkip::QuickMetadataMatch) => "快速预检匹配（未逐字节核对）".to_string(),
             Some(SemanticSkip::ThresholdExceeded { .. }) => {
                 if result.bytes.verdict == BytesVerdict::Different {
@@ -502,7 +504,11 @@ fn pair_outcome_label(outcome: &PairOutcome) -> String {
                 }
             }
         },
-        PairOutcome::TypeConflict { left_is_dir, right_is_dir, .. } => match (*left_is_dir, *right_is_dir) {
+        PairOutcome::TypeConflict {
+            left_is_dir,
+            right_is_dir,
+            ..
+        } => match (*left_is_dir, *right_is_dir) {
             (true, false) => "文件与目录类型冲突（左侧目录、右侧文件）".to_string(),
             (false, true) => "文件与目录类型冲突（左侧文件、右侧目录）".to_string(),
             _ => "文件与目录类型冲突".to_string(),
@@ -624,9 +630,7 @@ fn render_directory(out: &mut String, report: &DirectoryReport, redact_paths: bo
         out.push_str("</ul></div>");
     }
     if let Some(drift) = &report.drift {
-        out.push_str(
-            "<div class=\"notice warn\" role=\"note\"><h3>比对期间检测到目录变动</h3>",
-        );
+        out.push_str("<div class=\"notice warn\" role=\"note\"><h3>比对期间检测到目录变动</h3>");
         if !drift.detail.is_empty() {
             let _ = write!(out, "<p>{}</p>", clean_text(&drift.detail, redact_paths));
         }
@@ -956,10 +960,8 @@ mod tests {
         assert!(html.contains("无变更明细（未据此判定等价）"));
         assert!(!html.contains("按规则等价"));
 
-        let path = std::env::temp_dir().join(format!(
-            "diff-sdk-html-report-{}.html",
-            unique_suffix()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("diff-sdk-html-report-{}.html", unique_suffix()));
         let written = write_compare_response_html(&path, "报告", &response, true).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(written, bytes.len());
@@ -983,10 +985,8 @@ mod tests {
                 right: ByteInput::utf8("alpha\nbeta\n"),
             },
         });
-        let path = std::env::temp_dir().join(format!(
-            "diff-sdk-html-checked-{}.html",
-            unique_suffix()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("diff-sdk-html-checked-{}.html", unique_suffix()));
         let sentinel: &[u8] = b"existing-report-sentinel";
         std::fs::write(&path, sentinel).unwrap();
 

@@ -1,6 +1,6 @@
 [package]
 name = "diff-core"
-description = "Headless read-only comparison kernel for DiffSpan: request/result contract, byte verification and text rules"
+description = "Core DiffSpan engine: deterministic byte, text, and CSV comparison with fail-closed verdicts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
