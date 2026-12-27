@@ -2779,6 +2779,7 @@ impl StdioToolServer {
         let pointers = [
             "/unique_units",
             "/blocked",
+            "/blocked_pairs",
             "/group_report/drafts",
             "/group_report/content_groups",
             "/group_report/normalized_groups",
@@ -3184,6 +3185,12 @@ impl StdioToolServer {
             ));
         }
         let mut members: Vec<GroupMember> = Vec::new();
+        let mut member_office_meta: Vec<(
+            PathBuf,
+            Vec<u8>,
+            String,
+            diff_sdk::ai_draft_groups::OfficeStructuralCoverageFlags,
+        )> = Vec::new();
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut skipped_files = 0usize;
         let mut scanned_files = 0usize;
@@ -3274,6 +3281,17 @@ impl StdioToolServer {
                         )
                     },
                 )?;
+                let raw_key = diff_sdk::ai_draft_groups::content_key(&bytes);
+                let structural_flags =
+                    diff_sdk::ai_draft_groups::inspect_office_structural_coverage(
+                        &resolved, &bytes,
+                    );
+                let raw_office_bytes = if structural_flags.doc_kind != "none" {
+                    bytes.clone()
+                } else {
+                    Vec::new()
+                };
+                let resolved_for_meta = resolved.clone();
                 let fmt_kind = known_office_or_archive_format(&resolved, Some(&bytes));
                 if let Some(kind) = fmt_kind {
                     format_coverage
@@ -3314,6 +3332,12 @@ impl StdioToolServer {
                     DraftVariant::new(rel, draft_bytes),
                     dialect,
                 ));
+                member_office_meta.push((
+                    resolved_for_meta,
+                    raw_office_bytes,
+                    raw_key,
+                    structural_flags,
+                ));
             }
         }
         if members.is_empty() {
@@ -3333,7 +3357,123 @@ impl StdioToolServer {
         let rules = NormalizationRules::typography_defaults();
         let baseline_index = 0usize;
         let group_report = group_drafts(&members, baseline_index, &rules);
-        let removal_report = assess_removals(&members, baseline_index, &rules);
+        let mut removal_report = assess_removals(&members, baseline_index, &rules);
+        for assessment in &mut removal_report.assessments {
+            let removed_indices = assessment.removed_indices.clone();
+            let surviving_indices: Vec<usize> = (0..members.len())
+                .filter(|i| !removed_indices.contains(i))
+                .collect();
+            for &idx in &removed_indices {
+                let Some((cand_path, cand_raw, cand_key, cand_flags)) =
+                    member_office_meta.get(idx)
+                else {
+                    continue;
+                };
+                if cand_flags.doc_kind == "none" {
+                    continue;
+                }
+                if surviving_indices
+                    .iter()
+                    .any(|&s_idx| member_office_meta[s_idx].2 == *cand_key)
+                {
+                    continue;
+                }
+                let covered_by_survivor = !cand_flags.requires_manual_review()
+                    && surviving_indices.iter().any(|&s_idx| {
+                        member_office_meta[s_idx].3.doc_kind != "none"
+                            && diff_sdk::ai_draft_groups::verify_step2_delete_coverage(
+                                &member_office_meta[s_idx].0,
+                                &member_office_meta[s_idx].1,
+                                cand_path,
+                                cand_raw,
+                                &rules,
+                            )
+                            .auto_delete_allowed
+                    });
+                if covered_by_survivor {
+                    continue;
+                }
+                let detail = if !cand_flags.review_reasons.is_empty() {
+                    format!(
+                        "office_structural_coverage_gap: {} [{}]",
+                        cand_flags.doc_kind,
+                        cand_flags.review_reasons.join(", ")
+                    )
+                } else {
+                    format!(
+                        "office_structural_coverage_gap: non_identical_{}_requires_review",
+                        cand_flags.doc_kind
+                    )
+                };
+                let gap = diff_sdk::ai_draft_groups::CoverageGap {
+                    draft_name: members
+                        .get(idx)
+                        .map(|member| member.draft.name.clone())
+                        .unwrap_or_default(),
+                    draft_index: idx,
+                    kind: diff_sdk::ai_draft_groups::CoverageGapKind::PartialCoverage,
+                    detail: detail.clone(),
+                };
+                if !removal_report
+                    .coverage_gaps
+                    .iter()
+                    .any(|g| g.draft_index == gap.draft_index && g.detail == gap.detail)
+                {
+                    removal_report.coverage_gaps.push(gap.clone());
+                }
+                if !assessment
+                    .coverage_gaps
+                    .iter()
+                    .any(|g| g.draft_index == gap.draft_index && g.detail == gap.detail)
+                {
+                    assessment.coverage_gaps.push(gap.clone());
+                }
+                coverage_partial = true;
+                if matches!(
+                    assessment.decision,
+                    diff_sdk::ai_draft_groups::RemovalDecision::Allowed
+                ) {
+                    assessment.decision = diff_sdk::ai_draft_groups::RemovalDecision::Blocked(
+                        diff_sdk::ai_draft_groups::RemovalBlockReason {
+                            member_index: removed_indices.first().copied().unwrap_or(idx),
+                            member_name: assessment
+                                .removed_names
+                                .first()
+                                .cloned()
+                                .unwrap_or_default(),
+                            second_index: removed_indices.get(1).copied(),
+                            second_name: assessment.removed_names.get(1).cloned(),
+                            unique_content_loss: false,
+                            unreadable_or_truncated: true,
+                            lost_units: Vec::new(),
+                            coverage_gaps: assessment.coverage_gaps.clone(),
+                            substantive_rewrite_or_order_loss: false,
+                            block_reasons: vec!["office_structural_coverage_gap".to_string()],
+                        },
+                    );
+                } else if let diff_sdk::ai_draft_groups::RemovalDecision::Blocked(reason) =
+                    &mut assessment.decision
+                {
+                    reason.unreadable_or_truncated = true;
+                    if !reason
+                        .coverage_gaps
+                        .iter()
+                        .any(|g| g.draft_index == gap.draft_index && g.detail == gap.detail)
+                    {
+                        reason.coverage_gaps.push(gap.clone());
+                    }
+                    if !reason
+                        .block_reasons
+                        .iter()
+                        .any(|r| r == "office_structural_coverage_gap")
+                    {
+                        reason
+                            .block_reasons
+                            .push("office_structural_coverage_gap".to_string());
+                    }
+                }
+            }
+        }
         let mut seen_content: BTreeMap<String, ()> = BTreeMap::new();
         let mut dedup_saved_bytes = 0usize;
         for member in &members {
@@ -3364,7 +3504,26 @@ impl StdioToolServer {
                 .iter()
                 .filter(|assessment| !assessment.pair && !assessment.decision.is_allowed())
                 .collect();
-        let blocked_count = blocked_assessments.len();
+        let single_blocked_indices: BTreeSet<usize> = blocked_assessments
+            .iter()
+            .flat_map(|assessment| assessment.removed_indices.iter().copied())
+            .collect();
+        let pair_blocked_assessments: Vec<&diff_sdk::ai_draft_groups::RemovalAssessment> =
+            removal_report
+                .assessments
+                .iter()
+                .filter(|assessment| assessment.pair && !assessment.decision.is_allowed())
+                .collect();
+        let pair_only_blocked_count = pair_blocked_assessments
+            .iter()
+            .filter(|assessment| {
+                assessment
+                    .removed_indices
+                    .iter()
+                    .all(|idx| !single_blocked_indices.contains(idx))
+            })
+            .count();
+        let blocked_count = blocked_assessments.len() + pair_only_blocked_count;
         let mut markdown = format!(
             "== diffspan_drafts: {} drafts, {} blocked from removal ==\n",
             members.len(),
@@ -3441,6 +3600,53 @@ impl StdioToolServer {
                 "coverage_gaps": gap_kinds,
             }));
         }
+        let mut blocked_pairs_json = Vec::new();
+        if !pair_blocked_assessments.is_empty() {
+            markdown.push_str("blocked pair removals:\n");
+        }
+        for assessment in &pair_blocked_assessments {
+            let (unique_loss, unreadable, lost_locations, gap_kinds) = match &assessment.decision {
+                diff_sdk::ai_draft_groups::RemovalDecision::Blocked(reason) => {
+                    let locations: Vec<String> = reason
+                        .lost_units
+                        .iter()
+                        .map(|unit| format!("{}:{}", unit.draft_name, unit.line.unwrap_or(0)))
+                        .collect();
+                    let gaps: Vec<String> = reason
+                        .coverage_gaps
+                        .iter()
+                        .map(|gap| gap.kind.as_str().to_string())
+                        .collect();
+                    (
+                        reason.unique_content_loss,
+                        reason.unreadable_or_truncated,
+                        locations,
+                        gaps,
+                    )
+                }
+                diff_sdk::ai_draft_groups::RemovalDecision::Allowed => {
+                    (false, false, Vec::new(), Vec::new())
+                }
+            };
+            let pair_name = assessment.removed_names.join(" + ");
+            markdown.push_str(&format!(
+                "- {pair_name}: blocked (unique_content_loss={unique_loss}, unreadable_or_truncated={unreadable})"
+            ));
+            if !lost_locations.is_empty() {
+                markdown.push_str(&format!(" lost=[{}]", lost_locations.join(", ")));
+            }
+            if !gap_kinds.is_empty() {
+                markdown.push_str(&format!(" gaps=[{}]", gap_kinds.join(", ")));
+            }
+            markdown.push('\n');
+            blocked_pairs_json.push(json!({
+                "member_names": assessment.removed_names.clone(),
+                "unique_content_loss": unique_loss,
+                "unreadable_or_truncated": unreadable,
+                "lost_unit_locations": lost_locations,
+                "coverage_gaps": gap_kinds,
+            }));
+        }
         if unsupported_files > 0 {
             markdown.push_str(&format!(
                 "! coverage partial: {unsupported_files} unsupported/archive/binary drafts were skipped\n"
@@ -3500,6 +3706,8 @@ impl StdioToolServer {
             "unique_units": unit_locations,
             "assessments": assessments_json,
             "blocked": blocked_json,
+            "blocked_pair_removals": pair_blocked_assessments.len(),
+            "blocked_pairs": blocked_pairs_json,
         });
         self.sanitize_payload(&mut payload);
         let mut markdown = redact_secret_patterns(&markdown);
@@ -6522,7 +6730,7 @@ mod tests {
             .run_diffspan_drafts(&json!({"paths": ["contract_v2.docx", "contract_v1.docx"]}))
             .expect("drafts on docx");
         assert!(
-            drafts_out.markdown.contains("1 blocked from removal")
+            drafts_out.markdown.contains("2 blocked from removal")
                 && drafts_out.markdown.contains("Beta99"),
             "drafts_md={}",
             drafts_out.markdown
@@ -7123,5 +7331,77 @@ mod tests {
         assert!(notes.contains("! format coverage notes: docx ("));
         assert!(notes.contains(docx_limitations));
         assert!(!notes.contains("extracted text/flattened view only"));
+    }
+
+    #[test]
+    fn p3_1_diffspan_drafts_blocks_swapped_numeric_rewrites_pair_removals_and_office_media() {
+        let root = create_temp_dir();
+        let mut server =
+            StdioToolServer::new_high_leverage(root.clone(), 1_048_576, vec![], None).unwrap();
+
+        // Case 1: swapped numeric values between otherwise matching paragraphs.
+        std::fs::write(root.join("swap_a.md"), b"Item A\n30\nItem B\n90\n").unwrap();
+        std::fs::write(root.join("swap_b.md"), b"Item A\n90\nItem B\n30\n").unwrap();
+        let out = server
+            .run_diffspan_drafts(&json!({
+                "paths": ["swap_a.md", "swap_b.md"],
+                "format": "json"
+            }))
+            .expect("drafts on swapped numeric rewrites");
+        let payload = &out.payload;
+        assert!(payload["blocked_from_removal"].as_u64().unwrap_or(0) >= 2);
+
+        // Case 2: shared content present only in a pair of drafts.
+        std::fs::write(root.join("pair_a.md"), b"p1\nshared_extra\np2\n").unwrap();
+        std::fs::write(root.join("pair_b.md"), b"p1\nshared_extra\np2\n").unwrap();
+        std::fs::write(root.join("pair_c.md"), b"p1\np2\n").unwrap();
+        let out = server
+            .run_diffspan_drafts(&json!({
+                "paths": ["pair_a.md", "pair_b.md", "pair_c.md"],
+                "format": "json"
+            }))
+            .expect("drafts on pair-only shared content");
+        let payload = &out.payload;
+        let markdown = &out.markdown;
+        assert!(payload["blocked_pair_removals"].as_u64().unwrap_or(0) >= 1);
+        assert!(payload["blocked_from_removal"].as_u64().unwrap_or(0) >= 1);
+        assert!(!payload["blocked_pairs"].as_array().unwrap().is_empty());
+        assert!(markdown.contains("blocked pair removals:"));
+
+        // Case 3: same visible text in .docx files with different embedded media.
+        let doc_xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Same contract body</w:t></w:r></w:p></w:body></w:document>"#;
+        let img_a = root.join("img_a.docx");
+        let img_b = root.join("img_b.docx");
+        fs::write(
+            &img_a,
+            test_stored_zip(&[
+                ("word/document.xml", doc_xml.as_slice()),
+                ("word/media/image1.png", b"IMG-A".as_slice()),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &img_b,
+            test_stored_zip(&[
+                ("word/document.xml", doc_xml.as_slice()),
+                ("word/media/image1.png", b"IMG-B".as_slice()),
+            ]),
+        )
+        .unwrap();
+        let out = server
+            .run_diffspan_drafts(&json!({
+                "paths": ["img_a.docx", "img_b.docx"],
+                "format": "json"
+            }))
+            .expect("drafts on docx with different embedded media");
+        let payload = &out.payload;
+        assert_eq!(payload["blocked_from_removal"].as_u64().unwrap_or(0), 2);
+        assert!(payload["partial_coverage"] == json!(true));
+        assert!(!payload["removal_report"]["coverage_gaps"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let _ = cleanup_temp_dir(&root);
     }
 }

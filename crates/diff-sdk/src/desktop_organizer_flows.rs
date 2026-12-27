@@ -3034,7 +3034,8 @@ pub struct MergePreview {
     pub lines: Vec<String>,
     /// Merged text (`lines` joined by LF with a trailing LF when non-empty).
     pub merged_text: String,
-    /// Unique trailing paragraphs included in the merge, in report order.
+    /// Unique head, middle, and tail paragraphs (and CSV cells) included in
+    /// the merge, in report order.
     pub unique_paragraphs_included: Vec<UniqueParagraph>,
     /// Conflicts detected while applying edits; the first edit wins.
     pub conflicts: Vec<MergeConflict>,
@@ -3056,6 +3057,9 @@ pub struct SaveAsPlan {
     /// Source-draft digests captured when the plan was prepared.
     #[serde(default)]
     pub source_revisions: BTreeMap<String, ContentRevision>,
+    /// Number of substantive conflicts present when the plan was prepared.
+    #[serde(default)]
+    pub unresolved_conflict_count: usize,
     /// Always `true`: confirmation is required before any write.
     pub requires_explicit_confirmation: bool,
 }
@@ -3102,6 +3106,9 @@ pub enum DesktopDraftsError {
     TargetOccupied(String),
     /// The merged preview contains only whitespace.
     EmptyPreview,
+    /// The merge preview has unresolved substantive conflicts that require
+    /// explicit acknowledgement before Save-As.
+    UnresolvedConflicts(usize),
     /// A source draft changed after the plan was prepared.
     StaleSource {
         /// Name of the changed draft.
@@ -3144,6 +3151,10 @@ impl fmt::Display for DesktopDraftsError {
                 write!(f, "Save-As target `{path}` already exists")
             }
             DesktopDraftsError::EmptyPreview => write!(f, "Save-As preview is empty"),
+            DesktopDraftsError::UnresolvedConflicts(count) => write!(
+                f,
+                "The merge preview has unresolved substantive conflicts that require explicit acknowledgement before Save-As ({count})"
+            ),
             DesktopDraftsError::StaleSource {
                 draft_name,
                 expected,
@@ -3379,12 +3390,16 @@ pub struct DesktopDraftsFlow {
     groups: Vec<DraftGroupView>,
     /// Substantive edits per draft (only drafts with major changes).
     substantive_edits: Vec<SubstantiveEdit>,
-    /// Unique trailing paragraphs across the workspace.
+    /// Unique paragraph and cell units across the workspace.
     unique_paragraphs: Vec<UniqueParagraph>,
+    /// Draft paths whose single-draft removal is hard-blocked.
+    removal_blocked_paths: Vec<String>,
     /// Keep-locked draft names.
     keep_locks: BTreeSet<String>,
     /// Drafts accepted into the merge preview.
     accepted: BTreeSet<String>,
+    /// Drafts explicitly confirmed by the caller via lock/accept.
+    explicitly_accepted: BTreeSet<String>,
     /// Cached merge preview.
     preview: Option<MergePreview>,
     /// Pending Save-As plan.
@@ -3463,7 +3478,14 @@ impl DesktopDraftsFlow {
         let unique_paragraphs: Vec<UniqueParagraph> = removal_report
             .unique_units
             .iter()
-            .filter(|unit| unit.kind == UniqueUnitKind::TrailingParagraph)
+            .filter(|unit| {
+                matches!(
+                    unit.kind,
+                    UniqueUnitKind::UniqueParagraph
+                        | UniqueUnitKind::TrailingParagraph
+                        | UniqueUnitKind::CsvCell
+                )
+            })
             .map(|unit| UniqueParagraph {
                 draft_name: unit.draft_name.clone(),
                 draft_index: unit.draft_index,
@@ -3472,6 +3494,17 @@ impl DesktopDraftsFlow {
                 normalized_content: unit.normalized_content.clone(),
             })
             .collect();
+
+        let mut removal_blocked_paths: Vec<String> = Vec::new();
+        for assessment in &removal_report.assessments {
+            if !assessment.pair && !assessment.decision.is_allowed() {
+                if let Some(name) = assessment.removed_names.first() {
+                    if !removal_blocked_paths.contains(name) {
+                        removal_blocked_paths.push(name.clone());
+                    }
+                }
+            }
+        }
 
         let mut accepted: BTreeSet<String> = BTreeSet::new();
         for edit in &substantive_edits {
@@ -3486,8 +3519,10 @@ impl DesktopDraftsFlow {
             groups,
             substantive_edits,
             unique_paragraphs,
+            removal_blocked_paths,
             keep_locks: BTreeSet::new(),
             accepted,
+            explicitly_accepted: BTreeSet::new(),
             preview: None,
             pending_save: None,
             focus_group: None,
@@ -3517,9 +3552,15 @@ impl DesktopDraftsFlow {
         &self.substantive_edits
     }
 
-    /// Unique trailing paragraphs across all drafts.
+    /// Unique paragraph and cell units across all drafts.
     pub fn unique_paragraphs(&self) -> &[UniqueParagraph] {
         &self.unique_paragraphs
+    }
+
+    /// Draft paths whose single-draft removal is hard-blocked by content loss,
+    /// substantive rewrite/order loss, or coverage gaps.
+    pub fn removal_blocked_paths(&self) -> &[String] {
+        &self.removal_blocked_paths
     }
 
     /// Unique trailing paragraphs carried by one draft.
@@ -3666,6 +3707,7 @@ impl DesktopDraftsFlow {
         self.ensure_draft(draft_name)?;
         self.keep_locks.insert(draft_name.to_string());
         self.accepted.insert(draft_name.to_string());
+        self.explicitly_accepted.insert(draft_name.to_string());
         self.invalidate_pending();
         Ok(())
     }
@@ -3690,6 +3732,7 @@ impl DesktopDraftsFlow {
     pub fn accept_edits(&mut self, draft_name: &str) -> Result<(), DesktopDraftsError> {
         self.ensure_draft(draft_name)?;
         self.accepted.insert(draft_name.to_string());
+        self.explicitly_accepted.insert(draft_name.to_string());
         self.invalidate_pending();
         Ok(())
     }
@@ -3706,6 +3749,7 @@ impl DesktopDraftsFlow {
             return Err(DesktopDraftsError::KeepLocked(draft_name.to_string()));
         }
         self.accepted.remove(draft_name);
+        self.explicitly_accepted.remove(draft_name);
         self.invalidate_pending();
         Ok(())
     }
@@ -3737,8 +3781,9 @@ impl DesktopDraftsFlow {
     /// Major changes of included drafts are applied in workspace order
     /// against baseline lines (the first edit wins; conflicting later edits
     /// are recorded in `conflicts`). Right-only changes and the unique
-    /// trailing paragraphs of included drafts are appended in deterministic
-    /// order. Keep-locked drafts are always included.
+    /// head/middle/tail paragraphs and CSV cells of included drafts are
+    /// appended in deterministic order. Keep-locked drafts are always
+    /// included.
     ///
     /// # Errors
     ///
@@ -3827,7 +3872,41 @@ impl DesktopDraftsFlow {
                         }
                     }
                     None => {
-                        applied.insert(index_zero, (draft.name.clone(), new_value));
+                        applied.insert(index_zero, (draft.name.clone(), new_value.clone()));
+                        let baseline_text = &baseline_lines[index_zero];
+                        let substantive_rewrite = if baseline_text.trim().is_empty() {
+                            false
+                        } else {
+                            match &new_value {
+                                Some(cand_text) => {
+                                    let baseline_tokens: Vec<&str> =
+                                        baseline_text.split_whitespace().collect();
+                                    let cand_tokens: Vec<&str> =
+                                        cand_text.split_whitespace().collect();
+                                    baseline_tokens != cand_tokens
+                                        && crate::ai_draft_groups::normalized_key(
+                                            baseline_text.as_bytes(),
+                                            &self.config.normalization,
+                                        ) != crate::ai_draft_groups::normalized_key(
+                                            cand_text.as_bytes(),
+                                            &self.config.normalization,
+                                        )
+                                }
+                                None => true,
+                            }
+                        };
+                        if substantive_rewrite
+                            && !self.explicitly_accepted.contains(&draft.name)
+                            && !locked
+                        {
+                            conflicts.push(MergeConflict {
+                                left_line,
+                                first_draft: baseline_name.clone(),
+                                second_draft: draft.name.clone(),
+                                first_text: baseline_text.clone(),
+                                second_text: new_value.unwrap_or_default(),
+                            });
+                        }
                     }
                 }
             }
@@ -3909,6 +3988,7 @@ impl DesktopDraftsFlow {
             bytes: u64::try_from(preview.merged_text.len()).unwrap_or(u64::MAX),
             merged_text: preview.merged_text.clone(),
             source_revisions: self.source_revisions_map(),
+            unresolved_conflict_count: preview.conflicts.len(),
             requires_explicit_confirmation: true,
         };
         self.pending_save = Some(plan.clone());
@@ -3921,7 +4001,10 @@ impl DesktopDraftsFlow {
     /// `explicit_confirmation` must be `true`; otherwise no write occurs and
     /// [`DesktopDraftsError::ConfirmationRequired`] is returned. `plan_digest`
     /// must equal the digest returned by
-    /// [`prepare_save_as`](Self::prepare_save_as).
+    /// [`prepare_save_as`](Self::prepare_save_as). Unresolved substantive
+    /// conflicts are not acknowledged by this shorthand; use
+    /// [`confirm_save_as_with_options`](Self::confirm_save_as_with_options)
+    /// when the caller has explicitly acknowledged them.
     ///
     /// # Errors
     ///
@@ -3929,6 +4012,7 @@ impl DesktopDraftsFlow {
     /// [`DesktopDraftsError::ConfirmationRequired`],
     /// [`DesktopDraftsError::NoPreparedSave`],
     /// [`DesktopDraftsError::PlanMismatch`],
+    /// [`DesktopDraftsError::UnresolvedConflicts`],
     /// [`DesktopDraftsError::TargetOccupied`],
     /// [`DesktopDraftsError::Io`] or
     /// [`DesktopDraftsError::ReadbackMismatch`].
@@ -3936,6 +4020,28 @@ impl DesktopDraftsFlow {
         &mut self,
         plan_digest: &str,
         explicit_confirmation: bool,
+    ) -> Result<SaveAsReceipt, DesktopDraftsError> {
+        self.confirm_save_as_with_options(plan_digest, explicit_confirmation, false)
+    }
+
+    /// Confirm a prepared Save-As with explicit control over unresolved
+    /// substantive conflicts.
+    ///
+    /// When `acknowledge_conflicts` is `false`, a plan with unresolved
+    /// substantive conflicts is rejected with
+    /// [`DesktopDraftsError::UnresolvedConflicts`] before any write occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as
+    /// [`confirm_save_as`](Self::confirm_save_as), plus
+    /// [`DesktopDraftsError::UnresolvedConflicts`] when conflicts have not
+    /// been acknowledged.
+    pub fn confirm_save_as_with_options(
+        &mut self,
+        plan_digest: &str,
+        explicit_confirmation: bool,
+        acknowledge_conflicts: bool,
     ) -> Result<SaveAsReceipt, DesktopDraftsError> {
         if self.cancelled {
             return Err(DesktopDraftsError::Cancelled);
@@ -3949,6 +4055,11 @@ impl DesktopDraftsFlow {
             .ok_or(DesktopDraftsError::NoPreparedSave)?;
         if plan.preview_digest.as_str() != plan_digest {
             return Err(DesktopDraftsError::PlanMismatch);
+        }
+        if plan.unresolved_conflict_count > 0 && !acknowledge_conflicts {
+            return Err(DesktopDraftsError::UnresolvedConflicts(
+                plan.unresolved_conflict_count,
+            ));
         }
         if plan.merged_text.trim().is_empty() {
             return Err(DesktopDraftsError::EmptyPreview);
@@ -4613,5 +4724,217 @@ mod tests {
             b"raced bytes"
         );
         fs::remove_dir_all(&root).expect("clean occupied root");
+    }
+
+    #[test]
+    fn p3_1_desktop_drafts_preserves_head_middle_tail_unique_paragraphs() {
+        let make_root = |label: &str| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "diff-sdk-desktop-drafts-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("create temp workspace");
+            root
+        };
+
+        let root = make_root("unique-units");
+        std::fs::write(root.join("base.md"), "shared-1\nshared-2\nshared-3\n")
+            .expect("write base draft");
+        std::fs::write(
+            root.join("head.md"),
+            "unique-head\nshared-1\nshared-2\nshared-3\n",
+        )
+        .expect("write head draft");
+        std::fs::write(
+            root.join("middle.md"),
+            "shared-1\nunique-mid\nshared-2\nshared-3\n",
+        )
+        .expect("write middle draft");
+        std::fs::write(
+            root.join("tail.md"),
+            "shared-1\nshared-2\nshared-3\nunique-tail\n",
+        )
+        .expect("write tail draft");
+
+        let mut config = DesktopDraftsConfig::new(root.clone());
+        config.baseline_name = Some("base.md".to_string());
+        let flow = DesktopDraftsFlow::open(config).expect("open drafts flow");
+
+        for expected in ["unique-head", "unique-mid", "unique-tail"] {
+            assert!(
+                flow.unique_paragraphs()
+                    .iter()
+                    .any(|paragraph| paragraph.content.as_str() == expected),
+                "missing unique paragraph `{expected}`"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).expect("clean unique-units root");
+    }
+
+    #[test]
+    fn p3_1_desktop_drafts_blocks_30_to_90_removal_and_gates_unresolved_conflicts() {
+        let make_root = |label: &str| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "diff-sdk-desktop-drafts-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("create temp workspace");
+            root
+        };
+
+        let root = make_root("conflict-gate");
+        std::fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n")
+            .expect("write d1 draft");
+        std::fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n")
+            .expect("write d2 draft");
+        std::fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n")
+            .expect("write d3 draft");
+
+        let mut config = DesktopDraftsConfig::new(root.clone());
+        config.baseline_name = Some("d1.md".to_string());
+        let mut flow = DesktopDraftsFlow::open(config).expect("open drafts flow");
+
+        for name in ["d1.md", "d2.md", "d3.md"] {
+            assert!(
+                flow.removal_blocked_paths()
+                    .iter()
+                    .any(|path| path.as_str() == name),
+                "missing blocked removal path `{name}`"
+            );
+        }
+
+        let target = root.join("merged.md");
+        let plan = flow.prepare_save_as(&target).expect("prepare save-as");
+        assert_eq!(plan.unresolved_conflict_count, 2);
+
+        let error = flow
+            .confirm_save_as(plan.preview_digest.as_str(), true)
+            .expect_err("unacknowledged conflict must fail");
+        assert_eq!(error, DesktopDraftsError::UnresolvedConflicts(2));
+        assert!(!target.exists());
+
+        let receipt = flow
+            .confirm_save_as_with_options(plan.preview_digest.as_str(), true, true)
+            .expect("acknowledged save-as must succeed");
+        assert!(receipt.readback_verified);
+        assert!(target.exists());
+
+        let swapped_root = make_root("swapped-numbers");
+        std::fs::write(swapped_root.join("a.md"), "Item A\n30\nItem B\n90\n")
+            .expect("write swapped a draft");
+        std::fs::write(swapped_root.join("b.md"), "Item A\n90\nItem B\n30\n")
+            .expect("write swapped b draft");
+
+        let mut swapped_config = DesktopDraftsConfig::new(swapped_root.clone());
+        swapped_config.baseline_name = Some("a.md".to_string());
+        let swapped_flow =
+            DesktopDraftsFlow::open(swapped_config).expect("open swapped drafts flow");
+        for name in ["a.md", "b.md"] {
+            assert!(
+                swapped_flow
+                    .removal_blocked_paths()
+                    .iter()
+                    .any(|path| path.as_str() == name),
+                "missing swapped blocked removal path `{name}`"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).expect("clean conflict-gate root");
+        std::fs::remove_dir_all(&swapped_root).expect("clean swapped-numbers root");
+    }
+
+    #[test]
+    fn p3_rework1_two_draft_30_to_90_conflicts_and_gates_save_as() {
+        let make_root = |label: &str| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "diff-sdk-desktop-drafts-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("create temp workspace");
+            root
+        };
+
+        let root = make_root("two-draft-30-to-90");
+        std::fs::write(root.join("draft_a.md"), "Header\nTotal: 30\nFooter\n")
+            .expect("write draft_a");
+        std::fs::write(root.join("draft_b.md"), "Header\nTotal: 90\nFooter\n")
+            .expect("write draft_b");
+
+        let mut config = DesktopDraftsConfig::new(root.clone());
+        config.baseline_name = Some("draft_a.md".to_string());
+        let mut flow = DesktopDraftsFlow::open(config).expect("open drafts flow");
+
+        let preview = flow.build_merge_preview().expect("build merge preview");
+        assert_eq!(preview.conflicts.len(), 1);
+        assert_eq!(preview.conflicts[0].left_line, 2);
+        assert_eq!(preview.conflicts[0].first_draft, "draft_a.md");
+        assert_eq!(preview.conflicts[0].second_draft, "draft_b.md");
+        assert_eq!(preview.conflicts[0].first_text, "Total: 30");
+        assert_eq!(preview.conflicts[0].second_text, "Total: 90");
+
+        let target = root.join("merged.md");
+        let plan = flow.prepare_save_as(&target).expect("prepare save-as");
+        assert_eq!(plan.unresolved_conflict_count, 1);
+
+        let error = flow
+            .confirm_save_as(plan.preview_digest.as_str(), true)
+            .expect_err("unacknowledged conflict must fail");
+        assert_eq!(error, DesktopDraftsError::UnresolvedConflicts(1));
+        assert!(!target.exists());
+
+        let receipt = flow
+            .confirm_save_as_with_options(plan.preview_digest.as_str(), true, true)
+            .expect("acknowledged save-as must succeed");
+        assert!(receipt.readback_verified);
+        assert!(target.exists());
+
+        std::fs::remove_dir_all(&root).expect("clean two-draft root");
+
+        let unique_root = make_root("unique-paragraph");
+        std::fs::write(unique_root.join("draft_a.md"), "Header\nBody\n")
+            .expect("write unique draft_a");
+        std::fs::write(
+            unique_root.join("draft_b.md"),
+            "Header\nBody\nExtra unique paragraph\n",
+        )
+        .expect("write unique draft_b");
+
+        let mut unique_config = DesktopDraftsConfig::new(unique_root.clone());
+        unique_config.baseline_name = Some("draft_a.md".to_string());
+        let mut unique_flow =
+            DesktopDraftsFlow::open(unique_config).expect("open unique drafts flow");
+        unique_flow
+            .accept_edits("draft_b.md")
+            .expect("accept unique-paragraph draft");
+
+        let unique_preview = unique_flow
+            .build_merge_preview()
+            .expect("build unique merge preview");
+        assert!(unique_preview.conflicts.is_empty());
+
+        let unique_target = unique_root.join("merged.md");
+        let unique_plan = unique_flow
+            .prepare_save_as(&unique_target)
+            .expect("prepare unique save-as");
+        assert_eq!(unique_plan.unresolved_conflict_count, 0);
+        unique_flow
+            .confirm_save_as(unique_plan.preview_digest.as_str(), true)
+            .expect("save unique merge");
+        assert!(unique_target.exists());
+
+        std::fs::remove_dir_all(&unique_root).expect("clean unique-paragraph root");
     }
 }

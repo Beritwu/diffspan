@@ -23,12 +23,13 @@
 //! classification. [`assess_removals`] computes remaining coverage for each
 //! single draft and every pair of drafts, pinpoints the unique paragraphs
 //! (trailing and interior/head) and unique CSV fields/cells that removal
-//! would drop, and flags unreadable/truncated (incomplete-coverage) inputs as
-//! coverage gaps. Any removal of a draft that carries unique content —
-//! including any combination of two drafts whose combined removal drops
-//! unique content not covered by any surviving draft — and any removal that
-//! involves an unreadable or truncated input is hard-blocked
-//! ([`RemovalDecision::Blocked`]).
+//! would drop, detects substantive rewrites and line order or multiplicity
+//! loss, and flags unreadable/truncated (incomplete-coverage) inputs as
+//! coverage gaps. Any removal that drops unique content — including any
+//! combination of drafts whose combined removal drops unique content not
+//! covered by any surviving draft — loses a substantive rewrite or line
+//! order/multiplicity, or involves an unreadable or truncated input is
+//! hard-blocked ([`RemovalDecision::Blocked`]).
 
 #![forbid(unsafe_code)]
 
@@ -531,6 +532,10 @@ pub struct RemovalBlockReason {
     pub lost_units: Vec<UniqueContentUnit>,
     /// Coverage gaps attached to the removed drafts.
     pub coverage_gaps: Vec<CoverageGap>,
+    /// Whether the block was caused by a substantive rewrite or loss of line order/multiplicity.
+    #[serde(default)] pub substantive_rewrite_or_order_loss: bool,
+    /// Machine-readable block reason codes (e.g. `substantive_rewrite_or_order_loss`).
+    #[serde(default)] pub block_reasons: Vec<String>,
 }
 
 /// Decision about removing one draft or one pair of drafts.
@@ -1718,6 +1723,8 @@ pub fn assess_removal_set(
             unreadable_or_truncated: true,
             lost_units,
             coverage_gaps: all_gaps.clone(),
+            substantive_rewrite_or_order_loss: false,
+            block_reasons: Vec::new(),
         });
         assessment.coverage_gaps = all_gaps;
     }
@@ -1773,6 +1780,111 @@ fn push_reason_unique(reasons: &mut Vec<String>, reason: impl Into<String>) {
     if !reasons.iter().any(|existing| existing == &reason) {
         reasons.push(reason);
     }
+}
+
+/// Inspects office structural coverage for the given path and bytes.
+pub fn inspect_office_structural_coverage(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> OfficeStructuralCoverageFlags {
+    extract_office_structural_coverage_flags(path, bytes)
+}
+
+fn order_or_multiplicity_loss_units(
+    member: &GroupMember,
+    index: usize,
+    members: &[GroupMember],
+    surviving: &[usize],
+    rules: &NormalizationRules,
+) -> Vec<UniqueContentUnit> {
+    let _ = index;
+    if !is_utf8(&member.draft.bytes) || surviving.is_empty() {
+        return Vec::new();
+    }
+
+    let raw_lines = content_lines(&member.draft.bytes, &RAW_LINE_SCAN_RULES);
+    let norm_lines = content_lines(&member.draft.bytes, rules);
+    let cand_entries: Vec<(usize, String, String)> = raw_lines
+        .into_iter()
+        .zip(norm_lines)
+        .enumerate()
+        .filter_map(|(line_idx, (raw, norm))| {
+            (!raw.trim().is_empty()).then(|| (line_idx + 1, raw, norm))
+        })
+        .collect();
+
+    if cand_entries.is_empty() {
+        return Vec::new();
+    }
+
+    let cand_norms: Vec<String> = cand_entries
+        .iter()
+        .map(|(_, _, norm)| norm.clone())
+        .collect();
+
+    let surv_norms_list: Vec<Vec<String>> = surviving
+        .iter()
+        .filter_map(|&s_idx| {
+            let survivor = members.get(s_idx)?;
+            is_utf8(&survivor.draft.bytes).then(|| {
+                content_lines(&survivor.draft.bytes, rules)
+                    .into_iter()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect()
+            })
+        })
+        .collect();
+
+    if surv_norms_list.is_empty() {
+        return Vec::new();
+    }
+
+    if surv_norms_list
+        .iter()
+        .any(|s| is_ordered_subsequence(&cand_norms, s))
+    {
+        return Vec::new();
+    }
+
+    let unmatched = surv_norms_list
+        .iter()
+        .map(|surv| {
+            let mut unmatched = Vec::new();
+            let mut cursor = 0usize;
+            for (cand_idx, cand_norm) in cand_norms.iter().enumerate() {
+                if surv.get(cursor) == Some(cand_norm) {
+                    cursor += 1;
+                } else {
+                    unmatched.push(cand_idx);
+                }
+            }
+            unmatched
+        })
+        .fold(None, |best: Option<Vec<usize>>, unmatched| {
+            if best
+                .as_ref()
+                .map_or(true, |prev| unmatched.len() < prev.len())
+            {
+                Some(unmatched)
+            } else {
+                best
+            }
+        })
+        .unwrap_or_default();
+
+    unmatched
+        .into_iter()
+        .filter_map(|cand_idx| {
+            cand_entries.get(cand_idx).map(|(line, raw, norm)| UniqueContentUnit {
+                kind: UniqueUnitKind::UniqueParagraph,
+                line: Some(*line),
+                original_content: raw.clone(),
+                normalized_content: norm.clone(),
+                draft_name: member.draft.name.clone(),
+                draft_index: index,
+            })
+        })
+        .collect()
 }
 
 /// Verify whether `candidate_path`/`candidate_bytes` can be safely
@@ -2030,7 +2142,9 @@ fn combinations(indices: &[usize], size: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// Assess one removal candidate set (single draft or pair).
+/// Assess one arbitrary removal candidate set (single draft, pair, or N-draft
+/// subset) for unique-content loss, surviving-set coverage, substantive
+/// rewrite / line order or multiplicity loss, and coverage gaps.
 fn assess_one(
     members: &[GroupMember],
     removed: &[usize],
@@ -2064,11 +2178,33 @@ fn assess_one(
             }
         }
     }
+    let mut substantive_rewrite_or_order_loss = false;
+    let mut block_reasons: Vec<String> = Vec::new();
+
     for &index in removed {
         if let Some(member) = members.get(index) {
             for unit in lost_units_against_survivors(member, index, &surviving_sets, rules) {
                 if seen.insert(unit_dedup_key(&unit)) {
                     lost_units.push(unit);
+                }
+            }
+        }
+    }
+
+    for &index in removed {
+        if let Some(member) = members.get(index) {
+            let order_loss_units =
+                order_or_multiplicity_loss_units(member, index, members, &surviving, rules);
+            if !order_loss_units.is_empty() {
+                substantive_rewrite_or_order_loss = true;
+                push_reason_unique(
+                    &mut block_reasons,
+                    "substantive_rewrite_or_order_loss",
+                );
+                for unit in order_loss_units {
+                    if seen.insert(unit_dedup_key(&unit)) {
+                        lost_units.push(unit);
+                    }
                 }
             }
         }
@@ -2086,7 +2222,10 @@ fn assess_one(
     let unique_content_loss = surviving_empty || !lost_units.is_empty();
     let unreadable_or_truncated = !gaps.is_empty();
 
-    let decision = if unique_content_loss || unreadable_or_truncated {
+    let decision = if unique_content_loss
+        || substantive_rewrite_or_order_loss
+        || unreadable_or_truncated
+    {
         RemovalDecision::Blocked(RemovalBlockReason {
             member_index: removed[0],
             member_name: removed_names[0].clone(),
@@ -2096,6 +2235,8 @@ fn assess_one(
             unreadable_or_truncated,
             lost_units,
             coverage_gaps: gaps,
+            substantive_rewrite_or_order_loss,
+            block_reasons,
         })
     } else {
         RemovalDecision::Allowed
@@ -2466,5 +2607,145 @@ mod tests {
             SemanticCoverageClass::VerifiedSemanticCoverage
         );
         assert!(sup_verdict.auto_delete_allowed);
+    }
+
+    #[test]
+    fn p3_1_value_rewrite_swap_and_duplicate_multiplicity_loss_are_blocked() {
+        fn members_for(pairs: &[(&str, &str)]) -> Vec<GroupMember> {
+            pairs
+                .iter()
+                .map(|(name, text)| {
+                    GroupMember::new(
+                        DraftVariant::new(*name, text.as_bytes().to_vec()),
+                        ContentDialect::Text,
+                    )
+                })
+                .collect()
+        }
+
+        fn assessment_for<'a>(report: &'a RemovalReport, idx: usize) -> &'a RemovalAssessment {
+            report
+                .assessments
+                .iter()
+                .find(|a| a.removed_indices == vec![idx])
+                .unwrap()
+        }
+
+        let rules = NormalizationRules::typography_defaults();
+
+        // 1. Single-line numeric rewrite must block in both assessment paths.
+        let members = members_for(&[
+            ("d0", "Header\nTotal: 30\nFooter\n"),
+            ("d1", "Header\nTotal: 90\nFooter\n"),
+        ]);
+        let report: RemovalReport = assess_removals(&members, 0, &rules);
+        for idx in [0usize, 1usize] {
+            match &assessment_for(&report, idx).decision {
+                RemovalDecision::Blocked(reason) => {
+                    assert!(reason.substantive_rewrite_or_order_loss);
+                    assert!(reason
+                        .block_reasons
+                        .iter()
+                        .any(|r| r == "substantive_rewrite_or_order_loss"));
+                }
+                RemovalDecision::Allowed => {
+                    panic!("expected removal of draft {idx} to be blocked");
+                }
+            }
+
+            let set_assessment: RemovalAssessment =
+                assess_removal_set(&members, 0, &[idx], &rules).unwrap();
+            match &set_assessment.decision {
+                RemovalDecision::Blocked(reason) => {
+                    assert!(reason.substantive_rewrite_or_order_loss);
+                    assert!(reason
+                        .block_reasons
+                        .iter()
+                        .any(|r| r == "substantive_rewrite_or_order_loss"));
+                }
+                RemovalDecision::Allowed => {
+                    panic!("expected removal set [{idx}] to be blocked");
+                }
+            }
+        }
+
+        // 2. Swapped numeric values must block and retain non-empty lost units.
+        let members = members_for(&[
+            ("s0", "Item A\n30\nItem B\n90\n"),
+            ("s1", "Item A\n90\nItem B\n30\n"),
+        ]);
+        let report: RemovalReport = assess_removals(&members, 0, &rules);
+        for idx in [0usize, 1usize] {
+            match &assessment_for(&report, idx).decision {
+                RemovalDecision::Blocked(reason) => {
+                    assert!(reason.substantive_rewrite_or_order_loss);
+                    assert!(reason
+                        .block_reasons
+                        .iter()
+                        .any(|r| r == "substantive_rewrite_or_order_loss"));
+                    assert!(!reason.lost_units.is_empty());
+                    assert!(reason.lost_units.iter().all(|unit| unit.line.is_some()));
+                }
+                RemovalDecision::Allowed => {
+                    panic!("expected swapped removal of draft {idx} to be blocked");
+                }
+            }
+
+            let set_assessment: RemovalAssessment =
+                assess_removal_set(&members, 0, &[idx], &rules).unwrap();
+            match &set_assessment.decision {
+                RemovalDecision::Blocked(reason) => {
+                    assert!(reason.substantive_rewrite_or_order_loss);
+                    assert!(reason
+                        .block_reasons
+                        .iter()
+                        .any(|r| r == "substantive_rewrite_or_order_loss"));
+                    assert!(!reason.lost_units.is_empty());
+                    assert!(reason.lost_units.iter().all(|unit| unit.line.is_some()));
+                }
+                RemovalDecision::Allowed => {
+                    panic!("expected swapped removal set [{idx}] to be blocked");
+                }
+            }
+        }
+
+        // 3. Losing one duplicate occurrence is a blocked multiplicity loss.
+        let members = members_for(&[("m0", "Fee: 30\nFee: 30\n"), ("m1", "Fee: 30\n")]);
+        let report: RemovalReport = assess_removals(&members, 0, &rules);
+        match &assessment_for(&report, 0).decision {
+            RemovalDecision::Blocked(reason) => {
+                assert!(reason.substantive_rewrite_or_order_loss);
+                assert!(reason.lost_units.iter().any(|unit| unit.line == Some(2)));
+            }
+            RemovalDecision::Allowed => {
+                panic!("expected duplicate multiplicity loss to be blocked");
+            }
+        }
+        let set_assessment: RemovalAssessment =
+            assess_removal_set(&members, 0, &[0], &rules).unwrap();
+        match &set_assessment.decision {
+            RemovalDecision::Blocked(reason) => {
+                assert!(reason.substantive_rewrite_or_order_loss);
+                assert!(reason.lost_units.iter().any(|unit| unit.line == Some(2)));
+            }
+            RemovalDecision::Allowed => {
+                panic!("expected duplicate multiplicity loss set to be blocked");
+            }
+        }
+
+        // 4. Removing either identical copy must remain allowed.
+        let members = members_for(&[
+            ("c0", "Item A\n30\nItem B\n90\n"),
+            ("c1", "Item A\n30\nItem B\n90\n"),
+        ]);
+        let report: RemovalReport = assess_removals(&members, 0, &rules);
+        for idx in [0usize, 1usize] {
+            let assessment = assessment_for(&report, idx);
+            assert!(matches!(&assessment.decision, RemovalDecision::Allowed));
+
+            let set_assessment: RemovalAssessment =
+                assess_removal_set(&members, 0, &[idx], &rules).unwrap();
+            assert!(matches!(&set_assessment.decision, RemovalDecision::Allowed));
+        }
     }
 }

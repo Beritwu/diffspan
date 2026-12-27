@@ -813,9 +813,17 @@ fn composer_validation_errors_and_named_bytes_contract() {
         ComposerError::RefusedOverwriteSource(virtual_a.clone())
     );
     let target = temp.join("named-output.md");
+    assert_eq!(
+        composer.save_as_new_file(&target).unwrap_err(),
+        ComposerError::UnconfirmedSubstantiveRewrites {
+            count: 1,
+            slot_indices: vec![0],
+        }
+    );
+    assert!(!target.exists());
     let receipt = composer
-        .save_as_new_file(&target)
-        .expect("named-byte composer saves to a new path");
+        .save_as_new_file_guarded(&target, false, true)
+        .expect("explicitly acknowledged named-byte composer saves to a new path");
     assert!(receipt.readback_verified);
     assert_eq!(
         fs::read(&target).expect("named output readable"),

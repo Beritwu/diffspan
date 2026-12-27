@@ -98,6 +98,14 @@ pub enum ComposerError {
         /// Live revision observed on disk, or `None` if reading failed.
         actual: Option<ContentRevision>,
     },
+    /// Save-As was refused because one or more substantive rewrite slots have
+    /// unconfirmed/unmerged alternatives and the caller did not acknowledge them.
+    UnconfirmedSubstantiveRewrites {
+        /// Number of substantive rewrite slots with unmerged alternatives.
+        count: usize,
+        /// Zero-based slot indices requiring confirmation.
+        slot_indices: Vec<usize>,
+    },
 }
 
 impl fmt::Display for ComposerError {
@@ -153,6 +161,17 @@ impl fmt::Display for ComposerError {
                     expected.0
                 ),
             },
+            ComposerError::UnconfirmedSubstantiveRewrites { slot_indices, .. } => {
+                let slots = slot_indices
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    formatter,
+                    "cannot save composed draft with unconfirmed substantive rewrites at slot(s): {slots}"
+                )
+            }
         }
     }
 }
@@ -262,6 +281,26 @@ pub struct ComposedDraftPreview {
     pub unmerged_unique_count: usize,
     /// Human-readable warnings, including one per excluded unique paragraph.
     pub warnings: Vec<String>,
+    /// Number of substantive-rewrite slots whose alternatives are not all
+    /// represented in the composed output.
+    #[serde(default)]
+    pub unmerged_rewrite_count: usize,
+    /// Zero-based slot indices of substantive rewrites requiring confirmation.
+    #[serde(default)]
+    pub unconfirmed_rewrite_slots: Vec<usize>,
+    /// Warnings for omitted substantive-rewrite alternatives.
+    #[serde(default)]
+    pub rewrite_warnings: Vec<String>,
+}
+
+impl ComposedDraftPreview {
+    /// All preview warnings: unique-paragraph warnings followed by
+    /// substantive-rewrite warnings.
+    pub fn all_warnings(&self) -> Vec<String> {
+        let mut all = self.warnings.clone();
+        all.extend(self.rewrite_warnings.iter().cloned());
+        all
+    }
 }
 
 /// Receipt of a verified atomic Save-As write.
@@ -1340,6 +1379,37 @@ impl MultiDraftComposer {
             }
         }
 
+        let surviving_line_keys: BTreeSet<String> = members
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !requested.contains(idx))
+            .flat_map(|(_, member)| {
+                String::from_utf8_lossy(&member.draft.bytes)
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| line.to_owned())
+                    .collect::<Vec<String>>()
+            })
+            .map(|line| normalized_key(line.as_bytes(), &rules))
+            .filter(|key| !key.is_empty())
+            .collect();
+        for slot in &self.slots {
+            if slot.kind != ComposerSlotKind::SubstantiveRewrite {
+                continue;
+            }
+            for &idx in &requested {
+                if let Some(opt) = slot.options.iter().find(|opt| opt.draft_index == idx) {
+                    let key = normalized_key(opt.text.as_bytes(), &rules);
+                    if !surviving_line_keys.contains(&key) {
+                        return Err(ComposerError::RemovalBlocked(format!(
+                            "draft `{}` has unmerged substantive rewrite at slot {} (`{}`) not preserved in surviving drafts or merged output",
+                            self.drafts[idx].label, slot.slot_index, opt.text
+                        )));
+                    }
+                }
+            }
+        }
+
         match &assessment.decision {
             RemovalDecision::Allowed => Ok(assessment),
             RemovalDecision::Blocked(reason) => Err(ComposerError::RemovalBlocked(format!(
@@ -1366,6 +1436,9 @@ impl MultiDraftComposer {
         let mut provenance: Vec<ParagraphProvenance> = Vec::new();
         let mut unmerged_unique_count = 0usize;
         let mut warnings: Vec<String> = Vec::new();
+        let mut unmerged_rewrite_count = 0usize;
+        let mut unconfirmed_rewrite_slots: Vec<usize> = Vec::new();
+        let mut rewrite_warnings: Vec<String> = Vec::new();
 
         for slot in &self.slots {
             let selected = selected_options(slot, &rules);
@@ -1401,6 +1474,45 @@ impl MultiDraftComposer {
                     ));
                 }
             }
+            if slot.kind == ComposerSlotKind::SubstantiveRewrite {
+                let selected_keys: BTreeSet<String> = selected
+                    .iter()
+                    .map(|option| normalized_key(option.text.as_bytes(), &rules))
+                    .collect();
+                let mut omitted_keys: BTreeSet<String> = BTreeSet::new();
+                let mut omitted_draft_indices: BTreeSet<usize> = BTreeSet::new();
+                let mut omitted_descriptions: Vec<String> = Vec::new();
+                for option in &slot.options {
+                    let key = normalized_key(option.text.as_bytes(), &rules);
+                    if selected.is_empty() || !selected_keys.contains(&key) {
+                        if omitted_keys.insert(key) {
+                            omitted_draft_indices.insert(option.draft_index);
+                            let label = self
+                                .drafts
+                                .get(option.draft_index)
+                                .map_or("unknown", |draft| draft.label.as_str());
+                            omitted_descriptions.push(format!(
+                                "draft {} `{label}`: `{}`",
+                                option.draft_index, option.text
+                            ));
+                        }
+                    }
+                }
+                if !omitted_descriptions.is_empty() || selected.is_empty() {
+                    unmerged_rewrite_count += 1;
+                    unconfirmed_rewrite_slots.push(slot.slot_index);
+                    let draft_list: Vec<String> = omitted_draft_indices
+                        .iter()
+                        .map(|index| index.to_string())
+                        .collect();
+                    rewrite_warnings.push(format!(
+                        "substantive rewrite at slot {} omits alternative content from draft(s) {}: {}",
+                        slot.slot_index,
+                        draft_list.join(", "),
+                        omitted_descriptions.join("; ")
+                    ));
+                }
+            }
             for option in selected {
                 let Some(draft) = self.drafts.get(option.draft_index) else {
                     continue;
@@ -1425,6 +1537,9 @@ impl MultiDraftComposer {
             provenance,
             unmerged_unique_count,
             warnings,
+            unmerged_rewrite_count,
+            unconfirmed_rewrite_slots,
+            rewrite_warnings,
         }
     }
 
@@ -1442,10 +1557,11 @@ impl MultiDraftComposer {
     /// # Errors
     ///
     /// Returns [`ComposerError::RefusedOverwriteSource`],
-    /// [`ComposerError::RefusedOverwriteExisting`], [`ComposerError::Io`] or
-    /// [`ComposerError::VerificationMismatch`].
+    /// [`ComposerError::RefusedOverwriteExisting`],
+    /// [`ComposerError::UnconfirmedSubstantiveRewrites`], [`ComposerError::Io`]
+    /// or [`ComposerError::VerificationMismatch`].
     pub fn save_as_new_file(&self, target_path: &Path) -> Result<SavedMergeReceipt, ComposerError> {
-        self.save_as_new_file_with_policy(target_path, false)
+        self.save_as_new_file_inner(target_path, false, false)
     }
 
     /// Atomically write the composed preview to a brand-new file and verify
@@ -1460,12 +1576,46 @@ impl MultiDraftComposer {
     /// # Errors
     ///
     /// Returns [`ComposerError::RefusedOverwriteSource`],
-    /// [`ComposerError::RefusedOverwriteExisting`], [`ComposerError::StaleSource`],
-    /// [`ComposerError::Io`] or [`ComposerError::VerificationMismatch`].
+    /// [`ComposerError::RefusedOverwriteExisting`],
+    /// [`ComposerError::UnconfirmedSubstantiveRewrites`],
+    /// [`ComposerError::StaleSource`], [`ComposerError::Io`] or
+    /// [`ComposerError::VerificationMismatch`].
     pub fn save_as_new_file_with_policy(
         &self,
         target_path: &Path,
         allow_historical_sources: bool,
+    ) -> Result<SavedMergeReceipt, ComposerError> {
+        self.save_as_new_file_inner(target_path, allow_historical_sources, false)
+    }
+
+    /// Save a brand-new composed file, refusing when substantive rewrite
+    /// slots have unmerged alternatives unless the caller explicitly
+    /// acknowledges them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ComposerError::UnconfirmedSubstantiveRewrites`] without
+    /// writing anything when unconfirmed substantive rewrites exist and
+    /// `acknowledge_substantive_rewrites` is false. Otherwise returns the
+    /// same errors as [`Self::save_as_new_file_with_policy`].
+    pub fn save_as_new_file_guarded(
+        &self,
+        target_path: &Path,
+        allow_historical_sources: bool,
+        acknowledge_substantive_rewrites: bool,
+    ) -> Result<SavedMergeReceipt, ComposerError> {
+        self.save_as_new_file_inner(
+            target_path,
+            allow_historical_sources,
+            acknowledge_substantive_rewrites,
+        )
+    }
+
+    fn save_as_new_file_inner(
+        &self,
+        target_path: &Path,
+        allow_historical_sources: bool,
+        acknowledge_substantive_rewrites: bool,
     ) -> Result<SavedMergeReceipt, ComposerError> {
         let target_normalized = normalize_for_compare(target_path);
         if self
@@ -1491,6 +1641,12 @@ impl MultiDraftComposer {
             return Err(ComposerError::VerificationMismatch(
                 "merged preview is empty or whitespace-only".to_string(),
             ));
+        }
+        if preview.unmerged_rewrite_count > 0 && !acknowledge_substantive_rewrites {
+            return Err(ComposerError::UnconfirmedSubstantiveRewrites {
+                count: preview.unmerged_rewrite_count,
+                slot_indices: preview.unconfirmed_rewrite_slots,
+            });
         }
 
         if let Some(parent) = target_path
@@ -1842,6 +1998,9 @@ mod tests {
 
         // Tampering with the saved merged output on disk fails digest check.
         let merged_path_3 = temp.join("merged-3.md");
+        composer
+            .select_slot(1, SlotSelection::KeepMultiple(vec![0, 1]))
+            .expect("keep both body rewrites after base switch");
         let receipt_3 = composer
             .save_as_new_file_and_record(&merged_path_3)
             .expect("save third merged file");
@@ -1995,5 +2154,162 @@ mod tests {
             existing_bytes.as_slice(),
             "existing target bytes must remain untouched"
         );
+    }
+
+    #[test]
+    fn p3_1_substantive_rewrite_30_to_90_preview_guard_and_removal_gate() {
+        let root = std::env::temp_dir().join(format!(
+            "diff-sdk-p3-1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create temp dir");
+        let p0 = root.join("v1.md");
+        let p1 = root.join("v2.md");
+        fs::write(&p0, "Header\n\nPrice: 30\n\nFooter\n").expect("write v1");
+        fs::write(&p1, "Header\n\nPrice: 90\n\nFooter\n").expect("write v2");
+
+        let mut composer = MultiDraftComposer::from_files(&[p0, p1]).expect("load");
+        let preview = composer.build_preview();
+        assert!(
+            preview.unmerged_rewrite_count >= 1,
+            "expected at least one unmerged substantive rewrite"
+        );
+        assert_eq!(preview.unconfirmed_rewrite_slots, vec![1]);
+        assert!(!preview.rewrite_warnings.is_empty());
+        assert!(!preview.all_warnings().is_empty());
+
+        let target = root.join("merged.md");
+        let guard_err = composer
+            .save_as_new_file_guarded(&target, false, false)
+            .expect_err("unacknowledged save must be refused");
+        assert!(
+            matches!(
+                guard_err,
+                ComposerError::UnconfirmedSubstantiveRewrites { count: 1, .. }
+            ),
+            "got {guard_err:?}"
+        );
+        assert!(!target.exists(), "refused save must not create target");
+
+        let removal_err = composer
+            .verify_removal_allowed(&[1], None, true)
+            .expect_err("removal must be blocked while rewrite is unmerged");
+        assert!(
+            matches!(removal_err, ComposerError::RemovalBlocked(_)),
+            "got {removal_err:?}"
+        );
+
+        let receipt = composer
+            .save_as_new_file_guarded(&target, false, true)
+            .expect("acknowledged save succeeds");
+        assert!(receipt.readback_verified);
+        assert!(target.exists());
+
+        let removal_with_receipt_err = composer
+            .verify_removal_allowed(&[1], Some(&receipt), true)
+            .expect_err("merged output omitting rewritten text must not unlock removal");
+        assert!(
+            matches!(
+                removal_with_receipt_err,
+                ComposerError::RemovalBlocked(_)
+            ),
+            "got {removal_with_receipt_err:?}"
+        );
+
+        composer
+            .select_slot(1, SlotSelection::KeepMultiple(vec![0, 1]))
+            .expect("keep both");
+        let both_preview = composer.build_preview();
+        assert_eq!(both_preview.unmerged_rewrite_count, 0);
+        assert!(both_preview.rewrite_warnings.is_empty());
+        let both_target = root.join("merged-both.md");
+        composer
+            .save_as_new_file_guarded(&both_target, false, false)
+            .expect("guarded save succeeds once both alternatives are kept");
+        fs::remove_dir_all(&root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn p3_rework1_default_save_as_fail_closed_and_clean_display() {
+        let root = std::env::temp_dir().join(format!(
+            "diff-sdk-p3-rework1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create temp dir");
+        let p0 = root.join("v1.md");
+        let p1 = root.join("v2.md");
+        fs::write(&p0, "Header\n\nPrice: 30\n\nFooter\n").expect("write v1");
+        fs::write(&p1, "Header\n\nPrice: 90\n\nFooter\n").expect("write v2");
+
+        let composer = MultiDraftComposer::from_files(&[p0, p1]).expect("load");
+        let target_a = root.join("merged-a.md");
+        let target_b = root.join("merged-b.md");
+
+        let err_a = composer
+            .save_as_new_file(&target_a)
+            .expect_err("default save-as must fail closed");
+        let display_a = err_a.to_string();
+        match &err_a {
+            ComposerError::UnconfirmedSubstantiveRewrites {
+                count,
+                slot_indices,
+            } => {
+                assert_eq!(*count, 1);
+                assert_eq!(slot_indices, &vec![1]);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(
+            display_a.contains("slot(s): 1"),
+            "display missing slot(s): {display_a}"
+        );
+        assert!(
+            !display_a.contains('[') && !display_a.contains(']'),
+            "display must not use debug brackets: {display_a}"
+        );
+        assert!(!target_a.exists(), "refused save must not create target");
+
+        let err_b = composer
+            .save_as_new_file_with_policy(&target_b, true)
+            .expect_err("policy save-as must still fail closed");
+        let display_b = err_b.to_string();
+        match &err_b {
+            ComposerError::UnconfirmedSubstantiveRewrites {
+                count,
+                slot_indices,
+            } => {
+                assert_eq!(*count, 1);
+                assert_eq!(slot_indices, &vec![1]);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(
+            display_b.contains("slot(s): 1"),
+            "display missing slot(s): {display_b}"
+        );
+        assert!(
+            !display_b.contains('[') && !display_b.contains(']'),
+            "display must not use debug brackets: {display_b}"
+        );
+        assert!(!target_b.exists(), "refused save must not create target");
+
+        assert_eq!(
+            ComposerError::UnconfirmedSubstantiveRewrites {
+                count: 2,
+                slot_indices: vec![1, 3],
+            }
+            .to_string(),
+            "cannot save composed draft with unconfirmed substantive rewrites at slot(s): 1, 3"
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup temp dir");
     }
 }
