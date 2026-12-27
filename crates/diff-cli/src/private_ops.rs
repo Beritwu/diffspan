@@ -377,6 +377,7 @@ pub fn execute_private_op_json(input: &str) -> (Value, i32) {
         "membership_lifecycle" => run_membership_lifecycle(op, payload),
         "draft_retain_merge" => run_draft_retain_merge(op, payload),
         "desktop_organizer_flows" => run_desktop_organizer_flows(op, payload),
+        "git_style_organizer" => run_git_style_organizer_op(op, payload),
         _ => err_envelope(op, "invalid_request", format!("unknown private op `{op}`")),
     }
 }
@@ -3852,22 +3853,194 @@ fn run_draft_retain_merge(op: &str, payload: Value) -> (Value, i32) {
 
     let plan = match detect_merge_hunks(&left, &right) {
         Ok(plan) => plan,
-        Err(err) => return serialize_result(op, Ok(json!({ "ok_merge": false, "error": err }))),
+        Err(err) => {
+            let envelope = serialize_result(op, Ok(json!({ "ok_merge": false, "error": err })));
+            return set_report_fields(envelope, false, Vec::new(), Vec::new());
+        }
     };
     match build_merge_preview(&left, &right, &plan, &decisions) {
         Ok(preview) => {
-            let halted = preview.is_halted();
-            serialize_result(
+            let halted = preview.is_halted() || !preview.unresolved_hunk_ids.is_empty();
+            let ok_merge = !halted;
+            let mut unresolved_paths: Vec<String> = Vec::new();
+            for hunk_id in &preview.unresolved_hunk_ids {
+                push_unique_path(
+                    &mut unresolved_paths,
+                    &format!("{hunk_id}:{}<->{}", left.path, right.path),
+                );
+            }
+            if halted && unresolved_paths.is_empty() {
+                push_unique_path(
+                    &mut unresolved_paths,
+                    &format!("conflict:{}<->{}", left.path, right.path),
+                );
+            }
+            let envelope = serialize_result(
                 op,
                 Ok(json!({
-                    "ok_merge": true,
+                    "ok_merge": ok_merge,
                     "halted": halted,
                     "plan": plan,
                     "preview": preview,
                 })),
-            )
+            );
+            set_report_fields(envelope, false, Vec::new(), unresolved_paths)
         }
-        Err(err) => serialize_result(op, Ok(json!({ "ok_merge": false, "error": err }))),
+        Err(err) => {
+            let envelope = serialize_result(op, Ok(json!({ "ok_merge": false, "error": err })));
+            set_report_fields(envelope, false, Vec::new(), Vec::new())
+        }
+    }
+}
+
+fn run_git_style_organizer_op(op: &str, payload: Value) -> (Value, i32) {
+    let read_only = !matches!(
+        payload.get("action").and_then(Value::as_str),
+        Some("apply" | "undo")
+    );
+    let envelope = run_git_style_organizer_inner(op, payload);
+    let envelope = set_read_only(envelope, read_only);
+    if read_only {
+        envelope
+    } else {
+        mark_unknown_changes(envelope)
+    }
+}
+
+fn run_git_style_organizer_inner(op: &str, payload: Value) -> (Value, i32) {
+    use diff_sdk::git_style_organizer::{organize_workspace, undo_organize, OrganizerOptions};
+    use std::path::{Path, PathBuf};
+
+    let action = opt_str(&payload, "action").unwrap_or("plan");
+    match action {
+        "plan" | "apply" => {
+            let read_only = action == "plan";
+            let workspace_root = match req_non_empty_str(&payload, "workspace_root") {
+                Ok(v) => v,
+                Err(msg) => {
+                    return set_read_only(err_envelope(op, "invalid_request", msg), read_only)
+                }
+            };
+            let mut opts: OrganizerOptions =
+                if let Some(v) = payload.get("options").filter(|v| !v.is_null()) {
+                    from_payload!(op, v.clone(), OrganizerOptions)
+                } else {
+                    OrganizerOptions::default()
+                };
+            if let Some(v) = payload
+                .get("minhash_jaccard_per_mille")
+                .and_then(Value::as_u64)
+            {
+                opts.minhash_jaccard_per_mille = v as u32;
+            }
+            if let Some(v) = payload.get("max_index_bytes").and_then(Value::as_u64) {
+                opts.max_index_bytes = v as usize;
+            }
+            if let Some(v) = payload.get("max_extract_bytes").and_then(Value::as_u64) {
+                opts.max_extract_bytes = v as usize;
+            }
+            if let Some(v) = payload.get("image_max_hamming").and_then(Value::as_u64) {
+                opts.image_max_hamming = v as u32;
+            }
+            if let Some(v) = payload.get("snapshot_day_index").and_then(Value::as_i64) {
+                opts.snapshot_day_index = v;
+            }
+            if let Some(v) = payload.get("cold_drive_targets").filter(|v| !v.is_null()) {
+                opts.cold_drive_targets = from_payload!(op, v.clone(), Vec<PathBuf>);
+            }
+            opts.apply_changes = action == "apply";
+            let report = match organize_workspace(Path::new(workspace_root), &opts) {
+                Ok(report) => report,
+                Err(err) => return err_envelope(op, "io_error", err),
+            };
+            let mut changed_paths: Vec<String> = Vec::new();
+            if action == "apply"
+                && (report.applied
+                    || report.generated_index_path.is_some()
+                    || report.undo_log_path.is_some()
+                    || report.auxiliary_files_written)
+            {
+                for receipt in &report.move_receipts {
+                    push_unique_path(&mut changed_paths, &receipt.from_rel_path);
+                    push_unique_path(&mut changed_paths, &receipt.to_rel_path);
+                }
+                if let Some(ref p) = report.generated_index_path {
+                    push_unique_path(&mut changed_paths, p);
+                }
+                if let Some(ref p) = report.undo_log_path {
+                    push_unique_path(&mut changed_paths, p);
+                }
+                if let Some(ref manifest) = report.undo_manifest {
+                    for file in &manifest.created_files {
+                        push_unique_path(&mut changed_paths, file);
+                    }
+                }
+                for path in &report.written_auxiliary_paths {
+                    push_unique_path(&mut changed_paths, path);
+                }
+            }
+            let mut unresolved_paths: Vec<String> = Vec::new();
+            for path in &report.unresolved_conflicts {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            for path in &report.skipped_paths {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            for path in &report.preserved_existing_files {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            let completed = if action == "plan" {
+                false
+            } else {
+                report.completed
+            };
+            let envelope = serialize_result(op, serde_json::to_value(&report));
+            set_report_fields(envelope, completed, changed_paths, unresolved_paths)
+        }
+        "undo" => {
+            let manifest_path = if let Some(p) = opt_str(&payload, "undo_manifest_path")
+                .or_else(|| opt_str(&payload, "undo_log_path"))
+                .filter(|p| !p.trim().is_empty())
+            {
+                PathBuf::from(p)
+            } else if let Some(workspace_root) = opt_str(&payload, "workspace_root")
+                .filter(|ws| !ws.trim().is_empty())
+            {
+                PathBuf::from(workspace_root).join(".diffspan-organizer/undo_manifest.json")
+            } else {
+                return err_envelope(
+                    op,
+                    "invalid_request",
+                    "missing `undo_manifest_path`, `undo_log_path`, or `workspace_root`",
+                );
+            };
+            let report = match undo_organize(&manifest_path) {
+                Ok(report) => report,
+                Err(err) => return err_envelope(op, "io_error", err),
+            };
+            let mut changed_paths: Vec<String> = Vec::new();
+            for path in &report.restored_paths {
+                push_unique_path(&mut changed_paths, path);
+            }
+            for path in &report.removed_generated_paths {
+                push_unique_path(&mut changed_paths, path);
+            }
+            let mut unresolved_paths: Vec<String> = Vec::new();
+            for path in &report.preserved_auxiliary_files {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            for path in &report.skipped_unverified_files {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            let completed = report.completed;
+            let envelope = serialize_result(op, serde_json::to_value(&report));
+            set_report_fields(envelope, completed, changed_paths, unresolved_paths)
+        }
+        other => err_envelope(
+            op,
+            "invalid_request",
+            format!("unsupported git_style_organizer action `{other}`"),
+        ),
     }
 }
 
@@ -3963,7 +4136,24 @@ fn run_desktop_organizer_flows(op: &str, payload: Value) -> (Value, i32) {
                 None
             };
 
-            serialize_result(
+            let mut unresolved_paths: Vec<String> = Vec::new();
+            for path in flow.removal_blocked_paths() {
+                push_unique_path(&mut unresolved_paths, path);
+            }
+            if let Some(preview_ref) = preview.as_ref().or_else(|| flow.preview()) {
+                for conflict in &preview_ref.conflicts {
+                    push_unique_path(&mut unresolved_paths, &conflict.first_draft);
+                    push_unique_path(&mut unresolved_paths, &conflict.second_draft);
+                    push_unique_path(
+                        &mut unresolved_paths,
+                        &format!(
+                            "conflict:L{}:{}:{}",
+                            conflict.left_line, conflict.first_draft, conflict.second_draft
+                        ),
+                    );
+                }
+            }
+            let envelope = serialize_result(
                 op,
                 Ok(json!({
                     "offline_status": flow.offline_status(),
@@ -3977,7 +4167,12 @@ fn run_desktop_organizer_flows(op: &str, payload: Value) -> (Value, i32) {
                     "draft_detail": draft_detail,
                     "preview": preview,
                     "save_plan": save_plan,
+                    "removal_blocked_paths": flow.removal_blocked_paths(),
                 })),
+            );
+            set_read_only(
+                set_report_fields(envelope, false, Vec::new(), unresolved_paths),
+                true,
             )
         }
         _ => {

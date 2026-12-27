@@ -1,7 +1,7 @@
 //! Black-box CLI & MCP integration wire tests for `diff-cli private-op` and `diffspan mcp`.
 //!
 //! Covers:
-//! - Stdin/stdout dispatch of all 27 read-only private operations
+//! - Stdin/stdout dispatch of all 28 read-only private operations
 //! - Feature-gated directory refusals when `directory` is disabled
 //! - Malformed JSON / unknown op framing errors
 //! - Three-port `context_pack` parity across `diff_sdk`, `diff-cli private-op`,
@@ -592,9 +592,10 @@ fn cli_private_op_covers_all_28_ops_readonly() {
             "ci_verdict_report",
             json!({ "action": "verdict", "items": [], "strip_ephemeral": true }),
         ),
+        ("git_style_organizer", json!({ "workspace_root": root_str })),
     ];
 
-    assert_eq!(ops.len(), 22, "expected all 22 V1 default private ops");
+    assert_eq!(ops.len(), 23, "expected all 23 V1 default private ops");
     for &(op_name, ref payload) in &ops {
         let (code, resp) = run_private_op_cli(&json!({
             "op": op_name,
@@ -653,8 +654,8 @@ fn cli_private_op_covers_all_28_ops_readonly() {
     )];
     assert_eq!(
         ops.len() + enterprise_ops.len() + sync_ops.len(),
-        26,
-        "expected all 26 private ops"
+        27,
+        "expected all 27 feature-routed private ops (+1 entitlements = 28 total)"
     );
 
     for &(op_name, ref payload) in &enterprise_ops {
@@ -1822,4 +1823,347 @@ fn cli_private_op_p2_2_tree_restore_scope_and_auth() {
     assert_eq!(resp["completed"], true, "execute completed: {resp}");
     assert_eq!(resp["changed_paths"], json!(["docs/a.txt"]), "execute changed_paths: {resp}");
     assert_eq!(fs::read(dest.join("docs/a.txt")).unwrap(), b"orig\n");
+}
+
+#[test]
+fn cli_private_op_p3_3_draft_retain_merge_conflict_halts_honestly() {
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "draft_retain_merge",
+        "payload": {
+            "action": "preview",
+            "left_path": "draft_a.md",
+            "left_text": "Header\n\nPrice: 30\n",
+            "right_path": "draft_b.md",
+            "right_text": "Header\n\nPrice: 90\n",
+            "decisions": []
+        }
+    }));
+
+    assert_eq!(code, 0, "cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "ok: {resp}");
+    assert_eq!(resp["read_only"], true, "read_only: {resp}");
+    assert_eq!(resp["completed"], false, "completed: {resp}");
+    assert_eq!(resp["result"]["ok_merge"], false, "ok_merge: {resp}");
+    assert_eq!(resp["result"]["halted"], true, "halted: {resp}");
+
+    let unresolved = resp["unresolved_paths"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unresolved_paths must be an array: {resp}"));
+    assert!(
+        !unresolved.is_empty(),
+        "unresolved_paths must be non-empty: {resp}"
+    );
+
+    let hunk_ids = resp["result"]["preview"]["unresolved_hunk_ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unresolved_hunk_ids must be an array: {resp}"));
+    assert!(
+        !hunk_ids.is_empty(),
+        "unresolved_hunk_ids must be non-empty: {resp}"
+    );
+
+    for hunk_id in hunk_ids {
+        let needle = hunk_id
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| hunk_id.to_string());
+        let referenced = unresolved
+            .iter()
+            .any(|entry| entry.to_string().contains(&needle));
+        assert!(
+            referenced,
+            "unresolved_paths must reference unresolved hunk id {needle}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn cli_private_op_p3_3_desktop_organizer_drafts_30_to_90_conflict_reports_unresolved() {
+    let tmp = TempDirGuard::new("p3_3_desktop_organizer_drafts");
+    let root = tmp.path();
+
+    fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n").unwrap();
+    fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n").unwrap();
+    fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n").unwrap();
+
+    let merged = root.join("merged.md");
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "desktop_organizer_flows",
+        "payload": {
+            "action": "drafts",
+            "workspace_root": root.to_string_lossy(),
+            "baseline_name": "d1.md",
+            "build_preview": true,
+            "prepare_save_target": merged.to_string_lossy()
+        }
+    }));
+
+    assert_eq!(code, 0, "cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "ok: {resp}");
+    assert_eq!(resp["read_only"], true, "read_only: {resp}");
+    assert_eq!(resp["completed"], false, "completed: {resp}");
+
+    let unresolved = resp["unresolved_paths"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unresolved_paths must be an array: {resp}"));
+    assert!(
+        !unresolved.is_empty(),
+        "unresolved_paths must be non-empty: {resp}"
+    );
+
+    let entries: Vec<String> = unresolved
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| entry.to_string())
+        })
+        .collect();
+
+    for expected in ["d1.md", "d2.md", "d3.md"] {
+        assert!(
+            entries.iter().any(|entry| entry.contains(expected)),
+            "unresolved_paths must contain {expected}: {resp}"
+        );
+    }
+    assert!(
+        entries.iter().any(|entry| entry.starts_with("conflict:")),
+        "unresolved_paths must contain a conflict: entry: {resp}"
+    );
+
+    assert!(
+        !merged.exists(),
+        "prepare_save_target must not be created before conflict resolution: {resp}"
+    );
+}
+
+#[test]
+fn cli_private_op_p3_rework1_desktop_organizer_drafts_two_draft_30_to_90_conflict() {
+    let tmp = TempDirGuard::new("p3_rework1_desktop_organizer_two_draft_30_to_90");
+    let root = tmp.path();
+
+    fs::write(root.join("draft_a.md"), "Header\nTotal: 30\nFooter\n").unwrap();
+    fs::write(root.join("draft_b.md"), "Header\nTotal: 90\nFooter\n").unwrap();
+
+    let merged = root.join("merged.md");
+
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "desktop_organizer_flows",
+        "payload": {
+            "action": "drafts",
+            "workspace_root": root.to_string_lossy(),
+            "baseline_name": "draft_a.md",
+            "build_preview": true,
+            "prepare_save_target": merged.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "drafts conflict cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "drafts conflict ok: {resp}");
+    assert_eq!(resp["read_only"], true, "drafts conflict read_only: {resp}");
+    assert_eq!(resp["completed"], false, "drafts conflict completed: {resp}");
+
+    let conflicts = resp["result"]["preview"]["conflicts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("preview.conflicts must be an array: {resp}"));
+    assert!(
+        conflicts.len() >= 1,
+        "preview.conflicts must report at least one conflict: {resp}"
+    );
+
+    let unresolved_conflict_count = resp["result"]["save_plan"]["unresolved_conflict_count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("save_plan.unresolved_conflict_count must be a number: {resp}"));
+    assert!(
+        unresolved_conflict_count >= 1,
+        "save_plan.unresolved_conflict_count must be >= 1: {resp}"
+    );
+
+    let unresolved_entries = resp["unresolved_paths"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unresolved_paths must be an array: {resp}"));
+    let conflict_entry = unresolved_entries
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .find(|entry| {
+            entry.starts_with("conflict:")
+                && entry.contains("draft_a.md")
+                && entry.contains("draft_b.md")
+        });
+    assert!(
+        conflict_entry.is_some(),
+        "unresolved_paths must contain a conflict: entry referencing draft_a.md and draft_b.md: {resp}"
+    );
+
+    assert!(
+        !merged.exists(),
+        "prepare_save_target must not be created before conflict resolution: {resp}"
+    );
+}
+
+#[test]
+fn cli_private_op_p3_3_git_style_organizer_plan_apply_repeat_and_undo() {
+    let tmp = TempDirGuard::new("p3_3_git_style_organizer");
+    let root = tmp.path();
+
+    fs::write(
+        root.join("spec_v1.md"),
+        "Shared architecture design baseline document.\nSection one details.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec_v2.md"),
+        "Shared architecture design baseline document.\nSection one details.\nSection two update.\n",
+    )
+    .unwrap();
+
+    // Step 1: plan is read-only and must not touch the workspace.
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "git_style_organizer",
+        "payload": {
+            "action": "plan",
+            "workspace_root": root.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "plan cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "plan ok: {resp}");
+    assert_eq!(resp["read_only"], true, "plan read_only: {resp}");
+    assert_eq!(resp["completed"], false, "plan completed: {resp}");
+    assert_eq!(resp["changed_paths"], json!([]), "plan changed_paths: {resp}");
+    assert!(
+        !root.join("_目录索引.md").exists(),
+        "plan must not create _目录索引.md"
+    );
+    assert!(
+        !root.join("_历史版本_spec").exists(),
+        "plan must not create _历史版本_spec"
+    );
+
+    // Step 2: apply performs the plan and records an undo manifest.
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "git_style_organizer",
+        "payload": {
+            "action": "apply",
+            "workspace_root": root.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "apply cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "apply ok: {resp}");
+    assert_eq!(resp["read_only"], false, "apply read_only: {resp}");
+    assert_eq!(resp["completed"], true, "apply completed: {resp}");
+    assert_eq!(resp["result"]["applied"], true, "apply applied: {resp}");
+    assert!(
+        resp["changed_paths"]
+            .as_array()
+            .map(|paths| !paths.is_empty())
+            .unwrap_or(false),
+        "apply changed_paths must be non-empty: {resp}"
+    );
+    assert!(
+        resp["result"]["run_id"].is_string(),
+        "apply run_id must be a string: {resp}"
+    );
+    let undo_log_rel = resp["result"]["undo_log_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("apply undo_log_path must be a string: {resp}"));
+    let undo_log_path = root.join(undo_log_rel);
+    let first_log_rev = ContentRevision::of_bytes(&fs::read(&undo_log_path).unwrap());
+
+    // Step 3: a repeated apply with zero moves is a no-op and must not rewrite the undo log.
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "git_style_organizer",
+        "payload": {
+            "action": "apply",
+            "workspace_root": root.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "repeat apply cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "repeat apply ok: {resp}");
+    assert_eq!(resp["read_only"], false, "repeat apply read_only: {resp}");
+    assert_eq!(resp["completed"], false, "repeat apply completed: {resp}");
+    assert_eq!(resp["result"]["applied"], false, "repeat apply applied: {resp}");
+    assert_eq!(
+        resp["changed_paths"],
+        json!([]),
+        "repeat apply changed_paths: {resp}"
+    );
+    assert!(
+        resp["result"]["undo_log_path"].is_null(),
+        "repeat apply undo_log_path must be null: {resp}"
+    );
+    assert_eq!(
+        ContentRevision::of_bytes(&fs::read(&undo_log_path).unwrap()),
+        first_log_rev,
+        "repeat apply must not rewrite the undo log"
+    );
+
+    // Step 4: the user edits the generated index; undo must preserve it and report it.
+    fs::write(root.join("_目录索引.md"), "User custom directory notes\n").unwrap();
+
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "git_style_organizer",
+        "payload": {
+            "action": "undo",
+            "workspace_root": root.to_string_lossy(),
+            "undo_manifest_path": undo_log_path.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "undo cli exit: {resp}");
+    assert_eq!(resp["ok"], true, "undo ok: {resp}");
+    assert_eq!(resp["read_only"], false, "undo read_only: {resp}");
+    assert_eq!(resp["completed"], false, "undo completed: {resp}");
+
+    let contains = |value: &serde_json::Value, needle: &str| -> bool {
+        value
+            .as_array()
+            .map(|items| {
+                items.iter().any(|item| {
+                    item.as_str()
+                        .map(|s| s.contains(needle))
+                        .unwrap_or_else(|| item.to_string().contains(needle))
+                })
+            })
+            .unwrap_or(false)
+    };
+
+    assert!(
+        contains(&resp["result"]["preserved_auxiliary_files"], "_目录索引.md"),
+        "undo preserved_auxiliary_files must contain _目录索引.md: {resp}"
+    );
+    assert!(
+        contains(&resp["result"]["skipped_unverified_files"], "_目录索引.md"),
+        "undo skipped_unverified_files must contain _目录索引.md: {resp}"
+    );
+    assert!(
+        contains(&resp["unresolved_paths"], "_目录索引.md"),
+        "undo unresolved_paths must contain _目录索引.md: {resp}"
+    );
+    assert!(
+        contains(&resp["changed_paths"], "spec_v1.md"),
+        "undo changed_paths must contain spec_v1.md: {resp}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("_目录索引.md")).unwrap(),
+        "User custom directory notes\n",
+        "undo must preserve the user-modified index: {resp}"
+    );
+    assert!(
+        root.join("spec_v1.md").is_file(),
+        "undo must restore spec_v1.md: {resp}"
+    );
+
+    // Step 5: unknown actions are rejected cleanly with invalid_request.
+    let (code, resp) = run_private_op_cli(&json!({
+        "op": "git_style_organizer",
+        "payload": {
+            "action": "bogus",
+            "workspace_root": root.to_string_lossy()
+        }
+    }));
+    assert_eq!(code, 0, "bogus action cli exit: {resp}");
+    assert_eq!(resp["ok"], false, "bogus action ok: {resp}");
+    assert_eq!(
+        resp["error"]["code"], "invalid_request",
+        "bogus action error code: {resp}"
+    );
 }
