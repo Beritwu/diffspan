@@ -467,7 +467,7 @@ pub fn probe_allocated_and_sparse(path: &Path, meta: &fs::Metadata) -> (u64, boo
             let is_sparse = has_sparse_attribute || allocated < logical;
             return (allocated, is_sparse);
         }
-        return (logical, false);
+        (logical, false)
     }
 
     #[cfg(unix)]
