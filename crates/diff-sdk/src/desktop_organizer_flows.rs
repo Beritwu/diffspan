@@ -211,66 +211,12 @@ fn ensure_contained_under(
 /// Whether a slash-normalized relative path names a work product that must
 /// never be reclaimed by the space organizer.
 ///
-/// Auto-protection covers model/checkpoint weights, ML training artifacts,
-/// creative-project sources and generated media/experiment outputs. It is
-/// evaluated before every configuration rule so a parent `cache/` or `target/`
-/// segment can never make a work product reclaimable.
+/// Delegates to `crate::work_product_guard`, covering models, experiment
+/// outputs, office/design/code/CAD work-product files and generated media.
+/// It is evaluated before every configuration rule so a parent `cache/` or
+/// `target/` segment can never make a work product reclaimable.
 pub fn is_protected_work_product_rel_path(rel_path: &str) -> bool {
-    let normalized = rel_path.replace('\\', "/");
-    let parts: Vec<&str> = normalized
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let Some(file_name) = parts.last() else {
-        return false;
-    };
-    let lower_name = file_name.to_ascii_lowercase();
-    if lower_name == "metrics.json" || lower_name.starts_with("events.out.tfevents") {
-        return true;
-    }
-    const PROTECTED_EXTENSIONS: &[&str] = &[
-        ".safetensors",
-        ".gguf",
-        ".ckpt",
-        ".pt",
-        ".pth",
-        ".onnx",
-        ".tflite",
-        ".mar",
-        ".psd",
-        ".ai",
-        ".fig",
-        ".sketch",
-        ".blend",
-        ".xcf",
-        ".raw",
-        ".dng",
-        ".prproj",
-        ".aep",
-    ];
-    if PROTECTED_EXTENSIONS
-        .iter()
-        .any(|extension| lower_name.ends_with(extension))
-    {
-        return true;
-    }
-    const PROTECTED_DIRS: &[&str] = &[
-        "models",
-        "weights",
-        "checkpoints",
-        "experiments",
-        "runs",
-        "renders",
-        "exports",
-        "outputs",
-    ];
-    for part in &parts[..parts.len() - 1] {
-        let lower = part.to_ascii_lowercase();
-        if PROTECTED_DIRS.contains(&lower.as_str()) {
-            return true;
-        }
-    }
-    false
+    crate::work_product_guard::is_organizer_protected_work_product(rel_path)
 }
 
 /// Cross-volume file fallback: copy `from` to `to`, verify the copy's byte
@@ -668,6 +614,10 @@ pub struct DesktopSpaceConfig {
     pub exclude_paths: Vec<String>,
     /// Relative path prefixes protected from reclaim.
     pub protected_prefixes: Vec<String>,
+    /// Optional explicit path for the persisted long-term savings ledger JSON.
+    /// Defaults to `<root>/.diffspan/savings_ledger.json` when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub savings_ledger_path: Option<PathBuf>,
 }
 
 impl DesktopSpaceConfig {
@@ -679,15 +629,12 @@ impl DesktopSpaceConfig {
             quarantine_root,
             window_days: DEFAULT_SPACE_WINDOW_DAYS,
             large_file_threshold_bytes: 1_048_576,
-            cache_dir_names: vec![
-                "cache".to_string(),
-                ".cache".to_string(),
-                "caches".to_string(),
-            ],
+            cache_dir_names: crate::work_product_guard::default_agent_junk_dir_names(),
             now_unix_seconds,
             keep_paths: Vec::new(),
             exclude_paths: Vec::new(),
             protected_prefixes: Vec::new(),
+            savings_ledger_path: None,
         }
     }
 }
@@ -877,6 +824,9 @@ pub struct SpaceAnalysis {
     /// Upper bound of the reclaimable range: bytes of every unblocked
     /// candidate (duplicate copies plus cache files).
     pub reclaimable_max_bytes: u64,
+    /// Directory cleanup audits for candidate cache directories.
+    #[serde(default)]
+    pub directory_audits: Vec<crate::work_product_guard::DirectoryCleanupAudit>,
 }
 
 /// One item included in a prepared quarantine plan.
@@ -910,13 +860,23 @@ pub struct QuarantineJournalRecord {
     pub quarantine_rel: String,
     /// Size in bytes.
     pub bytes: u64,
-    /// Content revision recorded when the file was quarantined.
-    pub original_revision: ContentRevision,
+    /// Content revision recorded when the file was quarantined. `None` for
+    /// legacy journal records that lacked an original revision proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_revision: Option<ContentRevision>,
     /// Whether the record has been undone.
     pub undone: bool,
     /// Directory tree manifest recorded for directory quarantine records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_manifest: Option<Vec<QuarantineTreeEntry>>,
+    /// Destination path recorded when an item is restored so verification
+    /// survives process restarts (including alternate-root restores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_to: Option<String>,
+    /// Whether the quarantined item was explicitly confirmed and permanently
+    /// purged from staging.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
 }
 
 /// One item moved into quarantine by a confirmed execution.
@@ -1054,6 +1014,9 @@ pub struct SpaceExport {
     pub candidates: Vec<SpaceCandidate>,
     /// Durable quarantine journal records.
     pub quarantine_journal: Vec<QuarantineJournalRecord>,
+    /// Directory cleanup audits for candidate cache directories.
+    #[serde(default)]
+    pub directory_audits: Vec<crate::work_product_guard::DirectoryCleanupAudit>,
 }
 
 /// Structured failure raised by [`DesktopSpaceFlow`].
@@ -1302,6 +1265,44 @@ fn cache_component_for(rel_path: &str, cache_names: &BTreeSet<String>) -> Option
             return Some(part.to_string());
         }
     }
+    if !cache_names.is_empty() {
+        return crate::work_product_guard::matching_agent_junk_pattern_or_pair(rel_path);
+    }
+    None
+}
+
+/// Top-most parent directory of `rel_path` that looks like a named cache,
+/// dynamic staging directory, or agent junk directory pair.
+fn candidate_cache_dir_for(rel_path: &str, cache_names: &BTreeSet<String>) -> Option<String> {
+    let mut parents: Vec<&str> = rel_path.split('/').collect();
+    if parents.len() <= 1 {
+        return None;
+    }
+    parents.pop();
+    for (idx, part) in parents.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if cache_names.contains(&lower) {
+            return Some(parents[..=idx].join("/"));
+        }
+    }
+    if cache_names.is_empty() {
+        return None;
+    }
+    for (idx, part) in parents.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if lower.ends_with("-staging")
+            || lower.ends_with("-unpacked")
+            || lower.starts_with("extract-")
+            || lower.starts_with("test-sandbox-")
+        {
+            return Some(parents[..=idx].join("/"));
+        }
+    }
+    for idx in 0..parents.len().saturating_sub(1) {
+        if crate::work_product_guard::is_agent_junk_dir_pair(parents[idx], parents[idx + 1]) {
+            return Some(parents[..=idx + 1].join("/"));
+        }
+    }
     None
 }
 
@@ -1495,6 +1496,8 @@ pub struct DesktopSpaceFlow {
     analysis: Option<SpaceAnalysis>,
     /// Paths selected for quarantine.
     selection: BTreeSet<String>,
+    /// Directory cleanup audits captured for audited directory selections.
+    selected_directory_audits: BTreeMap<String, crate::work_product_guard::DirectoryCleanupAudit>,
     /// Digest-bound plan awaiting confirmation.
     pending_plan: Option<PendingQuarantine>,
     /// Durable quarantine journal.
@@ -1545,18 +1548,29 @@ impl DesktopSpaceFlow {
                 records: Vec::new(),
             }
         };
+        let mut restored_destinations: BTreeMap<String, std::path::PathBuf> =
+            BTreeMap::new();
+        for record in &journal.records {
+            if record.undone && !record.purged {
+                if let Some(dest) = &record.restored_to {
+                    restored_destinations
+                        .insert(record.rel_path.clone(), std::path::PathBuf::from(dest));
+                }
+            }
+        }
         Ok(Self {
             config,
             files,
             analysis: None,
             selection: BTreeSet::new(),
+            selected_directory_audits: BTreeMap::new(),
             pending_plan: None,
             journal,
             quarantine_snapshots: BTreeMap::new(),
             quarantine_tree_snapshots: BTreeMap::new(),
             restored_snapshots: BTreeMap::new(),
             restored_tree_snapshots: BTreeMap::new(),
-            restored_destinations: BTreeMap::new(),
+            restored_destinations,
             cancelled: false,
         })
     }
@@ -1577,6 +1591,7 @@ impl DesktopSpaceFlow {
     ) -> Result<SpaceAnalysis, DesktopSpaceError> {
         self.cancelled = false;
         self.selection.clear();
+        self.selected_directory_audits.clear();
         self.pending_plan = None;
 
         let keep_set = normalized_rel_set(&self.config.keep_paths);
@@ -1816,6 +1831,7 @@ impl DesktopSpaceFlow {
             }
         };
 
+        let directory_audits = self.compute_directory_audits(&cache_names);
         let analysis = SpaceAnalysis {
             schema_version: DESKTOP_SPACE_SCHEMA_VERSION.to_string(),
             root: self.config.root.clone(),
@@ -1833,6 +1849,7 @@ impl DesktopSpaceFlow {
             candidates,
             reclaimable_min_bytes,
             reclaimable_max_bytes,
+            directory_audits,
         };
         self.analysis = Some(analysis.clone());
         Ok(analysis)
@@ -1866,6 +1883,173 @@ impl DesktopSpaceFlow {
     /// Candidate items from the latest analysis.
     pub fn candidates(&self) -> Result<&[SpaceCandidate], DesktopSpaceError> {
         Ok(self.analysis()?.candidates.as_slice())
+    }
+
+    /// Directory cleanup audits from the latest analysis.
+    pub fn directory_audits(
+        &self,
+    ) -> Result<&[crate::work_product_guard::DirectoryCleanupAudit], DesktopSpaceError> {
+        Ok(self.analysis()?.directory_audits.as_slice())
+    }
+
+    /// Directory audits that contain locked mixed or protected content.
+    pub fn locked_mixed_directories(
+        &self,
+    ) -> Result<Vec<&crate::work_product_guard::DirectoryCleanupAudit>, DesktopSpaceError> {
+        Ok(self
+            .analysis()?
+            .directory_audits
+            .iter()
+            .filter(|audit| audit.locked_mixed_directory)
+            .collect())
+    }
+
+    /// Directory audits that are safe and preselected for cleanup.
+    pub fn preselected_clean_directories(
+        &self,
+    ) -> Result<Vec<&crate::work_product_guard::DirectoryCleanupAudit>, DesktopSpaceError> {
+        Ok(self
+            .analysis()?
+            .directory_audits
+            .iter()
+            .filter(|audit| audit.preselected && audit.safe_to_auto_delete)
+            .collect())
+    }
+
+    /// Audit one candidate directory relative to the configured root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::PathEscapesRoot`] when `rel_dir` escapes
+    /// the root, or another error from containment validation.
+    pub fn audit_candidate_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<crate::work_product_guard::DirectoryCleanupAudit, DesktopSpaceError> {
+        let normalized = normalize_rel_path(rel_dir)
+            .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(rel_dir.to_string()))?;
+        ensure_contained_under(&self.config.root, &normalized, &normalized)?;
+        let keep_rules = self.build_keep_rule_set();
+        let dir_path = self.config.root.join(&normalized);
+        Ok(crate::work_product_guard::audit_candidate_directory_cleanup(
+            &self.config.root,
+            &dir_path,
+            &keep_rules,
+        ))
+    }
+
+    /// Reverify a previously audited directory before cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::PathEscapesRoot`] when `rel_dir` escapes
+    /// the root, or another error from containment validation.
+    pub fn reverify_candidate_directory(
+        &self,
+        rel_dir: &str,
+        prior_audit: &crate::work_product_guard::DirectoryCleanupAudit,
+    ) -> Result<crate::work_product_guard::DirectoryCleanupReverify, DesktopSpaceError> {
+        let normalized = normalize_rel_path(rel_dir)
+            .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(rel_dir.to_string()))?;
+        ensure_contained_under(&self.config.root, &normalized, &normalized)?;
+        let keep_rules = self.build_keep_rule_set();
+        let dir_path = self.config.root.join(&normalized);
+        Ok(
+            crate::work_product_guard::reverify_directory_before_cleanup(
+                &self.config.root,
+                &dir_path,
+                &keep_rules,
+                prior_audit,
+            ),
+        )
+    }
+
+    /// Select an audited directory candidate for quarantine after verifying
+    /// it is safe to auto-delete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::Cancelled`] while cancelled,
+    /// [`DesktopSpaceError::NotAnalyzed`] before analysis,
+    /// [`DesktopSpaceError::PathEscapesRoot`] when `rel_dir` escapes the root,
+    /// [`DesktopSpaceError::Blocked`] for a mixed or protected directory, or
+    /// [`DesktopSpaceError::VerificationFailed`] when the directory cannot be
+    /// snapshotted.
+    pub fn select_audited_directory(
+        &mut self,
+        rel_dir: &str,
+    ) -> Result<crate::work_product_guard::DirectoryCleanupAudit, DesktopSpaceError> {
+        if self.cancelled {
+            return Err(DesktopSpaceError::Cancelled);
+        }
+        self.analysis()?;
+        let normalized = normalize_rel_path(rel_dir)
+            .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(rel_dir.to_string()))?;
+        ensure_contained_under(&self.config.root, &normalized, &normalized)?;
+        let dir_path = self.config.root.join(&normalized);
+        let keep_rules = self.build_keep_rule_set();
+        let audit = crate::work_product_guard::audit_candidate_directory_cleanup(
+            &self.config.root,
+            &dir_path,
+            &keep_rules,
+        );
+        if let Some(analysis) = self.analysis.as_mut() {
+            if let Some(existing) = analysis
+                .directory_audits
+                .iter_mut()
+                .find(|entry| entry.candidate_rel_path == audit.candidate_rel_path)
+            {
+                *existing = audit.clone();
+            } else {
+                analysis.directory_audits.push(audit.clone());
+                analysis
+                    .directory_audits
+                    .sort_by(|left, right| left.candidate_rel_path.cmp(&right.candidate_rel_path));
+            }
+        }
+        if !audit.safe_to_auto_delete {
+            return Err(DesktopSpaceError::Blocked {
+                rel_path: normalized,
+                reason: SpaceBlockReason::Protected,
+            });
+        }
+        let snapshot = collect_tree_snapshot(&dir_path).map_err(|error| {
+            DesktopSpaceError::VerificationFailed(format!("{normalized} ({error})"))
+        })?;
+        let bytes: u64 = snapshot
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.bytes)
+            .sum();
+        let content_revision = tree_manifest_revision(&snapshot.entries);
+        let candidate = SpaceCandidate {
+            rel_path: normalized.clone(),
+            bytes,
+            content_revision,
+            kinds: vec![SpaceCandidateKind::CacheFile],
+            block_reason: None,
+            reclaimable: true,
+            status: SpaceCandidateStatus::Available,
+        };
+        let analysis = self.analysis.as_mut().ok_or(DesktopSpaceError::NotAnalyzed)?;
+        if let Some(existing) = analysis
+            .candidates
+            .iter_mut()
+            .find(|entry| entry.rel_path == normalized)
+        {
+            *existing = candidate;
+        } else {
+            analysis.candidates.push(candidate);
+        }
+        analysis
+            .candidates
+            .sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+        self.selection.insert(normalized.clone());
+        self.selected_directory_audits
+            .insert(normalized, audit.clone());
+        self.pending_plan = None;
+        Ok(audit)
     }
 
     /// Sorted paths currently selected for quarantine.
@@ -1919,10 +2103,93 @@ impl DesktopSpaceFlow {
         block_reason_for(rel_path, &keep, &exclude, &protected, &retained)
     }
 
+    /// Build the keep rule set implied by the current configuration.
+    fn build_keep_rule_set(&self) -> crate::work_product_guard::KeepRuleSet {
+        let mut rules = crate::work_product_guard::KeepRuleSet::default();
+        for path in &self.config.keep_paths {
+            rules.add_rule(crate::work_product_guard::KeepRule::permanent_object(
+                format!("keep:{path}"),
+                path.as_str(),
+            ));
+        }
+        for path in &self.config.exclude_paths {
+            rules.add_rule(crate::work_product_guard::KeepRule::permanent_object(
+                format!("exclude:{path}"),
+                path.as_str(),
+            ));
+        }
+        for prefix in &self.config.protected_prefixes {
+            rules.add_rule(crate::work_product_guard::KeepRule::permanent_prefix(
+                format!("protected:{prefix}"),
+                prefix.as_str(),
+            ));
+        }
+        rules
+    }
+
+    /// Collect unique top-most candidate cache directories from the current
+    /// scan and audit each against the configured keep rules.
+    fn compute_directory_audits(
+        &self,
+        cache_names: &BTreeSet<String>,
+    ) -> Vec<crate::work_product_guard::DirectoryCleanupAudit> {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for file in &self.files {
+            if let Some(dir) = candidate_cache_dir_for(&file.rel_path, cache_names) {
+                candidates.insert(dir);
+            }
+        }
+        let mut top_most: Vec<String> = Vec::new();
+        for dir in candidates {
+            if top_most.iter().any(|kept| is_under_prefix(&dir, kept)) {
+                continue;
+            }
+            top_most.retain(|kept| !is_under_prefix(kept, &dir));
+            top_most.push(dir);
+        }
+        let keep_rules = self.build_keep_rule_set();
+        let mut audits: Vec<crate::work_product_guard::DirectoryCleanupAudit> = top_most
+            .into_iter()
+            .map(|dir_rel| {
+                crate::work_product_guard::audit_candidate_directory_cleanup(
+                    &self.config.root,
+                    &self.config.root.join(&dir_rel),
+                    &keep_rules,
+                )
+            })
+            .collect();
+        audits.sort_by(|left, right| left.candidate_rel_path.cmp(&right.candidate_rel_path));
+        audits
+    }
+
     /// Recompute block reasons and reclaimable flags in the cached analysis
     /// after configuration rules change, keeping exports consistent.
     fn refresh_analysis_block_state(&mut self) {
         let (keep, exclude, protected) = self.current_rule_sets();
+        let keep_rules = self.build_keep_rule_set();
+        let root = self.config.root.clone();
+        let candidate_dirs: Vec<String> = self
+            .analysis
+            .as_ref()
+            .map(|analysis| {
+                analysis
+                    .directory_audits
+                    .iter()
+                    .map(|audit| audit.candidate_rel_path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let directory_audits: Vec<crate::work_product_guard::DirectoryCleanupAudit> =
+            candidate_dirs
+                .into_iter()
+                .map(|dir_rel| {
+                    crate::work_product_guard::audit_candidate_directory_cleanup(
+                        &root,
+                        &root.join(&dir_rel),
+                        &keep_rules,
+                    )
+                })
+                .collect();
         let Some(analysis) = self.analysis.as_mut() else {
             return;
         };
@@ -1967,6 +2234,7 @@ impl DesktopSpaceFlow {
             .filter(|candidate| candidate.reclaimable)
             .map(|candidate| candidate.bytes)
             .sum();
+        analysis.directory_audits = directory_audits;
     }
 
     /// Permanently mark one relative path as keep (never reclaimed).
@@ -2137,6 +2405,7 @@ impl DesktopSpaceFlow {
     /// Clear the selection and any prepared plan; performs no writes.
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+        self.selected_directory_audits.clear();
         self.pending_plan = None;
     }
 
@@ -2144,6 +2413,7 @@ impl DesktopSpaceFlow {
     /// marks the flow cancelled. Performs zero filesystem writes.
     pub fn cancel(&mut self) {
         self.selection.clear();
+        self.selected_directory_audits.clear();
         self.pending_plan = None;
         self.cancelled = true;
     }
@@ -2307,6 +2577,43 @@ impl DesktopSpaceFlow {
                 ));
             }
             if metadata.is_dir() {
+                if let Some(prior_audit) =
+                    self.selected_directory_audits.get(&item.rel_path).cloned()
+                {
+                    let keep_rules = self.build_keep_rule_set();
+                    let reverify = crate::work_product_guard::reverify_directory_before_cleanup(
+                        &self.config.root,
+                        &original,
+                        &keep_rules,
+                        &prior_audit,
+                    );
+                    if !reverify.allowed {
+                        if let Some(analysis) = self.analysis.as_mut() {
+                            let current = reverify.current_audit.clone();
+                            if let Some(existing) = analysis
+                                .directory_audits
+                                .iter_mut()
+                                .find(|entry| {
+                                    entry.candidate_rel_path == current.candidate_rel_path
+                                })
+                            {
+                                *existing = current;
+                            } else {
+                                analysis.directory_audits.push(current);
+                                analysis.directory_audits.sort_by(|left, right| {
+                                    left.candidate_rel_path.cmp(&right.candidate_rel_path)
+                                });
+                            }
+                        }
+                        if !reverify.current_audit.safe_to_auto_delete {
+                            return Err(DesktopSpaceError::Blocked {
+                                rel_path: item.rel_path.clone(),
+                                reason: SpaceBlockReason::Protected,
+                            });
+                        }
+                        return Err(DesktopSpaceError::StaleCandidate(item.rel_path.clone()));
+                    }
+                }
                 let snapshot = collect_tree_snapshot(&original).map_err(|error| {
                     DesktopSpaceError::VerificationFailed(format!("{} ({error})", item.rel_path))
                 })?;
@@ -2365,9 +2672,11 @@ impl DesktopSpaceFlow {
                         rel_path: item.rel_path.clone(),
                         quarantine_rel: item.rel_path.clone(),
                         bytes: item.bytes,
-                        original_revision: item.content_revision.clone(),
+                        original_revision: Some(item.content_revision.clone()),
                         undone: false,
                         tree_manifest: None,
+                        restored_to: None,
+                        purged: false,
                     });
                     item
                 }
@@ -2395,9 +2704,11 @@ impl DesktopSpaceFlow {
                         rel_path: item.rel_path.clone(),
                         quarantine_rel: item.rel_path.clone(),
                         bytes: item.bytes,
-                        original_revision: item.content_revision.clone(),
+                        original_revision: Some(item.content_revision.clone()),
                         undone: false,
                         tree_manifest: Some(snapshot.entries),
+                        restored_to: None,
+                        purged: false,
                     });
                     item
                 }
@@ -2422,6 +2733,7 @@ impl DesktopSpaceFlow {
         }
 
         self.selection.clear();
+        self.selected_directory_audits.clear();
         self.pending_plan = None;
         let journal_path = journal_dir.join(QUARANTINE_JOURNAL_FILE);
         Ok(QuarantineReport {
@@ -2534,7 +2846,11 @@ impl DesktopSpaceFlow {
                 let mut found: BTreeSet<String> = BTreeSet::new();
                 let mut indices: Vec<usize> = Vec::new();
                 for &index in &active_indices {
-                    let rel_path = &self.journal.records[index].rel_path;
+                    let record = &self.journal.records[index];
+                    if record.undone || record.purged {
+                        continue;
+                    }
+                    let rel_path = &record.rel_path;
                     if targets.contains(rel_path) {
                         found.insert(rel_path.clone());
                         indices.push(index);
@@ -2617,34 +2933,63 @@ impl DesktopSpaceFlow {
             }
             let mut staged_bytes: Option<Vec<u8>> = None;
             let mut staged_tree: Option<TreeSnapshot> = None;
-            if is_dir {
+            let expected_revision = if is_dir {
+                let manifest = match &record.tree_manifest {
+                    Some(manifest) => manifest,
+                    None => {
+                        return Err(DesktopSpaceError::VerificationFailed(format!(
+                            "{} (legacy directory record missing tree_manifest)",
+                            record.rel_path
+                        )));
+                    }
+                };
                 let snapshot = collect_tree_snapshot(&staged).map_err(|error| {
                     DesktopSpaceError::VerificationFailed(format!("{} ({error})", record.rel_path))
                 })?;
-                if let Some(manifest) = &record.tree_manifest {
-                    if snapshot.entries != *manifest {
+                if snapshot.entries != *manifest {
+                    return Err(DesktopSpaceError::VerificationFailed(
+                        record.rel_path.clone(),
+                    ));
+                }
+                let manifest_revision = tree_manifest_revision(&snapshot.entries);
+                if let Some(expected_rev) = &record.original_revision {
+                    if manifest_revision != *expected_rev {
                         return Err(DesktopSpaceError::VerificationFailed(
                             record.rel_path.clone(),
                         ));
                     }
                 }
                 staged_tree = Some(snapshot);
+                record
+                    .original_revision
+                    .clone()
+                    .unwrap_or(manifest_revision)
             } else {
+                let expected_rev = match &record.original_revision {
+                    Some(revision) => revision,
+                    None => {
+                        return Err(DesktopSpaceError::VerificationFailed(format!(
+                            "{} (legacy record missing original_revision)",
+                            record.rel_path
+                        )));
+                    }
+                };
                 let bytes = fs::read(&staged).map_err(|error| {
                     DesktopSpaceError::Io(format!("read staged {}: {error}", staged.display()))
                 })?;
-                if ContentRevision::of_bytes(&bytes) != record.original_revision {
+                if ContentRevision::of_bytes(&bytes) != *expected_rev {
                     return Err(DesktopSpaceError::VerificationFailed(
                         record.rel_path.clone(),
                     ));
                 }
                 staged_bytes = Some(bytes);
-            }
+                expected_rev.clone()
+            };
             pending.push(PendingRestore {
                 record_index: index,
                 rel_path: record.rel_path,
                 bytes: record.bytes,
-                original_revision: record.original_revision,
+                original_revision: expected_revision,
                 staged,
                 destination,
                 is_dir,
@@ -2672,8 +3017,8 @@ impl DesktopSpaceFlow {
                     return Err(DesktopSpaceError::VerificationFailed(item.rel_path.clone()));
                 }
                 self.journal.records[item.record_index].undone = true;
-                self.journal.records[item.record_index].tree_manifest =
-                    Some(expected.entries.clone());
+                self.journal.records[item.record_index].restored_to =
+                    Some(item.destination.to_string_lossy().into_owned());
                 self.quarantine_tree_snapshots.remove(&item.rel_path);
                 self.restored_tree_snapshots
                     .insert(item.rel_path.clone(), expected.clone());
@@ -2703,6 +3048,8 @@ impl DesktopSpaceFlow {
                     return Err(DesktopSpaceError::VerificationFailed(item.rel_path.clone()));
                 }
                 self.journal.records[item.record_index].undone = true;
+                self.journal.records[item.record_index].restored_to =
+                    Some(item.destination.to_string_lossy().into_owned());
                 self.quarantine_snapshots.remove(&item.rel_path);
                 self.restored_snapshots
                     .insert(item.rel_path.clone(), restored_bytes);
@@ -2733,6 +3080,617 @@ impl DesktopSpaceFlow {
         })
     }
 
+    /// Copy a quarantined item to `dest_path` without claiming verification
+    /// against the original path or mutating the quarantine journal.
+    ///
+    /// The staged item and the original path are never modified or removed.
+    /// The returned receipt always records `verified_against_original: false`
+    /// together with an explicit provenance note.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::NotCandidate`] when no active quarantine
+    /// record exists, [`DesktopSpaceError::RestoreTargetOccupied`] when
+    /// `dest_path` already exists, [`DesktopSpaceError::PathEscapesRoot`] when
+    /// `dest_path` aliases the original path or lies inside staged storage,
+    /// and [`DesktopSpaceError::VerificationFailed`] or
+    /// [`DesktopSpaceError::Io`] when the staged item is invalid or copying
+    /// fails.
+    pub fn save_unverified_copy_to(
+        &self,
+        rel_path: &str,
+        dest_path: &Path,
+    ) -> Result<crate::cleanup_quarantine::UnverifiedCopyReceipt, DesktopSpaceError> {
+        let normalized = normalize_rel_path(rel_path)
+            .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(rel_path.to_string()))?;
+        let record = self
+            .journal
+            .records
+            .iter()
+            .rev()
+            .find(|record| record.rel_path == normalized && !record.undone && !record.purged)
+            .cloned()
+            .ok_or_else(|| DesktopSpaceError::NotCandidate(normalized.clone()))?;
+        let items_dir = self.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
+        let staged =
+            ensure_contained_under(&items_dir, &record.quarantine_rel, &record.rel_path)?;
+        let staged_meta = match fs::symlink_metadata(&staged) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged bytes missing)",
+                    record.rel_path
+                )));
+            }
+            Err(error) => {
+                return Err(DesktopSpaceError::Io(format!(
+                    "inspect staged {}: {error}",
+                    staged.display()
+                )));
+            }
+        };
+        if is_symlink_or_reparse(&staged_meta) {
+            return Err(DesktopSpaceError::VerificationFailed(format!(
+                "{} (staged path is a symlink or reparse point)",
+                record.rel_path
+            )));
+        }
+        let root_abs = fs::canonicalize(&self.config.root)
+            .unwrap_or_else(|_| self.config.root.clone());
+        let original_path = root_abs.join(&normalized);
+        let staged_abs = fs::canonicalize(&staged).unwrap_or_else(|_| staged.clone());
+        let dest_abs = if dest_path.is_absolute() {
+            dest_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dest_path))
+                .unwrap_or_else(|_| dest_path.to_path_buf())
+        };
+        if dest_abs == original_path
+            || dest_abs.starts_with(&staged_abs)
+            || dest_path.starts_with(&staged)
+        {
+            return Err(DesktopSpaceError::PathEscapesRoot(normalized.clone()));
+        }
+        if fs::symlink_metadata(dest_path).is_ok() {
+            return Err(DesktopSpaceError::RestoreTargetOccupied(
+                normalized.clone(),
+            ));
+        }
+        let (is_dir, copied_bytes, exported_revision) =
+            crate::cleanup_quarantine::copy_unverified_path_readonly(&staged, dest_path)
+                .map_err(|error| {
+                    DesktopSpaceError::Io(format!(
+                        "copy unverified {} to {}: {error}",
+                        staged.display(),
+                        dest_path.display()
+                    ))
+                })?;
+        Ok(crate::cleanup_quarantine::UnverifiedCopyReceipt {
+            rel_path: record.rel_path.clone(),
+            destination: dest_path.to_path_buf(),
+            is_dir,
+            copied_bytes,
+            verified_against_original: false,
+            provenance_note: format!(
+                "unverified read-only export of quarantined item `{}` (staged `{}`) to `{}`; not verified against original pre-quarantine revision",
+                record.rel_path,
+                record.quarantine_rel,
+                dest_path.display()
+            ),
+            exported_revision,
+        })
+    }
+
+    /// Build a reviewable purge plan for active quarantined items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::Cancelled`] when cancellation was
+    /// requested, [`DesktopSpaceError::NothingToUndo`] when there are no active
+    /// items to purge, [`DesktopSpaceError::NotCandidate`] when a requested
+    /// target is not active, and [`DesktopSpaceError::VerificationFailed`] when
+    /// staged content is missing, unsafe, or no longer matches its journal
+    /// proof.
+    pub fn prepare_purge_quarantine(
+        &self,
+        targets: Option<&[String]>,
+    ) -> Result<crate::cleanup_quarantine::PurgePlan, DesktopSpaceError> {
+        fn reject_symlinks_in_tree(root: &Path, label: &str) -> Result<(), DesktopSpaceError> {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(directory) = stack.pop() {
+                let entries = fs::read_dir(&directory).map_err(|error| {
+                    DesktopSpaceError::Io(format!(
+                        "read quarantine tree {}: {error}",
+                        directory.display()
+                    ))
+                })?;
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "read quarantine tree entry in {}: {error}",
+                            directory.display()
+                        ))
+                    })?;
+                    let path = entry.path();
+                    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "inspect quarantine tree entry {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    if is_symlink_or_reparse(&metadata) {
+                        return Err(DesktopSpaceError::VerificationFailed(format!(
+                            "{label} (symlink or reparse point inside quarantine tree)"
+                        )));
+                    }
+                    if metadata.is_dir() {
+                        stack.push(path);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        if self.cancelled {
+            return Err(DesktopSpaceError::Cancelled);
+        }
+        let mut active_indices: Vec<usize> = Vec::new();
+        for (index, record) in self.journal.records.iter().enumerate() {
+            if !record.undone && !record.purged {
+                active_indices.push(index);
+            }
+        }
+        let chosen_indices: Vec<usize> = match targets {
+            Some(targets) => {
+                if targets.is_empty() {
+                    return Err(DesktopSpaceError::NothingToUndo);
+                }
+                let mut requested: BTreeSet<String> = BTreeSet::new();
+                for target in targets {
+                    let normalized = normalize_rel_path(target)
+                        .ok_or_else(|| DesktopSpaceError::NotCandidate(target.clone()))?;
+                    requested.insert(normalized);
+                }
+                let mut found: BTreeSet<String> = BTreeSet::new();
+                let mut indices: Vec<usize> = Vec::new();
+                for &index in &active_indices {
+                    let rel_path = &self.journal.records[index].rel_path;
+                    if requested.contains(rel_path) {
+                        found.insert(rel_path.clone());
+                        indices.push(index);
+                    }
+                }
+                for target in &requested {
+                    if !found.contains(target) {
+                        return Err(DesktopSpaceError::NotCandidate(target.clone()));
+                    }
+                }
+                indices
+            }
+            None => active_indices,
+        };
+        if chosen_indices.is_empty() {
+            return Err(DesktopSpaceError::NothingToUndo);
+        }
+        let items_dir = self.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
+        let mut ordered: Vec<(String, usize)> = chosen_indices
+            .into_iter()
+            .map(|index| (self.journal.records[index].rel_path.clone(), index))
+            .collect();
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut items: Vec<crate::cleanup_quarantine::PurgePlanItem> = Vec::new();
+        for (_, index) in ordered {
+            let record = self.journal.records[index].clone();
+            let normalized = normalize_rel_path(&record.rel_path)
+                .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(record.rel_path.clone()))?;
+            if normalized != record.rel_path {
+                return Err(DesktopSpaceError::PathEscapesRoot(record.rel_path.clone()));
+            }
+            let normalized_quarantine =
+                normalize_rel_path(&record.quarantine_rel).ok_or_else(|| {
+                    DesktopSpaceError::VerificationFailed(format!(
+                        "{} (invalid quarantine path)",
+                        record.rel_path
+                    ))
+                })?;
+            if normalized_quarantine != record.quarantine_rel {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (invalid quarantine path)",
+                    record.rel_path
+                )));
+            }
+            let staged =
+                ensure_contained_under(&items_dir, &record.quarantine_rel, &record.rel_path)?;
+            let staged_meta = match fs::symlink_metadata(&staged) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DesktopSpaceError::VerificationFailed(format!(
+                        "{} (staged bytes missing)",
+                        record.rel_path
+                    )));
+                }
+                Err(error) => {
+                    return Err(DesktopSpaceError::Io(format!(
+                        "inspect staged {}: {error}",
+                        staged.display()
+                    )));
+                }
+            };
+            if is_symlink_or_reparse(&staged_meta) {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged path is a symlink or reparse point)",
+                    record.rel_path
+                )));
+            }
+            let is_dir = staged_meta.is_dir();
+            if !is_dir && !staged_meta.is_file() {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged path has unsupported type)",
+                    record.rel_path
+                )));
+            }
+            let expected_revision = if is_dir {
+                reject_symlinks_in_tree(&staged, &record.rel_path)?;
+                let snapshot = collect_tree_snapshot(&staged).map_err(|error| {
+                    DesktopSpaceError::VerificationFailed(format!("{} ({error})", record.rel_path))
+                })?;
+                if let Some(manifest) = &record.tree_manifest {
+                    if snapshot.entries != *manifest {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                let revision = tree_manifest_revision(&snapshot.entries);
+                if let Some(expected) = &record.original_revision {
+                    if revision != *expected {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                revision
+            } else {
+                let bytes = fs::read(&staged).map_err(|error| {
+                    DesktopSpaceError::Io(format!("read staged {}: {error}", staged.display()))
+                })?;
+                let revision = ContentRevision::of_bytes(&bytes);
+                if let Some(expected) = &record.original_revision {
+                    if revision != *expected {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                revision
+            };
+            items.push(crate::cleanup_quarantine::PurgePlanItem {
+                rel_path: record.rel_path,
+                staging_rel: record.quarantine_rel,
+                bytes: record.bytes,
+                is_dir,
+                expected_revision,
+            });
+        }
+        let total_bytes = items.iter().map(|item| item.bytes).sum();
+        let confirmation_token =
+            crate::cleanup_quarantine::compute_purge_confirmation_token(&items);
+        Ok(crate::cleanup_quarantine::PurgePlan {
+            items,
+            confirmation_token,
+            total_bytes,
+        })
+    }
+
+    /// Permanently purge staged items after explicit confirmation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::Cancelled`] when cancellation was
+    /// requested, [`DesktopSpaceError::ManifestMismatch`] when confirmation is
+    /// missing or the plan token is invalid, and
+    /// [`DesktopSpaceError::VerificationFailed`] or
+    /// [`DesktopSpaceError::Io`] when any item drifts before deletion. All
+    /// items are validated before anything is removed.
+    pub fn confirm_purge_quarantine(
+        &mut self,
+        plan: &crate::cleanup_quarantine::PurgePlan,
+        confirmation_token: &str,
+        explicit_confirm: bool,
+    ) -> Result<crate::cleanup_quarantine::PurgeReceipt, DesktopSpaceError> {
+        fn reject_symlinks_in_tree(root: &Path, label: &str) -> Result<(), DesktopSpaceError> {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(directory) = stack.pop() {
+                let entries = fs::read_dir(&directory).map_err(|error| {
+                    DesktopSpaceError::Io(format!(
+                        "read quarantine tree {}: {error}",
+                        directory.display()
+                    ))
+                })?;
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "read quarantine tree entry in {}: {error}",
+                            directory.display()
+                        ))
+                    })?;
+                    let path = entry.path();
+                    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "inspect quarantine tree entry {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    if is_symlink_or_reparse(&metadata) {
+                        return Err(DesktopSpaceError::VerificationFailed(format!(
+                            "{label} (symlink or reparse point inside quarantine tree)"
+                        )));
+                    }
+                    if metadata.is_dir() {
+                        stack.push(path);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        struct PreparedPurge {
+            record_index: usize,
+            rel_path: String,
+            staged: PathBuf,
+            bytes: u64,
+            probes: Vec<crate::cleanup_quarantine::PurgeFileProbe>,
+        }
+
+        if self.cancelled {
+            return Err(DesktopSpaceError::Cancelled);
+        }
+        let recomputed =
+            crate::cleanup_quarantine::compute_purge_confirmation_token(&plan.items);
+        if !explicit_confirm
+            || plan.items.is_empty()
+            || confirmation_token != plan.confirmation_token
+            || plan.confirmation_token != recomputed
+        {
+            return Err(DesktopSpaceError::ManifestMismatch);
+        }
+        let items_dir = self.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
+        let mut prepared: Vec<PreparedPurge> = Vec::new();
+        for item in &plan.items {
+            let normalized = normalize_rel_path(&item.rel_path).ok_or_else(|| {
+                DesktopSpaceError::VerificationFailed(format!(
+                    "{} (invalid purge path)",
+                    item.rel_path
+                ))
+            })?;
+            if normalized != item.rel_path {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (invalid purge path)",
+                    item.rel_path
+                )));
+            }
+            let record_index = self
+                .journal
+                .records
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, record)| {
+                    record.rel_path == normalized && !record.undone && !record.purged
+                })
+                .map(|(index, _)| index)
+                .ok_or_else(|| {
+                    DesktopSpaceError::VerificationFailed(format!(
+                        "{} (quarantine record is no longer active)",
+                        item.rel_path
+                    ))
+                })?;
+            let record = self.journal.records[record_index].clone();
+            if record.quarantine_rel != item.staging_rel {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (quarantine path drifted)",
+                    item.rel_path
+                )));
+            }
+            let staged =
+                ensure_contained_under(&items_dir, &record.quarantine_rel, &record.rel_path)?;
+            let staged_meta = match fs::symlink_metadata(&staged) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DesktopSpaceError::VerificationFailed(format!(
+                        "{} (staged bytes missing)",
+                        record.rel_path
+                    )));
+                }
+                Err(error) => {
+                    return Err(DesktopSpaceError::Io(format!(
+                        "inspect staged {}: {error}",
+                        staged.display()
+                    )));
+                }
+            };
+            if is_symlink_or_reparse(&staged_meta) {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged path is a symlink or reparse point)",
+                    record.rel_path
+                )));
+            }
+            let is_dir = staged_meta.is_dir();
+            if !is_dir && !staged_meta.is_file() {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged path has unsupported type)",
+                    record.rel_path
+                )));
+            }
+            if is_dir != item.is_dir {
+                return Err(DesktopSpaceError::VerificationFailed(format!(
+                    "{} (staged type drifted)",
+                    record.rel_path
+                )));
+            }
+            let probes = if is_dir {
+                reject_symlinks_in_tree(&staged, &record.rel_path)?;
+                let snapshot = collect_tree_snapshot(&staged).map_err(|error| {
+                    DesktopSpaceError::VerificationFailed(format!("{} ({error})", record.rel_path))
+                })?;
+                let actual = tree_manifest_revision(&snapshot.entries);
+                if actual != item.expected_revision {
+                    return Err(DesktopSpaceError::VerificationFailed(
+                        record.rel_path.clone(),
+                    ));
+                }
+                if let Some(manifest) = &record.tree_manifest {
+                    if snapshot.entries != *manifest {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                if let Some(expected) = &record.original_revision {
+                    if actual != *expected {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                crate::cleanup_quarantine::collect_tree_purge_probes(&staged).map_err(|error| {
+                    DesktopSpaceError::Io(format!(
+                        "probe staged tree {}: {error}",
+                        staged.display()
+                    ))
+                })?
+            } else {
+                let bytes = fs::read(&staged).map_err(|error| {
+                    DesktopSpaceError::Io(format!("read staged {}: {error}", staged.display()))
+                })?;
+                let actual = ContentRevision::of_bytes(&bytes);
+                if actual != item.expected_revision {
+                    return Err(DesktopSpaceError::VerificationFailed(
+                        record.rel_path.clone(),
+                    ));
+                }
+                if let Some(expected) = &record.original_revision {
+                    if actual != *expected {
+                        return Err(DesktopSpaceError::VerificationFailed(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                }
+                vec![crate::cleanup_quarantine::snapshot_file_for_purge(&staged).map_err(
+                    |error| {
+                        DesktopSpaceError::Io(format!(
+                            "probe staged file {}: {error}",
+                            staged.display()
+                        ))
+                    },
+                )?]
+            };
+            prepared.push(PreparedPurge {
+                record_index,
+                rel_path: record.rel_path,
+                staged,
+                bytes: record.bytes,
+                probes,
+            });
+        }
+
+        let before_free = crate::cleanup_quarantine::probe_volume_free_bytes_for_purge(
+            &self.config.quarantine_root,
+        );
+        let mut all_probes: Vec<crate::cleanup_quarantine::PurgeFileProbe> = Vec::new();
+        let mut purged_paths: Vec<String> = Vec::new();
+        let mut record_indices: Vec<(usize, String)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for entry in prepared {
+            crate::cleanup_quarantine::remove_path_no_symlink_follow(&entry.staged).map_err(
+                |error| {
+                    DesktopSpaceError::Io(format!(
+                        "remove staged {}: {error}",
+                        entry.staged.display()
+                    ))
+                },
+            )?;
+            all_probes.extend(entry.probes);
+            total_bytes = total_bytes.saturating_add(entry.bytes);
+            purged_paths.push(entry.rel_path.clone());
+            record_indices.push((entry.record_index, entry.rel_path));
+        }
+        let after_free = crate::cleanup_quarantine::probe_volume_free_bytes_for_purge(
+            &self.config.quarantine_root,
+        );
+        let release_metrics = crate::cleanup_quarantine::compute_purge_release_metrics(
+            &all_probes,
+            before_free,
+            after_free,
+        );
+        for (record_index, rel_path) in record_indices {
+            self.journal.records[record_index].purged = true;
+            self.quarantine_snapshots.remove(&rel_path);
+            self.quarantine_tree_snapshots.remove(&rel_path);
+        }
+        self.flush_journal()?;
+        #[allow(unused_mut)]
+        let mut receipt = crate::cleanup_quarantine::PurgeReceipt {
+            purged: purged_paths,
+            total_bytes,
+            space_release_metrics: release_metrics,
+            ledger_path: None,
+            ledger_event_id: None,
+            ledger_summary: None,
+        };
+        #[cfg(feature = "directory")]
+        {
+            let ledger_file = self.config.savings_ledger_path.clone().unwrap_or_else(|| {
+                self.config
+                    .root
+                    .join(".diffspan")
+                    .join(crate::workbench_hub::SAVINGS_LEDGER_FILE_NAME)
+            });
+            let event_id = format!("purge-{}", plan.confirmation_token);
+            let project_id = self
+                .config
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "workspace".to_string());
+            let rel_label = if receipt.purged.len() == 1 {
+                receipt.purged[0].clone()
+            } else {
+                receipt.purged.join(",")
+            };
+            let timestamp_unix_ms = u64::try_from(self.config.now_unix_seconds.max(0))
+                .unwrap_or(0)
+                .saturating_mul(1_000);
+            let mut ledger =
+                crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+                    .map_err(DesktopSpaceError::Io)?;
+            ledger
+                .record_purge_receipt(
+                    &event_id,
+                    &project_id,
+                    &rel_label,
+                    &receipt,
+                    timestamp_unix_ms,
+                )
+                .map_err(DesktopSpaceError::Io)?;
+            ledger
+                .save_to_path(&ledger_file)
+                .map_err(DesktopSpaceError::Io)?;
+            let summary = ledger.summary();
+            receipt.ledger_path = Some(ledger_file.to_string_lossy().into_owned());
+            receipt.ledger_event_id = Some(event_id);
+            receipt.ledger_summary = Some(crate::cleanup_quarantine::PurgeLedgerSummary {
+                actually_freed_bytes: summary.actually_freed_bytes,
+                purged_events: summary.purged_events,
+                total_entries: summary.total_entries,
+                last_updated_unix_ms: summary.last_updated_unix_ms,
+            });
+        }
+        Ok(receipt)
+    }
+
     /// Verify that a restored file or directory on disk still matches its
     /// journaled post-restore state.
     ///
@@ -2755,12 +3713,15 @@ impl DesktopSpaceFlow {
             .find(|record| record.rel_path == normalized)
             .cloned()
             .ok_or_else(|| DesktopSpaceError::NotCandidate(normalized.clone()))?;
-        if !record.undone {
+        if !record.undone || record.purged {
             return Ok(false);
         }
         let path = match self.restored_destinations.get(&normalized) {
             Some(destination) => destination.clone(),
-            None => self.config.root.join(&normalized),
+            None => match record.restored_to.as_deref() {
+                Some(destination) => PathBuf::from(destination),
+                None => self.config.root.join(&normalized),
+            },
         };
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -2776,25 +3737,27 @@ impl DesktopSpaceFlow {
             return Ok(false);
         }
         if metadata.is_dir() {
+            let manifest = match &record.tree_manifest {
+                Some(manifest) => manifest,
+                None => return Ok(false),
+            };
             let live = match collect_tree_snapshot(&path) {
                 Ok(snapshot) => snapshot,
                 Err(_) => return Ok(false),
             };
-            if let Some(expected) = self.restored_tree_snapshots.get(&normalized) {
-                return Ok(tree_snapshot_equals(expected, &live));
-            }
-            if let Some(manifest) = &record.tree_manifest {
-                return Ok(live.entries == *manifest);
-            }
-            return Ok(tree_manifest_revision(&live.entries) == record.original_revision);
+            return Ok(live.entries == *manifest);
         }
         if !metadata.is_file() {
             return Ok(false);
         }
+        let expected_rev = match &record.original_revision {
+            Some(expected_rev) => expected_rev,
+            None => return Ok(false),
+        };
         let bytes = fs::read(&path).map_err(|error| {
             DesktopSpaceError::Io(format!("read restored {}: {error}", path.display()))
         })?;
-        let mut verified = ContentRevision::of_bytes(&bytes) == record.original_revision;
+        let mut verified = ContentRevision::of_bytes(&bytes) == *expected_rev;
         if let Some(snapshot) = self.restored_snapshots.get(&normalized) {
             verified = verified && exact_bytes_same(&bytes, snapshot);
         }
@@ -2821,6 +3784,7 @@ impl DesktopSpaceFlow {
             duplicate_groups: analysis.duplicate_groups.clone(),
             candidates: analysis.candidates.clone(),
             quarantine_journal: self.journal.records.clone(),
+            directory_audits: analysis.directory_audits.clone(),
         })
     }
 
@@ -4499,7 +5463,7 @@ mod tests {
         assert_eq!(record.bytes, total_bytes);
         assert_eq!(
             record.original_revision,
-            tree_manifest_revision(&before.entries)
+            Some(tree_manifest_revision(&before.entries))
         );
         assert_eq!(record.tree_manifest, Some(before.entries.clone()));
         assert_eq!(
@@ -4936,5 +5900,544 @@ mod tests {
         assert!(unique_target.exists());
 
         std::fs::remove_dir_all(&unique_root).expect("clean unique-paragraph root");
+    }
+
+    fn p4a3_temp_root(label: &str) -> std::path::PathBuf {
+        let mut root = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        root.push(format!(
+            "diffspan-p4a3-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    fn p4a3_config(root: &std::path::Path) -> DesktopSpaceConfig {
+        DesktopSpaceConfig::new(root.to_path_buf(), root.join("quarantine"), 1_700_000_000)
+    }
+
+    fn p4a3_flow(root: &std::path::Path) -> DesktopSpaceFlow {
+        DesktopSpaceFlow::open(p4a3_config(root)).expect("open space flow")
+    }
+
+    fn p4a3_seed_staged_file(
+        flow: &mut DesktopSpaceFlow,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> ContentRevision {
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join(rel_path);
+        if let Some(parent) = staged.parent() {
+            std::fs::create_dir_all(parent).expect("create staged parent");
+        }
+        std::fs::write(&staged, bytes).expect("write staged file");
+        let revision = ContentRevision::of_bytes(bytes);
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: rel_path.to_string(),
+            quarantine_rel: rel_path.to_string(),
+            bytes: bytes.len() as u64,
+            original_revision: Some(revision.clone()),
+            undone: false,
+            tree_manifest: None,
+            restored_to: None,
+            purged: false,
+        });
+        flow.flush_journal().expect("flush journal");
+        revision
+    }
+
+    fn p4a3_seed_staged_dir(
+        flow: &mut DesktopSpaceFlow,
+        rel_path: &str,
+        files: &[(&str, &[u8])],
+        empty_dirs: &[&str],
+    ) {
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join(rel_path);
+        std::fs::create_dir_all(&staged).expect("create staged dir");
+        for (name, bytes) in files {
+            let path = staged.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create staged dir parent");
+            }
+            std::fs::write(&path, bytes).expect("write staged tree file");
+        }
+        for directory in empty_dirs {
+            std::fs::create_dir_all(staged.join(directory)).expect("create empty staged dir");
+        }
+        let snapshot = collect_tree_snapshot(&staged).expect("tree snapshot");
+        let revision = tree_manifest_revision(&snapshot.entries);
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: rel_path.to_string(),
+            quarantine_rel: rel_path.to_string(),
+            bytes: files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
+            original_revision: Some(revision),
+            undone: false,
+            tree_manifest: Some(snapshot.entries),
+            restored_to: None,
+            purged: false,
+        });
+        flow.flush_journal().expect("flush journal");
+    }
+
+    #[test]
+    fn p4a3_e8_file_restore_alternate_root_persists_restored_to() {
+        let root = p4a3_temp_root("alt-root");
+        let bytes = b"file payload\n";
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "docs/report.txt", bytes);
+        let alternate = root.join("alternate");
+        std::fs::create_dir_all(&alternate).expect("create alternate root");
+        let report = flow
+            .undo_active_records(None, Some(alternate.as_path()))
+            .expect("undo to alternate root");
+        assert!(report.all_verified);
+        let restored = alternate.join("docs/report.txt");
+        assert_eq!(std::fs::read(&restored).expect("read restored"), bytes);
+        let record = flow.journal.records.last().expect("record").clone();
+        assert!(record.undone);
+        let restored_string = restored.to_string_lossy().into_owned();
+        assert_eq!(
+            record.restored_to.as_deref(),
+            Some(restored_string.as_str())
+        );
+        drop(flow);
+        let reopened = DesktopSpaceFlow::open(p4a3_config(&root)).expect("reopen");
+        assert!(reopened
+            .verify_restored_file_or_tree("docs/report.txt")
+            .expect("verify after reopen"));
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[test]
+    fn p4a3_e8_directory_restore_preserves_empty_subdir() {
+        let root = p4a3_temp_root("dir-restore");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_dir(
+            &mut flow,
+            "cache/bundle",
+            &[("a.bin", b"alpha")],
+            &["empty"],
+        );
+        let report = flow.undo_active_records(None, None).expect("undo dir");
+        assert!(report.all_verified);
+        assert!(root.join("cache/bundle/a.bin").is_file());
+        assert!(root.join("cache/bundle/empty").is_dir());
+        assert!(flow
+            .verify_restored_file_or_tree("cache/bundle")
+            .expect("verify dir"));
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[test]
+    fn p4a3_e8_conflict_preserves_new_file() {
+        let root = p4a3_temp_root("conflict");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "docs/report.txt", b"quarantined");
+        let original = root.join("docs/report.txt");
+        std::fs::create_dir_all(original.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&original, b"new user file").expect("write conflict");
+        let outcome = flow.undo_active_records(None, None);
+        assert!(matches!(
+            outcome,
+            Err(DesktopSpaceError::RestoreTargetOccupied(_))
+        ));
+        assert_eq!(
+            std::fs::read(&original).expect("read sentinel"),
+            b"new user file"
+        );
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("docs/report.txt");
+        assert_eq!(
+            std::fs::read(&staged).expect("read staged"),
+            b"quarantined"
+        );
+        assert!(!flow.journal.records[0].undone);
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[test]
+    fn p4a3_e8_file_tampering_rejected_before_move() {
+        for (label, tampered) in [
+            ("shrink", &b"01234567"[..]),
+            ("same-length", &b"0123456789abce"[..]),
+        ] {
+            let root = p4a3_temp_root(label);
+            let mut flow = p4a3_flow(&root);
+            p4a3_seed_staged_file(&mut flow, "docs/tamper.txt", b"0123456789abcd");
+            let staged = flow
+                .config
+                .quarantine_root
+                .join(QUARANTINE_ITEMS_DIR)
+                .join("docs/tamper.txt");
+            std::fs::write(&staged, tampered).expect("tamper");
+            let outcome = flow.undo_active_records(None, None);
+            assert!(matches!(
+                outcome,
+                Err(DesktopSpaceError::VerificationFailed(_))
+            ));
+            assert!(!root.join("docs/tamper.txt").exists());
+            assert_eq!(
+                std::fs::read(&staged).expect("staged preserved"),
+                tampered
+            );
+            assert!(!flow.journal.records[0].undone);
+            std::fs::remove_dir_all(&root).expect("clean root");
+        }
+    }
+
+    #[test]
+    fn p4a3_e8_legacy_records_decode_fail_closed_and_export_unverified() {
+        let root = p4a3_temp_root("legacy");
+        let mut flow = p4a3_flow(&root);
+        let items_dir = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR);
+        let file_staged = items_dir.join("legacy/file.bin");
+        std::fs::create_dir_all(file_staged.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file_staged, b"legacy bytes").expect("write");
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: "legacy/file.bin".to_string(),
+            quarantine_rel: "legacy/file.bin".to_string(),
+            bytes: 12,
+            original_revision: None,
+            undone: false,
+            tree_manifest: None,
+            restored_to: None,
+            purged: false,
+        });
+        let dir_staged = items_dir.join("legacy/dir");
+        std::fs::create_dir_all(dir_staged.join("empty")).expect("mkdir dir");
+        std::fs::write(dir_staged.join("child.txt"), b"child").expect("write child");
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: "legacy/dir".to_string(),
+            quarantine_rel: "legacy/dir".to_string(),
+            bytes: 5,
+            original_revision: None,
+            undone: false,
+            tree_manifest: None,
+            restored_to: None,
+            purged: false,
+        });
+        flow.flush_journal().expect("flush legacy journal");
+        let raw = std::fs::read_to_string(
+            flow.config
+                .quarantine_root
+                .join("journal/quarantine-journal.json"),
+        )
+        .expect("read journal");
+        assert!(!raw.contains("original_revision"));
+        assert!(!raw.contains("tree_manifest"));
+        let mut reopened =
+            DesktopSpaceFlow::open(p4a3_config(&root)).expect("reopen legacy");
+        assert_eq!(reopened.journal.records.len(), 2);
+        let file_targets = vec!["legacy/file.bin".to_string()];
+        let file_err = reopened.undo_quarantine_items(&file_targets);
+        assert!(matches!(
+            file_err,
+            Err(DesktopSpaceError::VerificationFailed(_))
+        ));
+        let dir_targets = vec!["legacy/dir".to_string()];
+        let dir_err = reopened.undo_quarantine_items(&dir_targets);
+        assert!(matches!(
+            dir_err,
+            Err(DesktopSpaceError::VerificationFailed(_))
+        ));
+        assert_eq!(reopened.journal.records[0].original_revision, None);
+        assert_eq!(reopened.journal.records[0].tree_manifest, None);
+        assert_eq!(reopened.journal.records[1].tree_manifest, None);
+        assert!(!reopened.journal.records[0].undone);
+        assert!(!reopened.journal.records[1].undone);
+        assert!(!root.join("legacy/file.bin").exists());
+        assert!(!root.join("legacy/dir").exists());
+        std::fs::create_dir_all(root.join("exports")).expect("mkdir exports");
+        let export_dest = root.join("exports/file-copy.bin");
+        let receipt = reopened
+            .save_unverified_copy_to("legacy/file.bin", &export_dest)
+            .expect("save unverified file copy");
+        assert!(!receipt.verified_against_original);
+        assert!(!receipt.provenance_note.is_empty());
+        assert_eq!(
+            std::fs::read(&export_dest).expect("read export"),
+            b"legacy bytes"
+        );
+        let dir_export = root.join("exports/dir-copy");
+        let dir_receipt = reopened
+            .save_unverified_copy_to("legacy/dir", &dir_export)
+            .expect("save unverified dir copy");
+        assert!(!dir_receipt.verified_against_original);
+        assert!(dir_export.join("child.txt").is_file());
+        assert!(dir_export.join("empty").is_dir());
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[test]
+    fn p4a3_confirmed_purge_requires_explicit_token_and_blocks_reuse() {
+        let root = p4a3_temp_root("purge");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "logs/a.txt", b"alpha");
+        p4a3_seed_staged_file(&mut flow, "logs/b.txt", b"bravo");
+        let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
+        assert_eq!(plan.items.len(), 2);
+        let wrong = format!("{}x", plan.confirmation_token);
+        let no_confirm = flow.confirm_purge_quarantine(
+            &plan,
+            &plan.confirmation_token,
+            false,
+        );
+        assert!(matches!(
+            no_confirm,
+            Err(DesktopSpaceError::ManifestMismatch)
+        ));
+        let wrong_token = flow.confirm_purge_quarantine(&plan, &wrong, true);
+        assert!(matches!(
+            wrong_token,
+            Err(DesktopSpaceError::ManifestMismatch)
+        ));
+        let staged_a = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("logs/a.txt");
+        assert!(staged_a.is_file());
+        let receipt = flow
+            .confirm_purge_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm purge");
+        assert_eq!(receipt.purged.len(), 2);
+        assert_eq!(receipt.total_bytes, 10);
+        #[cfg(feature = "directory")]
+        {
+            let ledger_file = root
+                .join(".diffspan")
+                .join(crate::workbench_hub::SAVINGS_LEDGER_FILE_NAME);
+            assert!(ledger_file.is_file());
+            assert_eq!(
+                receipt.ledger_path.as_deref(),
+                Some(ledger_file.to_string_lossy().as_ref())
+            );
+            let expected_event_id = format!("purge-{}", plan.confirmation_token);
+            assert_eq!(
+                receipt.ledger_event_id.as_deref(),
+                Some(expected_event_id.as_str())
+            );
+            assert!(receipt.ledger_summary.is_some());
+            let raw = std::fs::read_to_string(&ledger_file).expect("read ledger");
+            assert!(
+                raw.contains("purged_from_quarantine"),
+                "ledger should record a purge entry: {raw}"
+            );
+        }
+        assert!(!staged_a.exists());
+        assert!(flow
+            .prepare_purge_quarantine(None)
+            .is_err());
+        let targets = vec!["logs/a.txt".to_string()];
+        assert!(flow.undo_quarantine_items(&targets).is_err());
+        assert!(!flow
+            .verify_restored_file_or_tree("logs/a.txt")
+            .expect("verify purged"));
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[test]
+    fn p4a3_confirmed_purge_rejects_post_preview_drift() {
+        let root = p4a3_temp_root("purge-drift");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "logs/drift.txt", b"stable");
+        let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("logs/drift.txt");
+        std::fs::write(&staged, b"changed").expect("drift staged");
+        let outcome =
+            flow.confirm_purge_quarantine(&plan, &plan.confirmation_token, true);
+        assert!(matches!(
+            outcome,
+            Err(DesktopSpaceError::VerificationFailed(_))
+        ));
+        assert!(staged.is_file());
+        assert!(!flow.journal.records[0].purged);
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[cfg(any(unix, feature = "directory"))]
+    #[test]
+    fn p4a3_confirmed_purge_reports_three_metric_separation_with_hardlink() {
+        let root = p4a3_temp_root("purge-hardlink");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "links/a.bin", b"0123456789abcdef");
+        let staged_a = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("links/a.bin");
+        let staged_b = staged_a
+            .parent()
+            .expect("parent")
+            .join("b.bin");
+        std::fs::hard_link(&staged_a, &staged_b).expect("create hard link");
+        let surviving_external = root.join("surviving-external.bin");
+        std::fs::hard_link(&staged_a, &surviving_external)
+            .expect("create surviving external hard link");
+        let revision = ContentRevision::of_bytes(b"0123456789abcdef");
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: "links/b.bin".to_string(),
+            quarantine_rel: "links/b.bin".to_string(),
+            bytes: 16,
+            original_revision: Some(revision),
+            undone: false,
+            tree_manifest: None,
+            restored_to: None,
+            purged: false,
+        });
+        flow.flush_journal().expect("flush journal");
+        let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
+        let receipt = flow
+            .confirm_purge_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm purge");
+        assert_eq!(receipt.purged.len(), 2);
+        assert_eq!(receipt.total_bytes, 32);
+        assert_eq!(receipt.space_release_metrics.deleted_logical_bytes, 32);
+        assert!(receipt.space_release_metrics.deleted_logical_bytes > 0);
+        assert_eq!(receipt.space_release_metrics.freed_allocated_bytes, 0);
+        assert!(receipt.space_release_metrics.allocated_bytes_verified);
+        assert!(surviving_external.is_file());
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    #[cfg(feature = "directory")]
+    #[test]
+    fn p4a_rework1_confirm_purge_records_savings_ledger_idempotently_and_respects_hardlinks() {
+        // 1. An ordinary purge persists the ledger under `<root>/.diffspan/`.
+        let root = p4a3_temp_root("purge-ledger");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(&mut flow, "logs/a.txt", b"alpha");
+        let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
+        let receipt = flow
+            .confirm_purge_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm purge");
+        let expected_event_id = format!("purge-{}", plan.confirmation_token);
+        let ledger_file = root
+            .join(".diffspan")
+            .join(crate::workbench_hub::SAVINGS_LEDGER_FILE_NAME);
+        assert_eq!(
+            receipt.ledger_event_id.as_deref(),
+            Some(expected_event_id.as_str())
+        );
+        assert_eq!(
+            receipt.ledger_path.as_deref(),
+            Some(ledger_file.to_string_lossy().as_ref())
+        );
+        assert!(ledger_file.is_file());
+        let raw = std::fs::read_to_string(&ledger_file).expect("read ledger");
+        assert!(
+            raw.contains("purged_from_quarantine"),
+            "ledger should record a purge entry: {raw}"
+        );
+        let recorded_summary = receipt
+            .ledger_summary
+            .clone()
+            .expect("ledger summary populated");
+        assert_eq!(
+            recorded_summary.actually_freed_bytes,
+            receipt.space_release_metrics.freed_allocated_bytes
+        );
+        assert_eq!(recorded_summary.purged_events, 1);
+        let reloaded =
+            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+                .expect("reload ledger");
+        assert_eq!(
+            reloaded.summary().actually_freed_bytes,
+            receipt.space_release_metrics.freed_allocated_bytes
+        );
+        assert_eq!(reloaded.summary().purged_events, 1);
+
+        // 2. Re-recording the same event id must not double-count bytes.
+        let project_id = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workspace".to_string());
+        let timestamp_unix_ms = u64::try_from(flow.config.now_unix_seconds.max(0))
+            .unwrap_or(0)
+            .saturating_mul(1_000);
+        let mut replay =
+            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+                .expect("reload ledger for replay");
+        let inserted = replay
+            .record_purge_receipt(
+                &expected_event_id,
+                &project_id,
+                "logs/a.txt",
+                &receipt,
+                timestamp_unix_ms,
+            )
+            .expect("replay record");
+        assert!(!inserted);
+        replay.save_to_path(&ledger_file).expect("save replay ledger");
+        let after_replay =
+            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+                .expect("reload after replay");
+        assert_eq!(
+            after_replay.summary().actually_freed_bytes,
+            receipt.space_release_metrics.freed_allocated_bytes
+        );
+        assert_eq!(after_replay.summary().purged_events, 1);
+        std::fs::remove_dir_all(&root).expect("clean root");
+
+        // 3. A hardlink purge (nlink 2 -> 1) contributes zero freed bytes.
+        let link_root = p4a3_temp_root("purge-ledger-hardlink");
+        let mut link_flow = p4a3_flow(&link_root);
+        p4a3_seed_staged_file(&mut link_flow, "links/a.bin", b"0123456789abcdef");
+        let staged_a = link_flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("links/a.bin");
+        let surviving_external = link_root.join("surviving-external.bin");
+        std::fs::hard_link(&staged_a, &surviving_external)
+            .expect("create surviving external hard link");
+        let link_plan = link_flow
+            .prepare_purge_quarantine(None)
+            .expect("prepare hardlink purge");
+        let link_receipt = link_flow
+            .confirm_purge_quarantine(&link_plan, &link_plan.confirmation_token, true)
+            .expect("confirm hardlink purge");
+        let link_ledger_file = link_root
+            .join(".diffspan")
+            .join(crate::workbench_hub::SAVINGS_LEDGER_FILE_NAME);
+        assert!(link_ledger_file.is_file());
+        let link_raw =
+            std::fs::read_to_string(&link_ledger_file).expect("read hardlink ledger");
+        assert!(
+            link_raw.contains("purged_from_quarantine"),
+            "hardlink purge should record a ledger entry: {link_raw}"
+        );
+        let link_reloaded =
+            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&link_ledger_file)
+                .expect("reload hardlink ledger");
+        assert_eq!(link_reloaded.summary().actually_freed_bytes, 0);
+        assert_eq!(link_reloaded.summary().purged_events, 1);
+        assert!(link_receipt.space_release_metrics.deleted_logical_bytes > 0);
+        assert_eq!(link_receipt.space_release_metrics.freed_allocated_bytes, 0);
+        assert!(link_receipt.space_release_metrics.allocated_bytes_verified);
+        assert!(surviving_external.is_file());
+        std::fs::remove_dir_all(&link_root).expect("clean root");
     }
 }

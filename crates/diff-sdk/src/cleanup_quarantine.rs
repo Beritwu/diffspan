@@ -420,6 +420,11 @@ pub struct JournalRecord {
     /// file items and for legacy records written before tree manifests existed.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tree_dirs: BTreeSet<String>,
+    /// Destination path recorded when an item is restored (especially to an
+    /// alternate path), so idempotent restore re-runs verify the actual
+    /// restored destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_to: Option<String>,
 }
 
 /// Journal record kind discriminator.
@@ -432,6 +437,601 @@ pub enum JournalRecordKind {
     Restored,
     /// A quarantined item was restored to an alternate path.
     RestoredAlternate,
+    /// A quarantined item was permanently purged from staging.
+    Purged,
+}
+
+/// Deterministic BLAKE3 digest over a directory manifest. The digest covers
+/// the schema tag, every subdirectory, and every regular-file revision in
+/// canonical order so even a legitimately empty directory has a non-`None`
+/// manifest proof.
+fn digest_tree_manifest(
+    entries: &BTreeMap<String, ContentRevision>,
+    dirs: &BTreeSet<String>,
+) -> ContentRevision {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"diff-sdk/tree-manifest/1\0");
+    for dir in dirs {
+        buf.extend_from_slice(b"D\0");
+        buf.extend_from_slice(dir.as_bytes());
+        buf.push(0);
+    }
+    for (rel, rev) in entries {
+        buf.extend_from_slice(b"F\0");
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(rev.as_str().as_bytes());
+        buf.push(0);
+    }
+    ContentRevision::of_bytes(&buf)
+}
+
+/// Receipt describing an unverified, read-only copy exported from quarantine
+/// staging. Such a copy is intentionally marked unverified because legacy
+/// quarantine records may lack an original content revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnverifiedCopyReceipt {
+    /// Canonical cleanup-relative path of the quarantined item.
+    pub rel_path: String,
+    /// Destination path the unverified copy was written to.
+    pub destination: PathBuf,
+    /// Whether the exported item is a directory tree.
+    pub is_dir: bool,
+    /// Total logical bytes copied into `destination`.
+    pub copied_bytes: u64,
+    /// Always `false`: the copy was not verified against the original bytes.
+    pub verified_against_original: bool,
+    /// Human-readable provenance note naming the quarantine staging source.
+    pub provenance_note: String,
+    /// Content revision of the exported copy (file revision or tree digest).
+    pub exported_revision: ContentRevision,
+}
+
+/// One item included in a confirmed quarantine purge plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgePlanItem {
+    /// Canonical cleanup-relative path of the quarantined item.
+    pub rel_path: String,
+    /// Relative path inside the staging root.
+    pub staging_rel: String,
+    /// Whether the item is a directory tree.
+    pub is_dir: bool,
+    /// Logical bytes represented by the staged item.
+    pub bytes: u64,
+    /// Content revision observed for the staged item at preview time.
+    pub expected_revision: ContentRevision,
+}
+
+/// A previewed, deterministic purge plan. The confirmation token binds the
+/// plan contents so a stale or altered plan cannot execute deletions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgePlan {
+    /// Sorted items that would be permanently removed from staging.
+    pub items: Vec<PurgePlanItem>,
+    /// Deterministic confirmation token over `items`.
+    pub confirmation_token: String,
+    /// Total logical bytes represented by the planned items.
+    pub total_bytes: u64,
+}
+
+/// Compact summary of the persisted long-term savings ledger after a confirmed purge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeLedgerSummary {
+    /// Total bytes actually freed across all recorded ledger entries.
+    pub actually_freed_bytes: u64,
+    /// Number of `PurgedFromQuarantine` events recorded in the ledger.
+    pub purged_events: usize,
+    /// Total number of entries currently recorded in the ledger.
+    pub total_entries: usize,
+    /// Most recent ledger entry timestamp in Unix milliseconds, when any exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_unix_ms: Option<u64>,
+}
+
+/// Result of a confirmed quarantine purge with three-metric space release
+/// accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReceipt {
+    /// Relative paths removed from the staging root.
+    pub purged: Vec<String>,
+    /// Total logical bytes represented by the purged items.
+    pub total_bytes: u64,
+    /// Three-metric space release accounting for the purge.
+    pub space_release_metrics: SpaceReleaseMetrics,
+    /// Persisted savings ledger file path updated by this purge, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_path: Option<String>,
+    /// Deterministic idempotency event id recorded in the savings ledger, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_event_id: Option<String>,
+    /// Summary of the persisted savings ledger after recording this purge, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_summary: Option<PurgeLedgerSummary>,
+}
+
+/// Three-metric space release accounting shared across feature builds.
+#[cfg(feature = "directory")]
+pub use diff_local::space_dups::SpaceReleaseMetrics;
+
+/// Three-metric space release accounting used when the directory feature is
+/// unavailable.
+#[cfg(not(feature = "directory"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceReleaseMetrics {
+    /// Logical file bytes unlinked from the directory tree.
+    pub deleted_logical_bytes: u64,
+    /// OS-allocated bytes freed once hard-link survival is accounted.
+    pub freed_allocated_bytes: u64,
+    /// Observed change in volume free bytes, when both probes are available.
+    pub volume_free_delta_bytes: Option<i64>,
+    /// Whether `freed_allocated_bytes` was backed by real OS allocation and
+    /// hard-link probes (`true` on supported probes, `false` when physical
+    /// block release could not be verified).
+    #[serde(default)]
+    pub allocated_bytes_verified: bool,
+}
+
+/// Probe one volume's free bytes for purge accounting. Under the directory
+/// feature this delegates to the platform probe; otherwise it honestly returns
+/// `None`.
+#[cfg(feature = "directory")]
+pub(crate) fn probe_volume_free_bytes_for_purge(path: &Path) -> Option<u64> {
+    diff_local::space_dups::probe_volume_free_bytes(path)
+}
+
+/// Probe one volume's free bytes for purge accounting. Under the directory
+/// feature this delegates to the platform probe; otherwise it honestly returns
+/// `None`.
+#[cfg(not(feature = "directory"))]
+pub(crate) fn probe_volume_free_bytes_for_purge(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Snapshot of one regular file captured immediately before a purge.
+#[cfg(feature = "directory")]
+pub(crate) type PurgeFileProbe = diff_local::space_dups::DeletedFileSnapshot;
+
+/// Snapshot of one regular file captured immediately before a purge.
+#[cfg(not(feature = "directory"))]
+pub(crate) struct PurgeFileProbe {
+    /// Physical device/inode identity when the platform exposes it.
+    pub(crate) physical_id: Option<(u64, u64)>,
+    /// Logical file length in bytes.
+    pub(crate) logical_bytes: u64,
+    /// OS-allocated bytes for the file.
+    pub(crate) allocated_bytes: u64,
+    /// Hard-link count observed before unlink.
+    pub(crate) link_count: u64,
+}
+
+/// Snapshot a regular file for purge release accounting, rejecting symlinks,
+/// reparse points, and non-file paths.
+#[cfg(feature = "directory")]
+pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "symlink or reparse point {} is not supported for purge",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "path {} is not a regular file for purge accounting",
+            path.display()
+        ));
+    }
+    diff_local::space_dups::snapshot_file_for_release_metrics(path).ok_or_else(|| {
+        format!(
+            "could not snapshot {} for purge release metrics",
+            path.display()
+        )
+    })
+}
+
+/// Snapshot a regular file for purge release accounting, rejecting symlinks,
+/// reparse points, and non-file paths.
+#[cfg(all(not(feature = "directory"), unix))]
+pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "symlink or reparse point {} is not supported for purge",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "path {} is not a regular file for purge accounting",
+            path.display()
+        ));
+    }
+    Ok(PurgeFileProbe {
+        physical_id: Some((meta.dev(), meta.ino())),
+        logical_bytes: meta.len(),
+        allocated_bytes: meta.blocks().saturating_mul(512),
+        link_count: meta.nlink(),
+    })
+}
+
+/// Snapshot a regular file for purge release accounting, rejecting symlinks,
+/// reparse points, and non-file paths.
+#[cfg(all(not(feature = "directory"), not(unix)))]
+pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "symlink or reparse point {} is not supported for purge",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "path {} is not a regular file for purge accounting",
+            path.display()
+        ));
+    }
+    Ok(PurgeFileProbe {
+        physical_id: None,
+        logical_bytes: meta.len(),
+        allocated_bytes: 0,
+        link_count: 0,
+    })
+}
+
+/// Collect purge probes for every regular file below `root` using an iterative
+/// DFS, sorted by path and rejecting any symlink, reparse point, or cycle.
+pub(crate) fn collect_tree_purge_probes(root: &Path) -> Result<Vec<PurgeFileProbe>, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("metadata {}: {e}", root.display()))?;
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(format!(
+            "symlink or reparse point {} is not supported for purge",
+            root.display()
+        ));
+    }
+    if root_meta.is_file() {
+        return Ok(vec![snapshot_file_for_purge(root)?]);
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "path {} is neither a regular file nor a directory",
+            root.display()
+        ));
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    let mut probes: Vec<(PathBuf, PurgeFileProbe)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let canon = fs::canonicalize(&dir)
+            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        if !visited.insert(canon) {
+            return Err(format!("directory cycle detected at {}", dir.display()));
+        }
+        let mut entries = fs::read_dir(&dir)
+            .map_err(|e| format!("read dir {}: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read dir entry in {}: {e}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "directory tree contains symlink or reparse point {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let probe = snapshot_file_for_purge(&path)?;
+                probes.push((path, probe));
+            } else {
+                return Err(format!(
+                    "directory tree contains unsupported entry {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    probes.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(probes.into_iter().map(|(_, probe)| probe).collect())
+}
+
+/// Compute three-metric purge release accounting from file probes.
+#[cfg(feature = "directory")]
+pub(crate) fn compute_purge_release_metrics(
+    probes: &[PurgeFileProbe],
+    before_free: Option<u64>,
+    after_free: Option<u64>,
+) -> SpaceReleaseMetrics {
+    diff_local::space_dups::compute_space_release_metrics(probes, before_free, after_free)
+}
+
+/// Compute three-metric purge release accounting from file probes.
+#[cfg(not(feature = "directory"))]
+pub(crate) fn compute_purge_release_metrics(
+    probes: &[PurgeFileProbe],
+    before_free: Option<u64>,
+    after_free: Option<u64>,
+) -> SpaceReleaseMetrics {
+    let mut deleted_logical_bytes = 0u64;
+    let mut freed_allocated_bytes = 0u64;
+    let mut all_verified = true;
+    let mut groups: BTreeMap<(u64, u64), (u64, u64, u64)> = BTreeMap::new();
+
+    for probe in probes {
+        deleted_logical_bytes = deleted_logical_bytes.saturating_add(probe.logical_bytes);
+        if probe.link_count == 0 {
+            all_verified = false;
+            continue;
+        }
+        match probe.physical_id {
+            Some(id) => {
+                let entry = groups.entry(id).or_insert((
+                    0,
+                    probe.allocated_bytes,
+                    probe.link_count,
+                ));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.min(probe.allocated_bytes);
+                entry.2 = entry.2.min(probe.link_count);
+            }
+            None => {
+                if probe.link_count == 1 {
+                    freed_allocated_bytes =
+                        freed_allocated_bytes.saturating_add(probe.allocated_bytes);
+                }
+            }
+        }
+    }
+    for (_, (removed_count, allocated_bytes, min_link_count)) in groups {
+        if removed_count >= min_link_count {
+            freed_allocated_bytes = freed_allocated_bytes.saturating_add(allocated_bytes);
+        }
+    }
+    let mut volume_free_delta_bytes = match (before_free, after_free) {
+        (Some(before), Some(after)) => {
+            let delta = (after as i128) - (before as i128);
+            Some(delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+        }
+        _ => None,
+    };
+    if !all_verified {
+        freed_allocated_bytes = 0;
+        volume_free_delta_bytes = None;
+    }
+    SpaceReleaseMetrics {
+        deleted_logical_bytes,
+        freed_allocated_bytes,
+        volume_free_delta_bytes,
+        allocated_bytes_verified: all_verified,
+    }
+}
+
+/// Remove a file or directory tree without following symlinks or reparse
+/// points. Directory trees are verified to contain zero symlinks/reparse
+/// points before any deletion begins.
+pub(crate) fn remove_path_no_symlink_follow(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "refusing to remove symlink or reparse point {}",
+            path.display()
+        ));
+    }
+    if meta.is_file() {
+        return fs::remove_file(path).map_err(|e| format!("remove file {}: {e}", path.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "path {} is neither a regular file nor a directory",
+            path.display()
+        ));
+    }
+
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let canon = fs::canonicalize(&dir)
+            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        if !visited.insert(canon) {
+            return Err(format!("directory cycle detected at {}", dir.display()));
+        }
+        dirs.push(dir.clone());
+        let mut entries = fs::read_dir(&dir)
+            .map_err(|e| format!("read dir {}: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read dir entry in {}: {e}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let child = entry.path();
+            let child_meta = fs::symlink_metadata(&child)
+                .map_err(|e| format!("metadata {}: {e}", child.display()))?;
+            if is_symlink_or_reparse(&child_meta) {
+                return Err(format!(
+                    "refusing to purge tree containing symlink or reparse point {}",
+                    child.display()
+                ));
+            }
+            if child_meta.is_dir() {
+                stack.push(child);
+            } else if child_meta.is_file() {
+                files.push(child);
+            } else {
+                return Err(format!(
+                    "refusing to purge unsupported entry {}",
+                    child.display()
+                ));
+            }
+        }
+    }
+
+    for file in files {
+        fs::remove_file(&file).map_err(|e| format!("remove file {}: {e}", file.display()))?;
+    }
+    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    for dir in dirs {
+        fs::remove_dir(&dir).map_err(|e| format!("remove dir {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Compute a deterministic confirmation token binding every purge plan item.
+pub(crate) fn compute_purge_confirmation_token(items: &[PurgePlanItem]) -> String {
+    let mut sorted: Vec<&PurgePlanItem> = items.iter().collect();
+    sorted.sort_by(|a, b| {
+        (
+            a.rel_path.as_str(),
+            a.staging_rel.as_str(),
+            a.is_dir,
+            a.bytes,
+            a.expected_revision.as_str(),
+        )
+            .cmp(&(
+                b.rel_path.as_str(),
+                b.staging_rel.as_str(),
+                b.is_dir,
+                b.bytes,
+                b.expected_revision.as_str(),
+            ))
+    });
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"diff-sdk/purge-confirmation/1\0");
+    buf.extend_from_slice(b"purge\0");
+    for item in sorted {
+        buf.extend_from_slice(b"I\0");
+        buf.extend_from_slice(item.rel_path.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(item.staging_rel.as_bytes());
+        buf.push(0);
+        buf.push(if item.is_dir { b'D' } else { b'F' });
+        buf.push(0);
+        buf.extend_from_slice(item.bytes.to_string().as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(item.expected_revision.as_str().as_bytes());
+        buf.push(0);
+    }
+    ContentRevision::of_bytes(&buf).as_str().to_string()
+}
+
+/// Copy a staged file or directory tree to a new destination without mutating
+/// the source. Symlinks/reparse points anywhere in the tree are rejected, and
+/// empty subdirectories are preserved.
+pub(crate) fn copy_unverified_path_readonly(
+    staged: &Path,
+    dest: &Path,
+) -> Result<(bool, u64, ContentRevision), String> {
+    let staged_meta = fs::symlink_metadata(staged)
+        .map_err(|e| format!("metadata staged {}: {e}", staged.display()))?;
+    if is_symlink_or_reparse(&staged_meta) {
+        return Err(format!(
+            "staged path {} is a symlink or reparse point",
+            staged.display()
+        ));
+    }
+    if !staged_meta.is_file() && !staged_meta.is_dir() {
+        return Err(format!(
+            "staged path {} is neither a regular file nor a directory",
+            staged.display()
+        ));
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(format!("destination {} already exists", dest.display()));
+    }
+    if staged_meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create destination parent: {e}"))?;
+            }
+        }
+        let bytes = fs::read(staged).map_err(|e| format!("read staged: {e}"))?;
+        let revision = ContentRevision::of_bytes(&bytes);
+        fs::copy(staged, dest).map_err(|e| format!("copy staged file: {e}"))?;
+        return Ok((false, bytes.len() as u64, revision));
+    }
+
+    let mut stack = vec![(staged.to_path_buf(), String::new())];
+    let mut visited = BTreeSet::new();
+    let mut dir_rels = BTreeSet::new();
+    let mut file_rels: Vec<(PathBuf, String)> = Vec::new();
+    while let Some((dir, rel)) = stack.pop() {
+        let canon = fs::canonicalize(&dir)
+            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        if !visited.insert(canon) {
+            return Err(format!("directory cycle detected at {}", dir.display()));
+        }
+        let mut entries = fs::read_dir(&dir)
+            .map_err(|e| format!("read dir {}: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read dir entry in {}: {e}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "staged tree contains symlink or reparse point {}",
+                    path.display()
+                ));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if meta.is_dir() {
+                dir_rels.insert(child_rel.clone());
+                stack.push((path, child_rel));
+            } else if meta.is_file() {
+                file_rels.push((path, child_rel));
+            } else {
+                return Err(format!(
+                    "staged tree contains unsupported entry {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(format!("destination {} already exists", dest.display()));
+    }
+    fs::create_dir_all(dest).map_err(|e| format!("create destination dir: {e}"))?;
+    for rel in &dir_rels {
+        fs::create_dir_all(dest.join(rel))
+            .map_err(|e| format!("create destination subdir `{rel}`: {e}"))?;
+    }
+    file_rels.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut entries_map = BTreeMap::new();
+    let mut copied_bytes = 0u64;
+    for (src, rel) in file_rels {
+        let dst = dest.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create destination parent: {e}"))?;
+        }
+        let bytes = fs::read(&src).map_err(|e| format!("read staged: {e}"))?;
+        fs::copy(&src, &dst).map_err(|e| format!("copy staged file: {e}"))?;
+        let revision = ContentRevision::of_bytes(&bytes);
+        copied_bytes = copied_bytes.saturating_add(bytes.len() as u64);
+        entries_map.insert(rel, revision);
+    }
+    let exported_revision = digest_tree_manifest(&entries_map, &dir_rels);
+    Ok((true, copied_bytes, exported_revision))
 }
 
 /// Persisted disk-budget snapshot bound to a staging root.
@@ -1232,32 +1832,6 @@ impl QuarantineSandboxExecutor {
         Ok(())
     }
 
-    /// Append one journal record and flush.
-    #[allow(clippy::too_many_arguments)]
-    fn append_record(
-        &mut self,
-        kind: JournalRecordKind,
-        rel_path: &str,
-        staging_rel: Option<String>,
-        bytes: u64,
-        cross_volume: bool,
-        is_dir: bool,
-        tree_entries: BTreeMap<String, ContentRevision>,
-        tree_dirs: BTreeSet<String>,
-    ) -> Result<u64, String> {
-        self.append_record_with_revision(
-            kind,
-            rel_path,
-            staging_rel,
-            bytes,
-            cross_volume,
-            is_dir,
-            tree_entries,
-            tree_dirs,
-            None,
-        )
-    }
-
     fn append_record_with_revision(
         &mut self,
         kind: JournalRecordKind,
@@ -1269,6 +1843,7 @@ impl QuarantineSandboxExecutor {
         tree_entries: BTreeMap<String, ContentRevision>,
         tree_dirs: BTreeSet<String>,
         original_revision: Option<ContentRevision>,
+        restored_to: Option<String>,
     ) -> Result<u64, String> {
         let sequence = self.journal.next_sequence;
         self.journal.next_sequence += 1;
@@ -1285,28 +1860,49 @@ impl QuarantineSandboxExecutor {
             tree_entries,
             tree_dirs,
             original_revision,
+            restored_to,
         });
         self.flush_journal()?;
         Ok(sequence)
     }
 
-    /// Find the active (not undone) quarantine record for `rel_path`.
+    /// Find the active (not undone) quarantine record for `rel_path`. Only the
+    /// latest non-undone record counts, so restored or purged items are no
+    /// longer active quarantines.
     fn active_quarantine(&self, rel_path: &str) -> Option<&JournalRecord> {
-        self.journal.records.iter().rev().find(|r| {
-            r.rel_path == rel_path && r.kind == JournalRecordKind::Quarantined && !r.undone
-        })
+        self.journal
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.rel_path == rel_path && !r.undone)
+            .filter(|r| r.kind == JournalRecordKind::Quarantined)
     }
 
-    /// Find the active (not undone) restore record for `rel_path`.
+    /// Find the active (not undone) restore record for `rel_path`. Only the
+    /// latest non-undone record counts.
     fn active_restore(&self, rel_path: &str) -> Option<&JournalRecord> {
-        self.journal.records.iter().rev().find(|r| {
-            r.rel_path == rel_path
-                && matches!(
+        self.journal
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.rel_path == rel_path && !r.undone)
+            .filter(|r| {
+                matches!(
                     r.kind,
                     JournalRecordKind::Restored | JournalRecordKind::RestoredAlternate
                 )
-                && !r.undone
-        })
+            })
+    }
+
+    /// Return `true` when the latest non-undone record for `rel_path` is a
+    /// purge record.
+    fn is_purged(&self, rel_path: &str) -> bool {
+        self.journal
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.rel_path == rel_path && !r.undone)
+            .is_some_and(|r| r.kind == JournalRecordKind::Purged)
     }
 
     /// Quarantine one item into the staging root.
@@ -1378,7 +1974,7 @@ impl QuarantineSandboxExecutor {
             file_size(&original)?
         };
         let original_revision = if is_dir {
-            None
+            Some(digest_tree_manifest(&tree_entries, &tree_dirs))
         } else {
             let file = fs::File::open(&original)
                 .map_err(|e| format!("open original {}: {e}", original.display()))?;
@@ -1405,6 +2001,7 @@ impl QuarantineSandboxExecutor {
             tree_entries,
             tree_dirs,
             original_revision,
+            None,
         )?;
 
         if is_dir {
@@ -1483,26 +2080,48 @@ impl QuarantineSandboxExecutor {
         }
         let rel = normalize_rel_path(rel_path)?;
         let rel_norm = canonical_rel_string(&rel);
+        if self.is_purged(&rel_norm) {
+            return Err(format!(
+                "item `{rel_norm}` was already purged from quarantine"
+            ));
+        }
 
         // Idempotent: an active restore record already exists.
         if let Some(record) = self.active_restore(&rel_norm) {
-            let target = self.cleanup_root.join(&rel);
-            let verified = if !target.exists() {
-                false
-            } else if record.is_dir {
-                let (entries, dirs) = capture_tree_manifest(&target)?;
-                entries == record.tree_entries && dirs == record.tree_dirs
-            } else {
-                match record.original_revision.as_ref() {
-                    Some(expected) => {
-                        let file = fs::File::open(&target)
-                            .map_err(|e| format!("open restored: {e}"))?;
-                        ContentRevision::of_reader(file)
-                            .map_err(|e| format!("revision restored: {e}"))?
-                            == *expected
+            let target = record
+                .restored_to
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.cleanup_root.join(&rel));
+            let verified = match fs::symlink_metadata(&target) {
+                Ok(meta) if !is_symlink_or_reparse(&meta) => {
+                    if record.is_dir {
+                        if meta.is_dir() {
+                            let (entries, dirs) = capture_tree_manifest(&target)?;
+                            entries == record.tree_entries
+                                && dirs == record.tree_dirs
+                                && (!(entries.is_empty() && dirs.is_empty())
+                                    || record.original_revision.as_ref()
+                                        == Some(&digest_tree_manifest(&entries, &dirs)))
+                        } else {
+                            false
+                        }
+                    } else if meta.is_file() {
+                        match record.original_revision.as_ref() {
+                            Some(expected) => {
+                                let file = fs::File::open(&target)
+                                    .map_err(|e| format!("open restored: {e}"))?;
+                                ContentRevision::of_reader(file)
+                                    .map_err(|e| format!("revision restored: {e}"))?
+                                    == *expected
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
                     }
-                    None => false,
                 }
+                _ => false,
             };
             if !verified {
                 return Err(format!(
@@ -1602,16 +2221,39 @@ impl QuarantineSandboxExecutor {
             .iter()
             .map(|(rel, bytes)| (rel.clone(), ContentRevision::of_bytes(bytes)))
             .collect();
+        let empty_tree_digest = digest_tree_manifest(&BTreeMap::new(), &BTreeSet::new());
         let journal_manifest_present =
             !journal_tree_entries.is_empty() || !journal_tree_dirs.is_empty();
-        if is_dir && journal_manifest_present {
-            // Tampering inside quarantine staging must fail BEFORE any move.
-            if staged_tree_dirs != journal_tree_dirs || staged_tree_entries != journal_tree_entries
-            {
-                return Err(format!(
-                    "restore verification failed for `{rel_norm}`: staged directory tree \
-                     does not match the journaled quarantine manifest"
-                ));
+        if is_dir {
+            if journal_manifest_present {
+                // Tampering inside quarantine staging must fail BEFORE any move.
+                if staged_tree_dirs != journal_tree_dirs
+                    || staged_tree_entries != journal_tree_entries
+                {
+                    return Err(format!(
+                        "restore verification failed for `{rel_norm}`: staged directory tree \
+                         does not match the journaled quarantine manifest"
+                    ));
+                }
+                if let Some(expected) = &original_revision {
+                    if digest_tree_manifest(&staged_tree_entries, &staged_tree_dirs) != *expected {
+                        return Err(format!(
+                            "restore verification failed for `{rel_norm}`: staged directory \
+                             tree does not match the original revision"
+                        ));
+                    }
+                }
+            } else {
+                // Empty legacy quarantines have no manifest proof and must fail closed
+                // unless the original revision proves an intentionally empty tree.
+                let legacy_empty_ok = original_revision.as_ref() == Some(&empty_tree_digest)
+                    && staged_tree_entries.is_empty()
+                    && staged_tree_dirs.is_empty();
+                if !legacy_empty_ok {
+                    return Err(format!(
+                        "legacy quarantine for `{rel_norm}` has no directory manifest"
+                    ));
+                }
             }
         }
 
@@ -1619,12 +2261,8 @@ impl QuarantineSandboxExecutor {
         let (record_tree_entries, record_tree_dirs) = if is_dir {
             if journal_manifest_present {
                 (journal_tree_entries.clone(), journal_tree_dirs.clone())
-            } else if staged_tree_entries.is_empty() && staged_tree_dirs.is_empty() {
-                (BTreeMap::new(), BTreeSet::new())
             } else {
-                return Err(format!(
-                    "legacy quarantine for `{rel_norm}` has no directory manifest"
-                ));
+                (BTreeMap::new(), BTreeSet::new())
             }
         } else {
             (BTreeMap::new(), BTreeSet::new())
@@ -1646,6 +2284,7 @@ impl QuarantineSandboxExecutor {
             record_tree_entries,
             record_tree_dirs,
             original_revision.clone(),
+            Some(target.to_string_lossy().into_owned()),
         )?;
 
         if let Some(parent) = target.parent() {
@@ -1707,8 +2346,11 @@ impl QuarantineSandboxExecutor {
                 r.kind == JournalRecordKind::Quarantined
                     && !r.undone
                     && self.active_restore(&r.rel_path).is_none()
+                    && self.active_quarantine(&r.rel_path).is_some()
             })
             .map(|r| r.rel_path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let mut outcomes = Vec::new();
         for rel in pending {
@@ -1733,7 +2375,13 @@ impl QuarantineSandboxExecutor {
                 let original = self.cleanup_root.join(&rel);
                 let verified = if record.is_dir {
                     let (entries, dirs) = capture_tree_manifest(&original)?;
-                    entries == record.tree_entries && dirs == record.tree_dirs
+                    let manifest_proof = !record.tree_entries.is_empty()
+                        || !record.tree_dirs.is_empty()
+                        || record.original_revision.as_ref()
+                            == Some(&digest_tree_manifest(&BTreeMap::new(), &BTreeSet::new()));
+                    manifest_proof
+                        && entries == record.tree_entries
+                        && dirs == record.tree_dirs
                 } else {
                     let expected = record.original_revision.as_ref().ok_or_else(|| {
                         format!("legacy quarantine for `{rel}` has no original revision")
@@ -1782,6 +2430,12 @@ impl QuarantineSandboxExecutor {
             tree_entries,
             tree_dirs,
             original_revision,
+            Some(
+                self.cleanup_root
+                    .join(rel_path)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         )
         .map(|_| ())
     }
@@ -1803,6 +2457,9 @@ impl QuarantineSandboxExecutor {
     pub fn verify_restored_item(&self, rel_path: &str) -> Result<bool, String> {
         let rel = normalize_rel_path(rel_path)?;
         let rel_norm = canonical_rel_string(&rel);
+        if self.is_purged(&rel_norm) {
+            return Err(format!("item `{rel_norm}` was purged from quarantine"));
+        }
 
         let mut latest_dir_record: Option<&JournalRecord> = None;
         let mut latest_manifest_record: Option<&JournalRecord> = None;
@@ -1848,6 +2505,416 @@ impl QuarantineSandboxExecutor {
         let manifest = latest_manifest_record.unwrap_or(latest);
         let target = self.cleanup_root.join(&rel);
         verify_tree_manifest(&target, &manifest.tree_entries, &manifest.tree_dirs)
+    }
+
+    /// Export an unverified copy of a quarantined item out of staging.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the executor is cancelled, the item is not
+    /// actively quarantined, the staging source is missing or a symlink, or
+    /// the destination is occupied or points into quarantine storage.
+    pub fn save_unverified_copy(
+        &self,
+        rel_path: &str,
+        dest_path: &Path,
+    ) -> Result<UnverifiedCopyReceipt, String> {
+        if self.cancelled {
+            return Err("executor is cancelled".to_string());
+        }
+        let rel = normalize_rel_path(rel_path)?;
+        let rel_norm = canonical_rel_string(&rel);
+        let quarantine = self
+            .active_quarantine(&rel_norm)
+            .ok_or_else(|| format!("no active quarantine for `{rel_norm}`"))?;
+        let staging_rel = quarantine
+            .staging_rel
+            .clone()
+            .unwrap_or_else(|| rel_norm.clone());
+        let staged = self.staging_root.join(&staging_rel);
+        let meta = fs::symlink_metadata(&staged)
+            .map_err(|e| format!("staged item {} is missing: {e}", staged.display()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "staged item {} is a symlink or reparse point",
+                staged.display()
+            ));
+        }
+        if fs::symlink_metadata(dest_path).is_ok() {
+            return Err(format!(
+                "destination {} already exists",
+                dest_path.display()
+            ));
+        }
+        let same_target = |candidate: &Path, reference: &Path| -> bool {
+            if candidate == reference {
+                return true;
+            }
+            let (Some(candidate_parent), Some(reference_parent)) =
+                (candidate.parent(), reference.parent())
+            else {
+                return false;
+            };
+            if candidate.file_name() != reference.file_name() {
+                return false;
+            }
+            match (
+                fs::canonicalize(candidate_parent),
+                fs::canonicalize(reference_parent),
+            ) {
+                (Ok(left), Ok(right)) => left == right,
+                _ => false,
+            }
+        };
+        let original = self.cleanup_root.join(&rel);
+        if same_target(dest_path, &original) {
+            return Err(format!(
+                "destination {} targets the cleanup root item",
+                dest_path.display()
+            ));
+        }
+        let inside_staged = {
+            if dest_path == staged.as_path() || dest_path.starts_with(&staged) {
+                true
+            } else {
+                match (
+                    fs::canonicalize(dest_path.parent().unwrap_or(dest_path)),
+                    fs::canonicalize(&staged),
+                ) {
+                    (Ok(dest_parent), Ok(staged_canon)) => {
+                        dest_parent.starts_with(&staged_canon)
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if inside_staged {
+            return Err(format!(
+                "destination {} targets the quarantine staging item",
+                dest_path.display()
+            ));
+        }
+        let (is_dir, copied_bytes, exported_revision) =
+            copy_unverified_path_readonly(&staged, dest_path)?;
+        Ok(UnverifiedCopyReceipt {
+            rel_path: rel_norm.clone(),
+            destination: dest_path.to_path_buf(),
+            is_dir,
+            copied_bytes,
+            verified_against_original: false,
+            provenance_note: format!(
+                "unverified copy exported from quarantine staging `{staging_rel}` for \
+                 `{rel_norm}`; not verified against original pre-quarantine revision"
+            ),
+            exported_revision,
+        })
+    }
+
+    /// Build a deterministic purge plan without deleting anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the executor is cancelled, no active quarantine
+    /// item matches the requested paths, or a staged item cannot be verified.
+    pub fn prepare_purge(&self, rel_paths: Option<&[String]>) -> Result<PurgePlan, String> {
+        if self.cancelled {
+            return Err("executor is cancelled".to_string());
+        }
+        let targets: BTreeSet<String> = match rel_paths {
+            None => self
+                .journal
+                .records
+                .iter()
+                .filter(|r| self.active_quarantine(&r.rel_path).is_some())
+                .map(|r| r.rel_path.clone())
+                .collect(),
+            Some(paths) => {
+                if paths.is_empty() {
+                    return Err("purge requires at least one path".to_string());
+                }
+                let mut set = BTreeSet::new();
+                for raw in paths {
+                    let rel = normalize_rel_path(raw)?;
+                    let norm = canonical_rel_string(&rel);
+                    if self.active_quarantine(&norm).is_none() {
+                        return Err(format!("no active quarantine for `{norm}`"));
+                    }
+                    set.insert(norm);
+                }
+                set
+            }
+        };
+        if targets.is_empty() {
+            return Err("no active quarantine items to purge".to_string());
+        }
+        let mut items = Vec::with_capacity(targets.len());
+        for rel_norm in targets {
+            let (staging_rel, is_dir, journal_tree_entries, journal_tree_dirs, original_revision) =
+                match self.active_quarantine(&rel_norm) {
+                    Some(record) => (
+                        record
+                            .staging_rel
+                            .clone()
+                            .unwrap_or_else(|| rel_norm.clone()),
+                        record.is_dir,
+                        record.tree_entries.clone(),
+                        record.tree_dirs.clone(),
+                        record.original_revision.clone(),
+                    ),
+                    None => {
+                        return Err(format!("no active quarantine for `{rel_norm}`"));
+                    }
+                };
+            let staged = self.staging_root.join(&staging_rel);
+            let meta = fs::symlink_metadata(&staged)
+                .map_err(|e| format!("staged item {} is missing: {e}", staged.display()))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "staged item {} is a symlink or reparse point",
+                    staged.display()
+                ));
+            }
+            if is_dir && !meta.is_dir() {
+                return Err(format!(
+                    "staged item {} is not a directory",
+                    staged.display()
+                ));
+            }
+            if !is_dir && !meta.is_file() {
+                return Err(format!("staged item {} is not a file", staged.display()));
+            }
+            let (expected_revision, bytes) = if is_dir {
+                let (entries, dirs) = capture_tree_manifest(&staged)?;
+                let journal_manifest_present =
+                    !journal_tree_entries.is_empty() || !journal_tree_dirs.is_empty();
+                if journal_manifest_present
+                    && (entries != journal_tree_entries || dirs != journal_tree_dirs)
+                {
+                    return Err(format!(
+                        "staged directory tree for `{rel_norm}` does not match journal manifest"
+                    ));
+                }
+                let revision = digest_tree_manifest(&entries, &dirs);
+                if let Some(expected) = &original_revision {
+                    if &revision != expected {
+                        return Err(format!(
+                            "staged directory tree for `{rel_norm}` does not match original \
+                             revision"
+                        ));
+                    }
+                }
+                (revision, tree_size(&staged)?)
+            } else {
+                let revision = digest_file(&staged)?;
+                if let Some(expected) = &original_revision {
+                    if &revision != expected {
+                        return Err(format!(
+                            "staged file for `{rel_norm}` does not match original revision"
+                        ));
+                    }
+                }
+                (revision, meta.len())
+            };
+            items.push(PurgePlanItem {
+                rel_path: rel_norm,
+                staging_rel,
+                is_dir,
+                bytes,
+                expected_revision,
+            });
+        }
+        items.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let total_bytes: u64 = items.iter().map(|item| item.bytes).sum();
+        let confirmation_token = compute_purge_confirmation_token(&items);
+        Ok(PurgePlan {
+            items,
+            confirmation_token,
+            total_bytes,
+        })
+    }
+
+    /// Execute a previously previewed purge plan after explicit confirmation.
+    ///
+    /// Every item is re-validated before any deletion. Token, confirmation,
+    /// plan-shape, or staging-drift failures abort with zero deletions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when confirmation is missing or invalid, the plan is
+    /// stale or tampered with, or any staged item fails re-validation.
+    pub fn confirm_purge(
+        &mut self,
+        plan: &PurgePlan,
+        confirmation_token: &str,
+        explicit_confirm: bool,
+    ) -> Result<PurgeReceipt, String> {
+        if self.cancelled {
+            return Err("executor is cancelled".to_string());
+        }
+        if !explicit_confirm {
+            return Err("purge requires explicit confirmation".to_string());
+        }
+        if plan.items.is_empty() {
+            return Err("purge plan is empty".to_string());
+        }
+        if confirmation_token != plan.confirmation_token {
+            return Err("purge confirmation token does not match plan".to_string());
+        }
+        if plan.confirmation_token != compute_purge_confirmation_token(&plan.items) {
+            return Err("purge plan token is invalid".to_string());
+        }
+
+        struct ValidatedPurgeItem {
+            rel_path: String,
+            staged: PathBuf,
+            probes: Vec<PurgeFileProbe>,
+        }
+        let mut validated: Vec<ValidatedPurgeItem> = Vec::with_capacity(plan.items.len());
+        for item in &plan.items {
+            let (staging_rel, is_dir, journal_tree_entries, journal_tree_dirs, original_revision) =
+                match self.active_quarantine(&item.rel_path) {
+                    Some(record) => (
+                        record
+                            .staging_rel
+                            .clone()
+                            .unwrap_or_else(|| item.rel_path.clone()),
+                        record.is_dir,
+                        record.tree_entries.clone(),
+                        record.tree_dirs.clone(),
+                        record.original_revision.clone(),
+                    ),
+                    None => {
+                        return Err(format!("no active quarantine for `{}`", item.rel_path));
+                    }
+                };
+            if staging_rel != item.staging_rel || is_dir != item.is_dir {
+                return Err(format!(
+                    "purge plan item `{}` no longer matches active quarantine",
+                    item.rel_path
+                ));
+            }
+            let staged = self.staging_root.join(&item.staging_rel);
+            let meta = fs::symlink_metadata(&staged)
+                .map_err(|e| format!("staged item {} is missing: {e}", staged.display()))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "staged item {} is a symlink or reparse point",
+                    staged.display()
+                ));
+            }
+            let (actual_revision, probes) = if is_dir {
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "staged item {} is not a directory",
+                        staged.display()
+                    ));
+                }
+                let (entries, dirs) = capture_tree_manifest(&staged)?;
+                let journal_manifest_present =
+                    !journal_tree_entries.is_empty() || !journal_tree_dirs.is_empty();
+                if journal_manifest_present
+                    && (entries != journal_tree_entries || dirs != journal_tree_dirs)
+                {
+                    return Err(format!(
+                        "staged directory tree for `{}` does not match journal manifest",
+                        item.rel_path
+                    ));
+                }
+                let revision = digest_tree_manifest(&entries, &dirs);
+                if let Some(expected) = &original_revision {
+                    if &revision != expected {
+                        return Err(format!(
+                            "staged directory tree for `{}` does not match original revision",
+                            item.rel_path
+                        ));
+                    }
+                }
+                let probes = collect_tree_purge_probes(&staged)?;
+                (revision, probes)
+            } else {
+                if !meta.is_file() {
+                    return Err(format!(
+                        "staged item {} is not a file",
+                        staged.display()
+                    ));
+                }
+                let revision = digest_file(&staged)?;
+                if let Some(expected) = &original_revision {
+                    if &revision != expected {
+                        return Err(format!(
+                            "staged file for `{}` does not match original revision",
+                            item.rel_path
+                        ));
+                    }
+                }
+                let probes = vec![snapshot_file_for_purge(&staged)?];
+                (revision, probes)
+            };
+            if actual_revision != item.expected_revision {
+                return Err(format!(
+                    "staged item for `{}` drifted since preview",
+                    item.rel_path
+                ));
+            }
+            validated.push(ValidatedPurgeItem {
+                rel_path: item.rel_path.clone(),
+                staged,
+                probes,
+            });
+        }
+
+        let mut all_probes = Vec::new();
+        for item in &mut validated {
+            all_probes.append(&mut item.probes);
+        }
+        let before_free = probe_volume_free_bytes_for_purge(&self.staging_root);
+        for item in &validated {
+            remove_path_no_symlink_follow(&item.staged)?;
+        }
+        let after_free = probe_volume_free_bytes_for_purge(&self.staging_root);
+        let space_release_metrics =
+            compute_purge_release_metrics(&all_probes, before_free, after_free);
+
+        let mut purged = Vec::with_capacity(validated.len());
+        let mut total_bytes = 0u64;
+        for item in &validated {
+            let (staging_rel, bytes, is_dir, tree_entries, tree_dirs, original_revision) =
+                match self.active_quarantine(&item.rel_path) {
+                    Some(record) => (
+                        record.staging_rel.clone(),
+                        record.bytes,
+                        record.is_dir,
+                        record.tree_entries.clone(),
+                        record.tree_dirs.clone(),
+                        record.original_revision.clone(),
+                    ),
+                    None => {
+                        return Err(format!("no active quarantine for `{}`", item.rel_path));
+                    }
+                };
+            self.append_record_with_revision(
+                JournalRecordKind::Purged,
+                &item.rel_path,
+                staging_rel,
+                bytes,
+                false,
+                is_dir,
+                tree_entries,
+                tree_dirs,
+                original_revision,
+                None,
+            )?;
+            total_bytes += bytes;
+            purged.push(item.rel_path.clone());
+        }
+        Ok(PurgeReceipt {
+            purged,
+            total_bytes,
+            space_release_metrics,
+            ledger_path: None,
+            ledger_event_id: None,
+            ledger_summary: None,
+        })
     }
 
     /// Reserve a staging destination that is not occupied by a protected
@@ -2284,5 +3351,331 @@ fn verify_restore_bit_for_bit(restored: &Path, staged_snapshot: &[u8]) -> Result
         #[cfg(feature = "directory")]
         CompareOutcome::Directory { .. } => Ok(false),
         CompareOutcome::Error { .. } => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "diff-sdk-cleanup-quarantine-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp root");
+        path
+    }
+
+    fn new_executor(tag: &str) -> (PathBuf, QuarantineSandboxExecutor) {
+        let root = temp_root(tag);
+        let cleanup_root = root.join("cleanup");
+        let staging_root = root.join("staging");
+        fs::create_dir_all(&cleanup_root).expect("create cleanup root");
+        fs::create_dir_all(&staging_root).expect("create staging root");
+        let executor = QuarantineSandboxExecutor::open(
+            &cleanup_root,
+            &staging_root,
+            BudgetSnapshot {
+                schema_version: CLEANUP_QUARANTINE_SCHEMA.to_string(),
+                same_volume: true,
+                budget: CleanupBudget {
+                    staging_free_bytes: 1_000_000,
+                    recovery_free_bytes: 1_000_000,
+                    required_staging_free_bytes: 1_000_000,
+                    required_recovery_free_bytes: 1_000_000,
+                },
+            },
+            ReadOnlyOverrides::default(),
+        )
+        .expect("create quarantine executor");
+        (root, executor)
+    }
+
+    #[test]
+    fn alternate_restore_is_idempotent_via_restored_to() {
+        let (root, mut executor) = new_executor("alt-idempotent");
+        fs::write(executor.cleanup_root.join("data.txt"), b"hello alternate").unwrap();
+        executor.quarantine_item("data.txt").unwrap();
+        fs::write(executor.cleanup_root.join("data.txt"), b"occupied").unwrap();
+        let alt = root.join("restored-alt.txt");
+        let first = executor.restore_item("data.txt", Some(&alt)).unwrap();
+        assert!(first.used_alternate_path);
+        assert!(!first.already_restored);
+        assert!(alt.exists());
+
+        let second = executor.restore_item("data.txt", None).unwrap();
+        assert!(second.already_restored);
+        assert!(second.used_alternate_path);
+        assert!(second.verified);
+        assert_eq!(second.restored_to, alt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tampered_staged_file_is_rejected_before_move() {
+        let (root, mut executor) = new_executor("tamper-file");
+        let original = b"0123456789abcd";
+        assert_eq!(original.len(), 14);
+        fs::write(executor.cleanup_root.join("t.bin"), original).unwrap();
+        executor.quarantine_item("t.bin").unwrap();
+        let staging_rel = executor
+            .active_quarantine("t.bin")
+            .unwrap()
+            .staging_rel
+            .clone()
+            .unwrap();
+        let staged = executor.staging_root.join(staging_rel);
+
+        // 14B -> 8B tampering.
+        fs::write(&staged, b"01234567").unwrap();
+        let err = executor.restore_item("t.bin", None).unwrap_err();
+        assert!(
+            err.contains("does not match original revision")
+                || err.contains("restore verification failed"),
+            "unexpected error: {err}"
+        );
+        assert!(!executor.cleanup_root.join("t.bin").exists());
+        assert!(staged.exists());
+
+        // 14B -> 14B tampering (same size, different content).
+        fs::write(&staged, b"0123456789abce").unwrap();
+        let err = executor.restore_item("t.bin", None).unwrap_err();
+        assert!(
+            err.contains("does not match original revision")
+                || err.contains("restore verification failed"),
+            "unexpected error: {err}"
+        );
+        assert!(!executor.cleanup_root.join("t.bin").exists());
+        assert!(staged.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_legacy_directory_fails_closed_while_new_empty_dir_restores() {
+        let (root, mut executor) = new_executor("empty-dir");
+
+        let new_empty = executor.cleanup_root.join("empty-new");
+        fs::create_dir_all(&new_empty).unwrap();
+        executor.quarantine_item("empty-new").unwrap();
+        let restored = executor.restore_item("empty-new", None).unwrap();
+        assert!(restored.verified);
+        assert!(new_empty.is_dir());
+
+        let legacy_empty = executor.cleanup_root.join("empty-legacy");
+        fs::create_dir_all(&legacy_empty).unwrap();
+        executor.quarantine_item("empty-legacy").unwrap();
+        {
+            let record = executor
+                .journal
+                .records
+                .iter_mut()
+                .rev()
+                .find(|r| {
+                    r.rel_path == "empty-legacy" && r.kind == JournalRecordKind::Quarantined
+                })
+                .expect("legacy quarantine record");
+            record.original_revision = None;
+            record.tree_entries.clear();
+            record.tree_dirs.clear();
+        }
+        let err = executor.restore_item("empty-legacy", None).unwrap_err();
+        assert!(
+            err.contains("legacy quarantine for `empty-legacy` has no directory manifest"),
+            "unexpected error: {err}"
+        );
+        assert!(!legacy_empty.exists());
+        assert!(executor.staging_root.join("empty-legacy").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_unverified_copy_allows_legacy_missing_revision() {
+        let (root, mut executor) = new_executor("unverified-legacy");
+        fs::write(executor.cleanup_root.join("legacy.bin"), b"legacy bytes").unwrap();
+        executor.quarantine_item("legacy.bin").unwrap();
+        {
+            let record = executor
+                .journal
+                .records
+                .iter_mut()
+                .rev()
+                .find(|r| r.rel_path == "legacy.bin")
+                .expect("legacy quarantine record");
+            record.original_revision = None;
+        }
+        let dest = root.join("exported.bin");
+        let receipt = executor
+            .save_unverified_copy("legacy.bin", &dest)
+            .unwrap();
+        assert!(!receipt.verified_against_original);
+        assert!(!receipt.is_dir);
+        assert_eq!(receipt.copied_bytes, b"legacy bytes".len() as u64);
+        assert!(receipt.provenance_note.contains("unverified copy"));
+        assert_eq!(fs::read(&dest).unwrap(), b"legacy bytes");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirmed_purge_rejects_bad_confirmation_and_drift_then_deletes() {
+        let (root, mut executor) = new_executor("purge");
+        fs::write(executor.cleanup_root.join("a.bin"), b"aaaa").unwrap();
+        fs::write(executor.cleanup_root.join("b.bin"), b"bbbbbb").unwrap();
+        executor.quarantine_item("a.bin").unwrap();
+        executor.quarantine_item("b.bin").unwrap();
+        let plan = executor.prepare_purge(None).unwrap();
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.total_bytes, 10);
+        let a_staged = executor.staging_root.join(&plan.items[0].staging_rel);
+        let b_staged = executor.staging_root.join(&plan.items[1].staging_rel);
+
+        assert!(executor
+            .confirm_purge(&plan, &plan.confirmation_token, false)
+            .is_err());
+        assert!(a_staged.exists() && b_staged.exists());
+
+        assert!(executor
+            .confirm_purge(&plan, "bad-token", true)
+            .is_err());
+        assert!(a_staged.exists() && b_staged.exists());
+
+        // Drift after preview must abort before deleting any item.
+        let original_b = fs::read(&b_staged).unwrap();
+        fs::write(&b_staged, b"drifted").unwrap();
+        let err = executor
+            .confirm_purge(&plan, &plan.confirmation_token, true)
+            .unwrap_err();
+        assert!(
+            err.contains("drifted") || err.contains("does not match"),
+            "unexpected error: {err}"
+        );
+        assert!(a_staged.exists(), "drift must abort before deleting any item");
+        assert!(b_staged.exists());
+        fs::write(&b_staged, original_b).unwrap();
+
+        let receipt = executor
+            .confirm_purge(&plan, &plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(receipt.purged, vec!["a.bin".to_string(), "b.bin".to_string()]);
+        assert_eq!(receipt.total_bytes, 10);
+        assert!(!a_staged.exists() && !b_staged.exists());
+        assert!(executor
+            .journal
+            .records
+            .iter()
+            .any(|r| r.kind == JournalRecordKind::Purged));
+
+        let err = executor.restore_item("a.bin", None).unwrap_err();
+        assert!(err.contains("already purged"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(unix, feature = "directory"))]
+    #[test]
+    fn purge_hardlink_three_metric_accounting() {
+        let (root, mut executor) = new_executor("purge-hardlink");
+        let payload = vec![b'h'; 4096];
+        fs::write(executor.cleanup_root.join("one.bin"), &payload).unwrap();
+        fs::hard_link(
+            executor.cleanup_root.join("one.bin"),
+            executor.cleanup_root.join("two.bin"),
+        )
+        .unwrap();
+        executor.quarantine_item("one.bin").unwrap();
+        executor.quarantine_item("two.bin").unwrap();
+        let first_plan = executor
+            .prepare_purge(Some(&["one.bin".to_string()]))
+            .unwrap();
+        let first = executor
+            .confirm_purge(&first_plan, &first_plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(first.purged.len(), 1);
+        assert_eq!(first.space_release_metrics.deleted_logical_bytes, 4096);
+        assert_eq!(first.space_release_metrics.freed_allocated_bytes, 0);
+        assert!(first.space_release_metrics.allocated_bytes_verified);
+
+        let second_plan = executor
+            .prepare_purge(Some(&["two.bin".to_string()]))
+            .unwrap();
+        let second = executor
+            .confirm_purge(&second_plan, &second_plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(second.purged.len(), 1);
+        assert_eq!(second.space_release_metrics.deleted_logical_bytes, 4096);
+        assert!(second.space_release_metrics.freed_allocated_bytes > 0);
+        assert!(second.space_release_metrics.allocated_bytes_verified);
+
+        let (root2, mut control_executor) = new_executor("purge-hardlink-control");
+        fs::write(control_executor.cleanup_root.join("one.bin"), &payload).unwrap();
+        fs::write(control_executor.cleanup_root.join("two.bin"), &payload).unwrap();
+        control_executor.quarantine_item("one.bin").unwrap();
+        control_executor.quarantine_item("two.bin").unwrap();
+        let control_plan = control_executor.prepare_purge(None).unwrap();
+        let control = control_executor
+            .confirm_purge(&control_plan, &control_plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(control.total_bytes, 8192);
+        assert_ne!(first.space_release_metrics, control.space_release_metrics);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[cfg(all(not(feature = "directory"), not(unix)))]
+    #[test]
+    fn purge_hardlink_without_directory_feature_reports_unverified_zero_allocated() {
+        let (root, mut executor) = new_executor("purge-hardlink-unverified");
+        let payload = vec![b'h'; 4096];
+        fs::write(executor.cleanup_root.join("one.bin"), &payload).unwrap();
+        fs::hard_link(
+            executor.cleanup_root.join("one.bin"),
+            executor.cleanup_root.join("two.bin"),
+        )
+        .unwrap();
+        executor.quarantine_item("one.bin").unwrap();
+        let plan = executor
+            .prepare_purge(Some(&["one.bin".to_string()]))
+            .unwrap();
+        let first = executor
+            .confirm_purge(&plan, &plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(first.purged.len(), 1);
+        assert!(!first.space_release_metrics.allocated_bytes_verified);
+        assert_eq!(first.space_release_metrics.deleted_logical_bytes, 4096);
+        assert_eq!(first.space_release_metrics.freed_allocated_bytes, 0);
+        assert_ne!(
+            first.space_release_metrics.freed_allocated_bytes,
+            first.space_release_metrics.deleted_logical_bytes
+        );
+        assert!(first.space_release_metrics.volume_free_delta_bytes.is_none());
+
+        let (root2, mut single_executor) = new_executor("purge-single-unverified");
+        fs::write(single_executor.cleanup_root.join("single.bin"), &payload).unwrap();
+        single_executor.quarantine_item("single.bin").unwrap();
+        let single_plan = single_executor.prepare_purge(None).unwrap();
+        let single = single_executor
+            .confirm_purge(&single_plan, &single_plan.confirmation_token, true)
+            .unwrap();
+        assert_eq!(single.purged.len(), 1);
+        assert!(!single.space_release_metrics.allocated_bytes_verified);
+        assert_eq!(single.space_release_metrics.deleted_logical_bytes, 4096);
+        assert_eq!(single.space_release_metrics.freed_allocated_bytes, 0);
+        assert_ne!(
+            single.space_release_metrics.freed_allocated_bytes,
+            single.space_release_metrics.deleted_logical_bytes
+        );
+        assert!(single.space_release_metrics.volume_free_delta_bytes.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 }

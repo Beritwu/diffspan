@@ -94,4 +94,4 @@ cargo run --locked -p diff-sdk --example review
 
 [Contributing](CONTRIBUTING.md) · [Report an issue](https://github.com/Beritwu/diffspan/issues/new/choose)
 
-DiffSpan is licensed under the [MIT License](LICENSE). Dependencies retain their [own licenses](THIRD_PARTY_NOTICES.md).
+DiffSpan is available under the [MIT License](LICENSE). Dependencies retain their [own licenses](THIRD_PARTY_NOTICES.md).

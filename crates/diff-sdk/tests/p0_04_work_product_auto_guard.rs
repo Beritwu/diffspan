@@ -16,10 +16,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use diff_sdk::work_product_guard::{
     build_auto_artifact, build_cleanup_preview, classify_path_automatically,
-    is_auto_protected_work_product, ArtifactClassification, AttributionStatus, KeepRule,
-    KeepRuleSet, WorkProductArtifact,
+    default_agent_junk_dir_names, discover_build_cache_projects, is_agent_junk_dir_pair,
+    is_agent_junk_dir_segment, is_agent_junk_rel_path, is_auto_protected_work_product,
+    ArtifactClassification, AttributionStatus, KeepRule, KeepRuleSet, WorkProductArtifact,
 };
 
 fn assert_protected_paths(
@@ -317,8 +322,8 @@ fn rebuildable_caches_are_suggested_and_can_be_locked() {
 fn temporary_workspaces_are_suggested_and_fallback_is_conservative() {
     let temp_paths = [
         "tmp/scratch.tmp",
-        "temp/scratch.txt",
-        ".tmp/working.txt",
+        "temp/scratch.log",
+        ".tmp/working.tmp",
         "build/notes.bak",
         "build/notes.temp",
         "build/draft~",
@@ -356,7 +361,7 @@ fn temporary_workspaces_are_suggested_and_fallback_is_conservative() {
 
     // Unknown files fall back to conservative protection (listed separately).
     let fallback_paths = [
-        "notes.txt",
+        "archive/unknown.xyz",
         "data/random.dat",
         "weights/model.safetensors.part",
     ];
@@ -454,7 +459,7 @@ fn cleanup_preview_mixed_workspace_positive_and_failure_scenarios() {
         build_auto_artifact("target/debug/renders/hero.png", 4096, None),
         build_auto_artifact("target/debug/deps/foo.d", 512, None),
         build_auto_artifact("__pycache__/x.pyc", 256, None),
-        build_auto_artifact("notes.txt", 64, None),
+        build_auto_artifact("archive/unknown.xyz", 64, None),
     ];
 
     let preview = build_cleanup_preview(&artifacts, &KeepRuleSet::new(), 1000);
@@ -478,7 +483,10 @@ fn cleanup_preview_mixed_workspace_positive_and_failure_scenarios() {
             "{protected_path} should be protected"
         );
     }
-    assert_eq!(preview.separately_listed, vec!["notes.txt".to_string()]);
+    assert_eq!(
+        preview.separately_listed,
+        vec!["archive/unknown.xyz".to_string()]
+    );
 
     // Failure scenario: an attributed model checkpoint constructed manually
     // (without the auto helper) must still never be cleanup-suggested.
@@ -508,4 +516,469 @@ fn cleanup_preview_mixed_workspace_positive_and_failure_scenarios() {
     assert!(locked_preview
         .protected
         .contains(&"target/debug/deps/foo.d".to_string()));
+}
+
+fn normalized_debug<T: std::fmt::Debug>(value: &T) -> String {
+    format!("{value:#?}").replace("\\\\", "/")
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "diff-sdk-p4a1-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temporary test root");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn p4a_1_all_new_work_product_and_standalone_media_suffixes_protected() {
+    let directories = ["target/debug", "build", "dist", "tmp", "cache"];
+    let source_suffixes = [
+        ".pdf", ".doc", ".xls", ".ppt", ".ods", ".odt", ".odp", ".rtf", ".csv", ".tsv",
+        ".json", ".toml", ".yaml", ".yml", ".js", ".jsx", ".tsx", ".ts", ".go", ".java", ".c",
+        ".cpp", ".h", ".hpp", ".dwg", ".dxf", ".txt", ".sql",
+    ];
+
+    let source_paths: Vec<String> = source_suffixes
+        .iter()
+        .enumerate()
+        .map(|(index, suffix)| {
+            format!(
+                "{}/artifact_{index}{suffix}",
+                directories[index % directories.len()]
+            )
+        })
+        .collect();
+    let source_path_refs: Vec<&str> = source_paths.iter().map(String::as_str).collect();
+    assert_protected_paths(
+        &source_path_refs,
+        ArtifactClassification::ExtractedSourceCopy,
+        AttributionStatus::Unattributed,
+    );
+
+    let mixed_paths = [
+        "target/debug/report.pdf",
+        "build/app.rs",
+        "dist/spec.json",
+        "tmp/draft.dwg",
+        "cache/notes.txt",
+        "build/schema.sql",
+        "target/release/Cargo.toml",
+        "dist/app.tsx",
+    ];
+    assert_protected_paths(
+        &mixed_paths,
+        ArtifactClassification::ExtractedSourceCopy,
+        AttributionStatus::Unattributed,
+    );
+
+    let media_paths = [
+        "target/debug/logo.png",
+        "build/banner.jpg",
+        "build/photo.jpeg",
+        "cache/logo.png",
+        "dist/hero.webp",
+        "tmp/icon.svg",
+    ];
+    assert_protected_paths(
+        &media_paths,
+        ArtifactClassification::GeneratedMedia,
+        AttributionStatus::Unattributed,
+    );
+}
+
+#[test]
+fn p4a_1_three_category_source_semantics_distinguishes_tool_cache_work_product_and_unknown() {
+    // Category 1: tool-internal rebuildable metadata/package stores are
+    // attributed build caches and remain cleanup-suggestible.
+    let tool_cache_paths = [
+        ".mypy_cache/3.12/metadata.json",
+        "node_modules/.cache/babel-loader/abc.json",
+        ".pytest_cache/v/cache/nodeids.json",
+        ".ruff_cache/0.5/index.json",
+        ".turbo/cache/abc.json",
+        ".next/cache/webpack/chunk.json",
+        ".gradle/caches/modules-2/meta.json",
+        "target/debug/.fingerprint/pkg/dep-lib.json",
+        "target/x86_64-pc-windows-msvc/release/.fingerprint/pkg/lib.json",
+        ".pnpm-store/v3/files/ab/cd.json",
+        "pnpm-store/v3/index.js",
+        "npm-cache/_cacache/index-v5/a.json",
+        ".cargo/registry/src/pkg/src/lib.rs",
+        "node_modules/lodash/index.js",
+        "node_modules/@scope/pkg/package.json",
+    ];
+    let cache_artifacts: Vec<WorkProductArtifact> = tool_cache_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| build_auto_artifact(path, 2048 + index as u64, None))
+        .collect();
+    for (path, artifact) in tool_cache_paths.iter().zip(cache_artifacts.iter()) {
+        assert_eq!(
+            artifact.classification,
+            ArtifactClassification::BuildCache,
+            "expected BuildCache for {path}"
+        );
+        assert_eq!(
+            artifact.attribution_status,
+            AttributionStatus::Attributed,
+            "expected Attributed for {path}"
+        );
+        assert!(
+            !is_auto_protected_work_product(path),
+            "{path} must not be auto-protected"
+        );
+    }
+    let cache_preview = build_cleanup_preview(&cache_artifacts, &KeepRuleSet::new(), 1000);
+    for path in tool_cache_paths {
+        assert!(
+            cache_preview
+                .suggestions
+                .iter()
+                .any(|suggestion| suggestion.path.as_str() == path),
+            "{path} should remain cleanup-suggestible"
+        );
+        assert!(
+            !cache_preview.protected.contains(&path.to_string()),
+            "{path} should not be protected"
+        );
+    }
+
+    // Category 2: real work products inside build/temp directories are
+    // unattributed and automatically protected.
+    let work_products = [
+        (
+            "target/debug/report.pdf",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "build/app.rs",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "dist/spec.json",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "tmp/draft.dwg",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "cache/logo.png",
+            ArtifactClassification::GeneratedMedia,
+        ),
+        (
+            "target/debug/clip.mp4",
+            ArtifactClassification::GeneratedMedia,
+        ),
+        (
+            "build/config.toml",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "dist/app.ts",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+        (
+            "tmp/script.py",
+            ArtifactClassification::ExtractedSourceCopy,
+        ),
+    ];
+    for (path, expected_classification) in work_products.iter() {
+        let artifact = build_auto_artifact(path, 4096, None);
+        assert_eq!(
+            &artifact.classification, expected_classification,
+            "expected {expected_classification:?} for {path}"
+        );
+        assert_eq!(
+            artifact.attribution_status,
+            AttributionStatus::Unattributed,
+            "expected Unattributed for {path}"
+        );
+        assert!(
+            is_auto_protected_work_product(path),
+            "{path} must be auto-protected"
+        );
+    }
+    let work_product_artifacts: Vec<WorkProductArtifact> = work_products
+        .iter()
+        .map(|(path, _)| build_auto_artifact(path, 4096, None))
+        .collect();
+    let work_product_preview =
+        build_cleanup_preview(&work_product_artifacts, &KeepRuleSet::new(), 1000);
+    assert!(work_product_preview.suggestions.is_empty());
+    for (path, _) in work_products.iter() {
+        assert!(
+            work_product_preview.protected.contains(&path.to_string()),
+            "{path} should be protected"
+        );
+    }
+
+    // Category 3: unknown source files are unattributed, auto-protected and
+    // listed separately instead of being cleanup-suggested.
+    let unknown_paths = [
+        "data/random.dat",
+        "archive/mystery.xyz",
+        "blob/unknown_file",
+    ];
+    let unknown_artifacts: Vec<WorkProductArtifact> = unknown_paths
+        .iter()
+        .map(|path| build_auto_artifact(path, 512, None))
+        .collect();
+    for (path, artifact) in unknown_paths.iter().zip(unknown_artifacts.iter()) {
+        assert_eq!(
+            artifact.classification,
+            ArtifactClassification::UntrackedProjectFile,
+            "expected UntrackedProjectFile for {path}"
+        );
+        assert_eq!(
+            artifact.attribution_status,
+            AttributionStatus::Unattributed,
+            "expected Unattributed for {path}"
+        );
+        assert!(
+            is_auto_protected_work_product(path),
+            "{path} must be auto-protected"
+        );
+    }
+    let unknown_preview = build_cleanup_preview(&unknown_artifacts, &KeepRuleSet::new(), 1000);
+    assert!(unknown_preview.suggestions.is_empty());
+    for path in unknown_paths {
+        assert!(
+            unknown_preview.separately_listed.contains(&path.to_string()),
+            "{path} should be listed separately"
+        );
+    }
+}
+
+#[test]
+fn p4a_1_hardlink_alias_propagation_protects_shared_inode_in_preview_and_ruleset() {
+    // Test 1: locking one BuildCache path protects its hardlink alias too.
+    let artifacts = [
+        build_auto_artifact(
+            "target/debug/deps/a.d",
+            2048,
+            Some("ino-shared-1".to_string()),
+        ),
+        build_auto_artifact(
+            "target/debug/deps/b.d",
+            2048,
+            Some("ino-shared-1".to_string()),
+        ),
+    ];
+    assert_eq!(
+        artifacts[0].classification,
+        ArtifactClassification::BuildCache
+    );
+    assert_eq!(
+        artifacts[1].classification,
+        ArtifactClassification::BuildCache
+    );
+
+    let mut rules = KeepRuleSet::new();
+    rules.lock("target/debug/deps/a.d");
+    let preview = build_cleanup_preview(&artifacts, &rules, 1000);
+    assert!(preview.suggestions.is_empty());
+    assert!(preview
+        .protected
+        .contains(&"target/debug/deps/a.d".to_string()));
+    assert!(preview
+        .protected
+        .contains(&"target/debug/deps/b.d".to_string()));
+    assert!(rules.is_protected_with_aliases(
+        "target/debug/deps/b.d",
+        1000,
+        Some(&artifacts[1]),
+        &artifacts,
+    ));
+
+    // Test 2: an auto-protected work product protects a BuildCache hardlink
+    // alias and the alias is never suggested.
+    let primary = build_auto_artifact(
+        "src/main.rs",
+        2048,
+        Some("ino-shared-2".to_string()),
+    );
+    let alias = build_auto_artifact(
+        "target/debug/deps/alias.d",
+        2048,
+        Some("ino-shared-2".to_string()),
+    );
+    let preview = build_cleanup_preview(&[primary, alias], &KeepRuleSet::new(), 1000);
+    assert!(preview.suggestions.is_empty());
+    assert!(preview.protected.contains(&"src/main.rs".to_string()));
+    assert!(preview
+        .protected
+        .contains(&"target/debug/deps/alias.d".to_string()));
+
+    // Test 3: directly protected inode keys match artifacts carrying that key.
+    let mut rules = KeepRuleSet::new();
+    rules.protect_inode("ino-direct-3");
+    let artifact_with_inode = build_auto_artifact(
+        "target/debug/deps/x.d",
+        1000,
+        Some("ino-direct-3".to_string()),
+    );
+    assert!(rules.is_protected(
+        "target/debug/deps/x.d",
+        1000,
+        Some(&artifact_with_inode),
+    ));
+}
+
+#[test]
+fn p4a_1_agent_junk_rules_and_fallback_discovery() {
+    let single_segments = [
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".cache",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".turbo",
+        ".pnpm-store",
+        "pnpm-store",
+        "npm-cache",
+        "cmake-build-debug",
+        "cmake-build-release",
+        "tmp",
+        "temp",
+        ".tmp",
+        ".pi-staging",
+        "win-unpacked",
+        "extract-123",
+        ".pytest_tmp",
+        "test-sandbox-1",
+    ];
+    for segment in single_segments {
+        assert!(
+            is_agent_junk_dir_segment(segment),
+            "{segment} should be recognized as an Agent junk directory segment"
+        );
+    }
+
+    for (parent, child) in [
+        (".next", "cache"),
+        (".gradle", "caches"),
+        (".cargo", "registry"),
+    ] {
+        assert!(
+            is_agent_junk_dir_pair(parent, child),
+            "{parent}/{child} should be recognized as an Agent junk directory pair"
+        );
+    }
+
+    for rel_path in [
+        "target/x86_64-unknown-linux-gnu/release/app.o",
+        ".next/cache/chunk.bin",
+        "cmake-build-debug/a.o",
+        "win-unpacked/temp.bin",
+        "test-sandbox-9/blob.dat",
+    ] {
+        assert!(
+            is_agent_junk_rel_path(rel_path),
+            "{rel_path} should be recognized as an Agent junk path"
+        );
+    }
+
+    let defaults = default_agent_junk_dir_names();
+    assert!(!defaults.is_empty());
+    let default_names: Vec<String> = defaults.iter().map(|name| name.to_string()).collect();
+    assert!(
+        default_names.iter().any(|name| name.as_str() == ".venv"),
+        "default Agent junk dir names should include .venv: {default_names:?}"
+    );
+
+    let guard = TempDirGuard::new("agent-junk-discovery");
+    let root = &guard.path;
+    let files = [
+        ".venv/lib/x.pyc",
+        "cmake-build-debug/a.o",
+        ".next/cache/chunk.bin",
+        "win-unpacked/temp.bin",
+        "test-sandbox-9/blob.dat",
+        "Cargo.toml",
+        "target/debug/deps/foo.d",
+    ];
+    for rel in files {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture parent directory");
+        }
+        let contents = if rel == "Cargo.toml" {
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                .to_string()
+        } else {
+            format!("fixture:{rel}")
+        };
+        fs::write(&path, contents.as_bytes()).expect("write fixture file");
+    }
+    let snapshots: Vec<(PathBuf, Vec<u8>)> = files
+        .iter()
+        .map(|rel| {
+            let path = root.join(rel);
+            let bytes = fs::read(&path).expect("read fixture snapshot");
+            (path, bytes)
+        })
+        .collect();
+
+    let discovered = discover_build_cache_projects(root.as_path(), false);
+    let rendered = normalized_debug(&discovered);
+    for expected in [
+        "target",
+        ".venv",
+        "cmake-build-debug",
+        ".next/cache",
+        "win-unpacked",
+        "test-sandbox-9",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "discovery should include {expected}; got: {rendered}"
+        );
+    }
+
+    for (path, expected_bytes) in &snapshots {
+        let actual = fs::read(path).expect("fixture file should still exist after discovery");
+        assert_eq!(
+            &actual, expected_bytes,
+            "discovery must not modify {}",
+            path.display()
+        );
+    }
+    for dir in [
+        ".venv",
+        "cmake-build-debug",
+        ".next/cache",
+        "win-unpacked",
+        "test-sandbox-9",
+        "target",
+    ] {
+        assert!(
+            root.join(dir).exists(),
+            "discovery must not delete {dir}"
+        );
+    }
 }

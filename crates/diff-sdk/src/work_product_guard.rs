@@ -273,7 +273,9 @@ const EXPERIMENT_FILE_NAMES: &[&str] = &["metrics.json", "eval_results.json", "b
 
 const SOURCE_ASSET_SUFFIXES: &[&str] = &[
     ".psd", ".ai", ".fig", ".sketch", ".blend", ".xcf", ".raw", ".dng", ".prproj", ".aep", ".docx",
-    ".xlsx", ".pptx", ".ipynb", ".rs", ".py", ".ts", ".md",
+    ".xlsx", ".pptx", ".ipynb", ".rs", ".py", ".ts", ".md", ".pdf", ".doc", ".xls", ".ppt",
+    ".ods", ".odt", ".odp", ".rtf", ".csv", ".tsv", ".json", ".toml", ".yaml", ".yml", ".js",
+    ".jsx", ".tsx", ".go", ".java", ".c", ".cpp", ".h", ".hpp", ".dwg", ".dxf", ".txt", ".sql",
 ];
 
 const MEDIA_DIR_SEGMENTS: &[&str] = &["renders", "exports", "generated", "outputs"];
@@ -282,11 +284,49 @@ const MEDIA_ASSET_SUFFIXES: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".webp", ".svg", ".mp4", ".mov", ".wav", ".flac", ".mp3",
 ];
 
-const STANDALONE_MEDIA_SUFFIXES: &[&str] = &[".wav", ".mp4", ".mov", ".exr"];
+const STANDALONE_MEDIA_SUFFIXES: &[&str] = &[
+    ".wav", ".mp4", ".mov", ".exr", ".png", ".jpg", ".jpeg", ".webp", ".svg",
+];
 
 const CACHE_FILE_SUFFIXES: &[&str] = &[".o", ".obj", ".pdb", ".d", ".pyc"];
 
-const TEMP_DIR_SEGMENTS: &[&str] = &["tmp", "temp", ".tmp"];
+/// Cross-platform Agent/engineering junk directory names that should be
+/// treated as disposable caches, build outputs, dependencies, or temp
+/// sandboxes.
+pub const AGENT_JUNK_DIR_NAMES: &[&str] = &[
+    "cache",
+    ".cache",
+    "caches",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".turbo",
+    ".pnpm-store",
+    "pnpm-store",
+    "npm-cache",
+    "cmake-build-debug",
+    "cmake-build-release",
+    "tmp",
+    "temp",
+    ".tmp",
+    ".pytest_tmp",
+];
+
+/// Ordered parent/child directory pairs that identify nested Agent or
+/// engineering junk directories even when the parent name alone is generic.
+pub const AGENT_JUNK_DIR_PAIRS: &[(&str, &str)] = &[
+    (".next", "cache"),
+    (".gradle", "caches"),
+    (".cargo", "registry"),
+    ("node_modules", ".cache"),
+];
 
 fn normalize_path_for_classification(rel_path: &str) -> String {
     let replaced = rel_path.replace('\\', "/");
@@ -349,6 +389,14 @@ fn is_generated_media(filename: &str, segments: &[&str]) -> bool {
             && has_any_suffix(filename, MEDIA_ASSET_SUFFIXES))
 }
 
+fn is_temp_file_suffix(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".bak")
+        || lower.ends_with('~')
+}
+
 fn is_build_cache(filename: &str, segments: &[&str]) -> bool {
     if has_any_suffix(filename, CACHE_FILE_SUFFIXES) {
         return true;
@@ -360,25 +408,227 @@ fn is_build_cache(filename: &str, segments: &[&str]) -> bool {
     parents.iter().any(|segment| {
         matches!(
             *segment,
-            ".cache" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".turbo"
+            ".cache"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | ".turbo"
+                | ".pnpm-store"
+                | "pnpm-store"
+                | "npm-cache"
+                | "cmake-build-debug"
+                | "cmake-build-release"
+                | ".venv"
+                | "venv"
+                | "node_modules"
+                | "dist"
+                | "build"
         )
-    }) || has_segment_pair(segments, "target", "debug")
-        || has_segment_pair(segments, "target", "release")
-        || has_segment_pair(segments, "node_modules", ".cache")
-        || has_segment_pair(segments, ".next", "cache")
-        || has_segment_pair(segments, ".gradle", "caches")
+    }) || has_segment_pair(parents, "target", "debug")
+        || has_segment_pair(parents, "target", "release")
+        || parents
+            .windows(3)
+            .any(|window| window[0] == "target" && matches!(window[2], "debug" | "release"))
+        || has_segment_pair(parents, "node_modules", ".cache")
+        || has_segment_pair(parents, ".next", "cache")
+        || has_segment_pair(parents, ".gradle", "caches")
+        || has_segment_pair(parents, ".cargo", "registry")
 }
 
 fn is_temp_workspace(filename: &str, segments: &[&str]) -> bool {
     let in_temp_dir = segments.len() > 1
         && segments[..segments.len() - 1]
             .iter()
-            .any(|segment| TEMP_DIR_SEGMENTS.contains(segment));
-    in_temp_dir
-        || filename.ends_with(".tmp")
-        || filename.ends_with(".temp")
-        || filename.ends_with(".bak")
-        || filename.ends_with('~')
+            .any(|segment| is_agent_temp_or_sandbox_dir_segment(segment));
+    in_temp_dir || is_temp_file_suffix(filename)
+}
+
+/// Return whether a directory segment names a disposable Agent/engineering
+/// cache directory.
+pub fn is_agent_cache_dir_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "cache"
+            | ".cache"
+            | "caches"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".turbo"
+            | ".pnpm-store"
+            | "pnpm-store"
+            | "npm-cache"
+    )
+}
+
+/// Return whether a directory segment names a temporary or dynamic sandbox
+/// directory (for example `tmp`, `extract-*`, or `*-staging`).
+pub fn is_agent_temp_or_sandbox_dir_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    matches!(lower.as_str(), "tmp" | "temp" | ".tmp" | ".pytest_tmp")
+        || lower.ends_with("-staging")
+        || lower.ends_with("-unpacked")
+        || lower.starts_with("extract-")
+        || lower.starts_with("test-sandbox-")
+}
+
+/// Return whether a directory segment names an Agent/engineering build output
+/// directory such as `target`, `dist`, or `build`.
+pub fn is_agent_build_output_dir_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "target" | "dist" | "build" | "cmake-build-debug" | "cmake-build-release"
+    )
+}
+
+/// Return whether a directory segment names an installed dependency directory
+/// such as `node_modules` or a virtual environment.
+pub fn is_agent_dependency_dir_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "node_modules" | ".venv" | "venv"
+    )
+}
+
+/// Return whether a directory segment is any known Agent/engineering junk
+/// directory: cache, temp/sandbox, build output, or dependency directory.
+pub fn is_agent_junk_dir_segment(segment: &str) -> bool {
+    is_agent_cache_dir_segment(segment)
+        || is_agent_temp_or_sandbox_dir_segment(segment)
+        || is_agent_build_output_dir_segment(segment)
+        || is_agent_dependency_dir_segment(segment)
+}
+
+/// Return whether an adjacent parent/child directory pair matches a known
+/// nested Agent/engineering junk directory pair.
+pub fn is_agent_junk_dir_pair(first: &str, second: &str) -> bool {
+    AGENT_JUNK_DIR_PAIRS.iter().any(|&(left, right)| {
+        first.eq_ignore_ascii_case(left) && second.eq_ignore_ascii_case(right)
+    })
+}
+
+/// Return the full list of static Agent/engineering junk directory names as
+/// owned strings for configuration or matching APIs.
+pub fn default_agent_junk_dir_names() -> Vec<String> {
+    AGENT_JUNK_DIR_NAMES.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Return the first dynamic sandbox/staging/unpacked/extract parent segment or
+/// nested junk directory pair matched by a relative path, if any.
+pub fn matching_agent_junk_pattern_or_pair(rel_path: &str) -> Option<String> {
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let parents = &segments[..segments.len().saturating_sub(1)];
+    for segment in parents {
+        let lower = segment.to_ascii_lowercase();
+        if lower.ends_with("-staging")
+            || lower.ends_with("-unpacked")
+            || lower.starts_with("extract-")
+            || lower.starts_with("test-sandbox-")
+        {
+            return Some((*segment).to_string());
+        }
+    }
+    parents.windows(2).find_map(|pair| {
+        if is_agent_junk_dir_pair(pair[0], pair[1]) {
+            Some(format!("{}/{}", pair[0], pair[1]))
+        } else {
+            None
+        }
+    })
+}
+
+/// Return whether a relative path lives inside an Agent/engineering junk
+/// directory, including Rust `target` debug/release output directories.
+pub fn is_agent_junk_rel_path(rel_path: &str) -> bool {
+    let normalized = normalize_path_for_classification(rel_path);
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    let parents = &segments[..segments.len() - 1];
+    parents
+        .iter()
+        .any(|segment| is_agent_junk_dir_segment(segment))
+        || parents
+            .windows(2)
+            .any(|pair| is_agent_junk_dir_pair(pair[0], pair[1]))
+        || has_segment_pair(parents, "target", "debug")
+        || has_segment_pair(parents, "target", "release")
+        || parents
+            .windows(3)
+            .any(|window| window[0] == "target" && matches!(window[2], "debug" | "release"))
+}
+
+/// Return whether a relative path is a tool-internal metadata file generated
+/// by package managers, Python tooling, or Rust's cargo target directory.
+pub fn is_tool_internal_metadata_rel_path(rel_path: &str) -> bool {
+    let normalized = normalize_path_for_classification(rel_path);
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    is_tool_internal_metadata_segments(&segments)
+}
+
+fn is_tool_internal_metadata_segments(segments: &[&str]) -> bool {
+    if segments.len() < 2 {
+        return false;
+    }
+    let parents = &segments[..segments.len() - 1];
+    parents.iter().any(|segment| {
+        matches!(
+            *segment,
+            ".mypy_cache"
+                | ".pytest_cache"
+                | ".ruff_cache"
+                | ".turbo"
+                | ".pnpm-store"
+                | "pnpm-store"
+                | "npm-cache"
+                | "node_modules"
+        )
+    }) || has_segment_pair(parents, "node_modules", ".cache")
+        || has_segment_pair(parents, ".next", "cache")
+        || has_segment_pair(parents, ".gradle", "caches")
+        || has_segment_pair(parents, ".cargo", "registry")
+        || parents
+            .windows(3)
+            .any(|window| window[0] == "target" && window[2] == ".fingerprint")
+        || parents
+            .windows(4)
+            .any(|window| window[0] == "target" && window[3] == ".fingerprint")
+}
+
+/// Return whether a relative path is an organizer-protected work product that
+/// should never be suggested for cleanup.
+pub fn is_organizer_protected_work_product(rel_path: &str) -> bool {
+    let normalized = normalize_path_for_classification(rel_path);
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    match classify_path_automatically(rel_path).0 {
+        ArtifactClassification::ModelCheckpoint
+        | ArtifactClassification::ExperimentOutput
+        | ArtifactClassification::ExtractedSourceCopy => true,
+        ArtifactClassification::GeneratedMedia => true,
+        ArtifactClassification::UntrackedProjectFile => {
+            has_parent_segment(&segments, MEDIA_DIR_SEGMENTS)
+        }
+        _ => false,
+    }
 }
 
 /// Automatically classify a relative workspace path into an
@@ -396,12 +646,14 @@ fn is_temp_workspace(filename: &str, segments: &[&str]) -> bool {
 ///
 /// 1. Model weights / checkpoints → `ModelCheckpoint`, `Unattributed`.
 /// 2. Experiment outputs → `ExperimentOutput`, `Attributed`.
-/// 3. Source assets, design files, editable docs & code →
+/// 3. Tool-internal metadata → `BuildCache`, `Attributed`.
+/// 4. Source assets, design files, editable docs & code →
 ///    `ExtractedSourceCopy`, `Unattributed`.
-/// 4. Generated media → `GeneratedMedia`, `Unattributed`.
-/// 5. Rebuildable build cache → `BuildCache`, `Attributed`.
-/// 6. Temporary workspace → `TempWorkspace`, `Attributed`.
-/// 7. Conservative fallback → `UntrackedProjectFile`, `Unattributed`.
+/// 5. Generated media → `GeneratedMedia`, `Unattributed`.
+/// 6. Temporary file suffixes → `TempWorkspace`, `Attributed`.
+/// 7. Rebuildable build cache → `BuildCache`, `Attributed`.
+/// 8. Temporary workspace → `TempWorkspace`, `Attributed`.
+/// 9. Conservative fallback → `UntrackedProjectFile`, `Unattributed`.
 pub fn classify_path_automatically(rel_path: &str) -> (ArtifactClassification, AttributionStatus) {
     let normalized = normalize_path_for_classification(rel_path);
     let segments: Vec<&str> = normalized
@@ -424,6 +676,13 @@ pub fn classify_path_automatically(rel_path: &str) -> (ArtifactClassification, A
         );
     }
 
+    if is_tool_internal_metadata_segments(&segments) {
+        return (
+            ArtifactClassification::BuildCache,
+            AttributionStatus::Attributed,
+        );
+    }
+
     if is_source_asset(filename) {
         return (
             ArtifactClassification::ExtractedSourceCopy,
@@ -435,6 +694,13 @@ pub fn classify_path_automatically(rel_path: &str) -> (ArtifactClassification, A
         return (
             ArtifactClassification::GeneratedMedia,
             AttributionStatus::Unattributed,
+        );
+    }
+
+    if is_temp_file_suffix(filename) {
+        return (
+            ArtifactClassification::TempWorkspace,
+            AttributionStatus::Attributed,
         );
     }
 
@@ -561,33 +827,720 @@ pub struct DiscoveredProjectCacheDir {
     pub estimated_bytes: u64,
 }
 
+/// Normalize a filesystem path for cache-coverage comparisons.
+///
+/// Paths are lowercased and use forward slashes so that platform-specific
+/// separators compare consistently.
+fn normalize_discovery_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// Return `true` when `meta` describes a symbolic link or, on Windows, a
+/// reparse point such as a directory junction or mount point.
+#[cfg(windows)]
+fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+}
+
+/// Return `true` when `meta` describes a symbolic link.
+#[cfg(not(windows))]
+fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Sum the sizes of regular files below `dir` without modifying the tree.
+///
+/// The traversal is iterative and strictly read-only. When `follow_links` is
+/// `false`, symbolic links and reparse points are not traversed and their
+/// targets are not counted.
+fn dir_byte_size_readonly(dir: &std::path::Path, follow_links: bool) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack: Vec<std::path::PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let meta = if follow_links {
+                std::fs::metadata(&entry_path)
+            } else {
+                std::fs::symlink_metadata(&entry_path)
+            };
+            let meta = match meta {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if !follow_links && is_link_or_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry_path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Read-only audit summary for a candidate directory considered for automatic cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryCleanupAudit {
+    /// Workspace-relative, forward-slash normalized path of the audited candidate directory.
+    pub candidate_rel_path: String,
+    /// Total number of regular files encountered during the audit.
+    pub total_files: usize,
+    /// Sum of logical file sizes in bytes for all regular files.
+    pub total_logical_bytes: u64,
+    /// Sum of allocated file sizes in bytes for all regular files.
+    pub total_allocated_bytes: u64,
+    /// Whether `total_allocated_bytes` was backed by real OS allocation probes
+    /// (`true` when every inspected file had a verified probe, `false` otherwise).
+    #[serde(default)]
+    pub allocated_bytes_verified: bool,
+    /// Number of files protected by keep rules or classified as protected work products.
+    pub protected_file_count: usize,
+    /// Number of files classified as unknown project source files.
+    pub unknown_file_count: usize,
+    /// Number of symlinks or reparse points encountered and skipped.
+    pub symlink_or_reparse_count: usize,
+    /// Whether the directory traversal completed without skipped entries or errors.
+    pub traversal_complete: bool,
+    /// Whether the directory can be auto-deleted without risk.
+    pub safe_to_auto_delete: bool,
+    /// Whether the directory is locked because it is mixed or otherwise blocked.
+    pub locked_mixed_directory: bool,
+    /// Whether the directory is preselected for automatic cleanup.
+    pub preselected: bool,
+    /// Sorted list of reasons that block automatic cleanup.
+    pub skip_reasons: Vec<String>,
+    /// Deterministic snapshot fingerprint of the audited file set.
+    pub snapshot_fingerprint: diff_core::ContentRevision,
+}
+
+/// Result of re-verifying a previously audited candidate directory before cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryCleanupReverify {
+    /// Whether the directory is still allowed to be automatically cleaned.
+    pub allowed: bool,
+    /// Whether the directory contents changed since the prior audit.
+    pub drifted: bool,
+    /// Fresh audit computed immediately before cleanup.
+    pub current_audit: DirectoryCleanupAudit,
+    /// Reasons blocking the cleanup, if any.
+    pub blocking_reasons: Vec<String>,
+}
+
+/// Probe the allocated byte size for a file without modifying it.
+///
+/// Returns `None` when the platform cannot verify the allocation.
+#[cfg(feature = "directory")]
+fn probe_file_allocated_bytes(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> Option<u64> {
+    Some(diff_local::space_dups::probe_allocated_and_sparse(path, meta).0)
+}
+
+/// Probe the allocated byte size for a file using Unix block accounting.
+#[cfg(all(not(feature = "directory"), unix))]
+fn probe_file_allocated_bytes(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> Option<u64> {
+    let _ = path;
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.blocks().saturating_mul(512))
+}
+
+/// Probe the allocated byte size for a file; non-Unix fallback is unverified.
+#[cfg(all(not(feature = "directory"), not(unix)))]
+fn probe_file_allocated_bytes(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> Option<u64> {
+    let _ = (path, meta);
+    None
+}
+
+/// Probe a physical object identifier for a file, when the platform supports it.
+#[cfg(feature = "directory")]
+fn probe_file_inode_key(path: &std::path::Path) -> Option<String> {
+    diff_local::space_dups::probe_physical_object_id(path)
+        .map(|pid| format!("{}:{}", pid.volume_id, pid.object_id))
+}
+
+/// Probe a device/inode identifier for a file using Unix metadata.
+#[cfg(all(not(feature = "directory"), unix))]
+fn probe_file_inode_key(path: &std::path::Path) -> Option<String> {
+    std::fs::symlink_metadata(path).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", m.dev(), m.ino())
+    })
+}
+
+/// Probe a physical object identifier; unavailable without the `directory` feature on non-Unix.
+#[cfg(all(not(feature = "directory"), not(unix)))]
+fn probe_file_inode_key(path: &std::path::Path) -> Option<String> {
+    let _ = path;
+    None
+}
+
+/// Convert `path` into a forward-slash workspace-relative path, falling back to `fallback`.
+fn workspace_relative_slash_path(
+    workspace_root: &std::path::Path,
+    path: &std::path::Path,
+    fallback: &std::path::Path,
+) -> String {
+    let relative = path.strip_prefix(workspace_root).unwrap_or(fallback);
+    relative.to_string_lossy().replace('\\', "/")
+}
+
+/// Build a deterministic [`diff_core::ContentRevision`] over the file snapshot metadata.
+fn content_revision_of_directory_snapshot(
+    total_files: usize,
+    entries: &[(String, u64, u128)],
+) -> diff_core::ContentRevision {
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + entries.len() * 32);
+    buffer.extend_from_slice(&(total_files as u64).to_le_bytes());
+    for (rel_path, len, mtime_nanos) in entries {
+        buffer.extend_from_slice(&(rel_path.len() as u64).to_le_bytes());
+        buffer.extend_from_slice(rel_path.as_bytes());
+        buffer.extend_from_slice(&len.to_le_bytes());
+        buffer.extend_from_slice(&mtime_nanos.to_le_bytes());
+    }
+    diff_core::ContentRevision::of_bytes(buffer.as_slice())
+}
+
+/// Build a locked audit for a candidate directory that cannot be inspected or traversed.
+fn blocked_directory_cleanup_audit(
+    candidate_rel_path: String,
+    detail: String,
+    symlink_or_reparse_count: usize,
+) -> DirectoryCleanupAudit {
+    let snapshot_fingerprint = content_revision_of_directory_snapshot(0, &[]);
+    DirectoryCleanupAudit {
+        candidate_rel_path: candidate_rel_path.clone(),
+        total_files: 0,
+        total_logical_bytes: 0,
+        total_allocated_bytes: 0,
+        allocated_bytes_verified: false,
+        protected_file_count: 0,
+        unknown_file_count: 0,
+        symlink_or_reparse_count,
+        traversal_complete: false,
+        safe_to_auto_delete: false,
+        locked_mixed_directory: true,
+        preselected: false,
+        skip_reasons: vec![format!("{candidate_rel_path}: {detail}")],
+        snapshot_fingerprint,
+    }
+}
+
+/// Audit a candidate directory read-only for automatic cleanup suitability.
+///
+/// The traversal is iterative with a fixed depth cap of [`MAX_SCAN_DEPTH`] levels,
+/// never applies a file-count cap or timeout, never follows symlinks or reparse
+/// points, and collects every blocking reason across the entire directory tree.
+/// Candidate directories that escape the workspace root are rejected without
+/// echoing the host absolute path.
+pub fn audit_candidate_directory_cleanup(
+    workspace_root: &std::path::Path,
+    candidate_dir: &std::path::Path,
+    keep_rules: &KeepRuleSet,
+) -> DirectoryCleanupAudit {
+    const MAX_SCAN_DEPTH: usize = 64;
+    const OUTSIDE_WORKSPACE_LABEL: &str = "<outside-workspace>";
+
+    let canonical_workspace = match std::fs::canonicalize(workspace_root) {
+        Ok(path) => path,
+        Err(_) => {
+            return blocked_directory_cleanup_audit(
+                OUTSIDE_WORKSPACE_LABEL.to_string(),
+                "workspace root could not be resolved".to_string(),
+                0,
+            );
+        }
+    };
+
+    if candidate_dir
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return blocked_directory_cleanup_audit(
+            OUTSIDE_WORKSPACE_LABEL.to_string(),
+            "candidate directory escapes workspace root".to_string(),
+            0,
+        );
+    }
+
+    let resolved_candidate = if candidate_dir.is_absolute() {
+        candidate_dir.to_path_buf()
+    } else {
+        workspace_root.join(candidate_dir)
+    };
+
+    let safe_lexical_relative = |path: &std::path::Path| -> String {
+        if let Ok(relative) = path.strip_prefix(&canonical_workspace) {
+            return relative.to_string_lossy().replace('\\', "/");
+        }
+        if let Ok(relative) = path.strip_prefix(workspace_root) {
+            return relative.to_string_lossy().replace('\\', "/");
+        }
+        OUTSIDE_WORKSPACE_LABEL.to_string()
+    };
+
+    let root_meta = match std::fs::symlink_metadata(&resolved_candidate) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return blocked_directory_cleanup_audit(
+                safe_lexical_relative(&resolved_candidate),
+                format!("unable to inspect candidate directory ({err})"),
+                0,
+            );
+        }
+    };
+    if is_link_or_reparse_point(&root_meta) {
+        return blocked_directory_cleanup_audit(
+            safe_lexical_relative(&resolved_candidate),
+            "symlink or reparse point skipped".to_string(),
+            1,
+        );
+    }
+    if !root_meta.is_dir() {
+        return blocked_directory_cleanup_audit(
+            safe_lexical_relative(&resolved_candidate),
+            "not a directory".to_string(),
+            0,
+        );
+    }
+
+    let canonical_candidate = match std::fs::canonicalize(&resolved_candidate) {
+        Ok(path) => path,
+        Err(err) => {
+            return blocked_directory_cleanup_audit(
+                safe_lexical_relative(&resolved_candidate),
+                format!("unable to resolve candidate directory ({err})"),
+                0,
+            );
+        }
+    };
+    if !canonical_candidate.starts_with(&canonical_workspace)
+        || canonical_candidate == canonical_workspace
+    {
+        return blocked_directory_cleanup_audit(
+            OUTSIDE_WORKSPACE_LABEL.to_string(),
+            "candidate directory escapes workspace root".to_string(),
+            0,
+        );
+    }
+
+    let canonical_relative = match canonical_candidate.strip_prefix(&canonical_workspace) {
+        Ok(relative) => relative,
+        Err(_) => {
+            return blocked_directory_cleanup_audit(
+                OUTSIDE_WORKSPACE_LABEL.to_string(),
+                "candidate directory escapes workspace root".to_string(),
+                0,
+            );
+        }
+    };
+
+    let canonical_ancestors: Vec<std::path::Component<'_>> =
+        canonical_relative.components().collect();
+    let mut canonical_ancestor = canonical_workspace.clone();
+    for component in canonical_ancestors
+        .iter()
+        .take(canonical_ancestors.len().saturating_sub(1))
+    {
+        canonical_ancestor.push(component);
+        if let Ok(ancestor_meta) = std::fs::symlink_metadata(&canonical_ancestor) {
+            if is_link_or_reparse_point(&ancestor_meta) {
+                return blocked_directory_cleanup_audit(
+                    OUTSIDE_WORKSPACE_LABEL.to_string(),
+                    "candidate directory traverses symlink or reparse point".to_string(),
+                    1,
+                );
+            }
+        }
+    }
+
+    if let Ok(lexical_relative) = resolved_candidate.strip_prefix(workspace_root) {
+        let mut lexical_ancestor = workspace_root.to_path_buf();
+        for component in lexical_relative.components() {
+            lexical_ancestor.push(component);
+            if let Ok(ancestor_meta) = std::fs::symlink_metadata(&lexical_ancestor) {
+                if is_link_or_reparse_point(&ancestor_meta) {
+                    return blocked_directory_cleanup_audit(
+                        OUTSIDE_WORKSPACE_LABEL.to_string(),
+                        "candidate directory traverses symlink or reparse point".to_string(),
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    let candidate_rel_path = canonical_relative.to_string_lossy().replace('\\', "/");
+
+    let mut total_files: usize = 0;
+    let mut total_logical_bytes: u64 = 0;
+    let mut total_allocated_bytes: u64 = 0;
+    let mut allocated_bytes_verified = cfg!(any(feature = "directory", unix));
+    let mut protected_file_count: usize = 0;
+    let mut unknown_file_count: usize = 0;
+    let mut symlink_or_reparse_count: usize = 0;
+    let mut traversal_complete = true;
+    let mut skip_reasons: Vec<String> = Vec::new();
+    let mut fingerprint_entries: Vec<(String, u64, u128)> = Vec::new();
+
+    let mut visited: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(resolved_candidate.clone(), 0)];
+    let root_key = std::fs::canonicalize(&resolved_candidate)
+        .unwrap_or_else(|_| resolved_candidate.clone());
+    visited.insert(root_key);
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    while let Some((current, depth)) = stack.pop() {
+        let current_rel = workspace_relative_slash_path(
+            workspace_root,
+            &current,
+            std::path::Path::new(OUTSIDE_WORKSPACE_LABEL),
+        );
+        let read_dir = match std::fs::read_dir(&current) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                traversal_complete = false;
+                skip_reasons.push(format!("{current_rel}: unable to read directory ({err})"));
+                continue;
+            }
+        };
+
+        let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+        for entry in read_dir {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(err) => {
+                    traversal_complete = false;
+                    skip_reasons
+                        .push(format!("{current_rel}: unable to read directory entry ({err})"));
+                }
+            }
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            let entry_path = entry.path();
+            let rel_path = workspace_relative_slash_path(
+                workspace_root,
+                &entry_path,
+                std::path::Path::new(OUTSIDE_WORKSPACE_LABEL),
+            );
+            let meta = match std::fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    traversal_complete = false;
+                    skip_reasons.push(format!("{rel_path}: unable to inspect entry ({err})"));
+                    continue;
+                }
+            };
+
+            if is_link_or_reparse_point(&meta) {
+                symlink_or_reparse_count += 1;
+                traversal_complete = false;
+                skip_reasons.push(format!("{rel_path}: symlink or reparse point skipped"));
+                continue;
+            }
+
+            if meta.is_dir() {
+                if depth >= MAX_SCAN_DEPTH {
+                    traversal_complete = false;
+                    skip_reasons.push(format!("scan depth limit exceeded: {rel_path}"));
+                    continue;
+                }
+                let key = std::fs::canonicalize(&entry_path)
+                    .unwrap_or_else(|_| entry_path.clone());
+                if visited.insert(key) {
+                    stack.push((entry_path, depth + 1));
+                } else {
+                    traversal_complete = false;
+                    skip_reasons.push(format!("{rel_path}: directory cycle skipped"));
+                }
+                continue;
+            }
+
+            if meta.is_file() {
+                let logical_len = meta.len();
+                total_files += 1;
+                total_logical_bytes = total_logical_bytes.saturating_add(logical_len);
+                match probe_file_allocated_bytes(&entry_path, &meta) {
+                    Some(allocated) => {
+                        total_allocated_bytes = total_allocated_bytes.saturating_add(allocated);
+                    }
+                    None => {
+                        allocated_bytes_verified = false;
+                    }
+                }
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                fingerprint_entries.push((rel_path.clone(), logical_len, mtime_nanos));
+
+                let (classification, attribution) = classify_path_automatically(&rel_path);
+                let artifact = build_auto_artifact(
+                    &rel_path,
+                    logical_len,
+                    probe_file_inode_key(&entry_path),
+                );
+                let keep_protected = keep_rules.is_protected(&rel_path, now_unix, Some(&artifact));
+                let attributed = attribution == AttributionStatus::Attributed;
+
+                if keep_protected {
+                    protected_file_count += 1;
+                    skip_reasons.push(format!("{rel_path}: protected by keep rule"));
+                } else if matches!(
+                    classification,
+                    ArtifactClassification::BuildCache | ArtifactClassification::TempWorkspace
+                ) && attributed
+                {
+                    // Safe rebuildable cache or temporary workspace file.
+                } else if classification == ArtifactClassification::UntrackedProjectFile {
+                    unknown_file_count += 1;
+                    skip_reasons.push(format!(
+                        "{rel_path}: unknown source file ({})",
+                        classification.name()
+                    ));
+                } else {
+                    protected_file_count += 1;
+                    skip_reasons.push(format!(
+                        "{rel_path}: protected work product ({})",
+                        classification.name()
+                    ));
+                }
+                continue;
+            }
+
+            traversal_complete = false;
+            skip_reasons.push(format!("{rel_path}: special file type skipped"));
+        }
+    }
+
+    if !allocated_bytes_verified {
+        total_allocated_bytes = 0;
+    }
+
+    skip_reasons.sort();
+    fingerprint_entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let snapshot_fingerprint =
+        content_revision_of_directory_snapshot(total_files, &fingerprint_entries);
+    let has_blockers = !skip_reasons.is_empty() || !traversal_complete;
+
+    DirectoryCleanupAudit {
+        candidate_rel_path,
+        total_files,
+        total_logical_bytes,
+        total_allocated_bytes,
+        allocated_bytes_verified,
+        protected_file_count,
+        unknown_file_count,
+        symlink_or_reparse_count,
+        traversal_complete,
+        safe_to_auto_delete: !has_blockers,
+        locked_mixed_directory: has_blockers,
+        preselected: !has_blockers,
+        skip_reasons,
+        snapshot_fingerprint,
+    }
+}
+
+/// Re-verify a previously audited candidate directory immediately before cleanup.
+///
+/// The directory is re-audited and compared against `prior_audit`. Cleanup is only
+/// allowed when both audits are safe, the fresh traversal completed, and nothing drifted.
+pub fn reverify_directory_before_cleanup(
+    workspace_root: &std::path::Path,
+    candidate_dir: &std::path::Path,
+    keep_rules: &KeepRuleSet,
+    prior_audit: &DirectoryCleanupAudit,
+) -> DirectoryCleanupReverify {
+    let current_audit = audit_candidate_directory_cleanup(workspace_root, candidate_dir, keep_rules);
+    let drifted = current_audit.snapshot_fingerprint != prior_audit.snapshot_fingerprint
+        || current_audit.total_files != prior_audit.total_files
+        || current_audit.total_logical_bytes != prior_audit.total_logical_bytes;
+
+    let mut blocking_reasons: Vec<String> = current_audit.skip_reasons.clone();
+    if !prior_audit.safe_to_auto_delete && blocking_reasons.is_empty() {
+        blocking_reasons
+            .push("prior preview audit was locked and not safe to auto-delete".to_string());
+    }
+    if drifted {
+        blocking_reasons.push(format!(
+            "directory changed after preview (files {} -> {}, bytes {} -> {})",
+            prior_audit.total_files,
+            current_audit.total_files,
+            prior_audit.total_logical_bytes,
+            current_audit.total_logical_bytes
+        ));
+    }
+
+    let allowed = prior_audit.safe_to_auto_delete
+        && current_audit.safe_to_auto_delete
+        && current_audit.traversal_complete
+        && !drifted;
+
+    DirectoryCleanupReverify {
+        allowed,
+        drifted,
+        current_audit,
+        blocking_reasons,
+    }
+}
+
 /// Discover build-cache projects under `root` with `kondo-lib`, read-only.
 ///
 /// This calls [`kondo_lib::scan`] with [`kondo_lib::ScanOptions`] only. It
 /// never calls `kondo_lib::clean` and never touches the filesystem for writes.
 /// `follow_links` controls whether symlinked directories are traversed.
+///
+/// In addition to `kondo-lib` projects, a bounded fallback walk (maximum
+/// depth 12) records marker-less agent junk directories (for example
+/// `.next/cache`, `.gradle/caches`, `.cargo/registry`, `node_modules/.cache`,
+/// and similar junk segments) without descending into or modifying them.
 pub fn discover_build_cache_projects(
     root: &std::path::Path,
     follow_links: bool,
 ) -> Vec<DiscoveredProjectCacheDir> {
+    const MAX_FALLBACK_DEPTH: usize = 12;
+
     let options = kondo_lib::ScanOptions {
         follow_symlinks: follow_links,
         same_file_system: false,
     };
-    kondo_lib::scan(&root, &options)
+
+    let mut covered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut discovered: Vec<DiscoveredProjectCacheDir> = kondo_lib::scan(&root, &options)
         .filter_map(Result::ok)
-        .map(|project| DiscoveredProjectCacheDir {
-            project_name: project.name().into_owned(),
-            project_type: project.type_name().to_string(),
-            root_path: project.path.to_string_lossy().into_owned(),
-            artifact_dirs: project
+        .map(|project| {
+            let artifact_dirs: Vec<String> = project
                 .artifact_dirs()
                 .iter()
                 .map(|dir| (*dir).to_string())
-                .collect(),
-            estimated_bytes: project.size(&options),
+                .collect();
+            for dir in &artifact_dirs {
+                covered.insert(normalize_discovery_path(
+                    &project.path.join(dir.as_str()),
+                ));
+            }
+            DiscoveredProjectCacheDir {
+                project_name: project.name().into_owned(),
+                project_type: project.type_name().to_string(),
+                root_path: project.path.to_string_lossy().into_owned(),
+                artifact_dirs,
+                estimated_bytes: project.size(&options),
+            }
         })
-        .collect()
+        .collect();
+
+    // Bounded read-only DFS fallback for marker-less agent junk directories.
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((parent_path, depth)) = stack.pop() {
+        let parent_name = parent_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workspace".to_string());
+        let grandparent_path = parent_path
+            .parent()
+            .map(|path| path.to_path_buf())
+            .unwrap_or_else(|| parent_path.clone());
+
+        let entries = match std::fs::read_dir(&parent_path) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+
+        for entry in entries.flatten() {
+            let child_path = entry.path();
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if dir_name == ".git" {
+                continue;
+            }
+
+            let meta = if follow_links {
+                std::fs::metadata(&child_path)
+            } else {
+                std::fs::symlink_metadata(&child_path)
+            };
+            let meta = match meta {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if !follow_links && is_link_or_reparse_point(&meta) {
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+
+            let norm_path = normalize_discovery_path(&child_path);
+            if covered.contains(&norm_path) {
+                continue;
+            }
+
+            if is_agent_junk_dir_pair(&parent_name, &dir_name) {
+                let project_name = grandparent_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "workspace".to_string());
+                discovered.push(DiscoveredProjectCacheDir {
+                    project_name,
+                    project_type: "agent_junk_fallback".to_string(),
+                    root_path: grandparent_path.to_string_lossy().into_owned(),
+                    artifact_dirs: vec![format!("{parent_name}/{dir_name}")],
+                    estimated_bytes: dir_byte_size_readonly(&child_path, follow_links),
+                });
+                covered.insert(norm_path);
+                continue;
+            }
+
+            if is_agent_junk_dir_segment(&dir_name) {
+                discovered.push(DiscoveredProjectCacheDir {
+                    project_name: parent_name.clone(),
+                    project_type: "agent_junk_fallback".to_string(),
+                    root_path: parent_path.to_string_lossy().into_owned(),
+                    artifact_dirs: vec![dir_name],
+                    estimated_bytes: dir_byte_size_readonly(&child_path, follow_links),
+                });
+                covered.insert(norm_path);
+                continue;
+            }
+
+            if depth < MAX_FALLBACK_DEPTH {
+                stack.push((child_path, depth + 1));
+            }
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        a.root_path
+            .cmp(&b.root_path)
+            .then_with(|| a.artifact_dirs.cmp(&b.artifact_dirs))
+            .then_with(|| a.project_name.cmp(&b.project_name))
+            .then_with(|| a.project_type.cmp(&b.project_type))
+            .then_with(|| a.estimated_bytes.cmp(&b.estimated_bytes))
+    });
+
+    discovered
 }
 
 /// Walk a workspace while honouring the root `.gitignore`, returning
@@ -954,6 +1907,9 @@ pub struct KeepRuleSet {
     pub user_locks: BTreeSet<String>,
     /// User unlocks (paths that are manually unlocked, overriding other rules).
     pub user_unlocks: BTreeSet<String>,
+    /// Inode keys whose hardlink aliases are protected.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected_inodes: BTreeSet<String>,
 }
 
 impl KeepRuleSet {
@@ -964,6 +1920,7 @@ impl KeepRuleSet {
             rerun_dependencies: Vec::new(),
             user_locks: BTreeSet::new(),
             user_unlocks: BTreeSet::new(),
+            protected_inodes: BTreeSet::new(),
         }
     }
 
@@ -985,6 +1942,12 @@ impl KeepRuleSet {
     /// Unlock a path (user unlock, overrides other rules).
     pub fn unlock(&mut self, path: impl Into<String>) {
         self.user_unlocks.insert(path.into());
+    }
+
+    /// Mark an inode key as protected so all of its hardlink aliases are
+    /// treated as protected.
+    pub fn protect_inode(&mut self, inode_key: impl Into<String>) {
+        self.protected_inodes.insert(inode_key.into());
     }
 
     /// Check whether a path is protected by any active rule at the given time.
@@ -1027,19 +1990,56 @@ impl KeepRuleSet {
             }
         }
 
-        // Hardlink alias resolution: if any artifact with the same inode_key
-        // is protected, protect this one too.
+        // Hardlink alias resolution: if the artifact's inode key has been
+        // registered as protected, protect this path too.
         if let Some(artifact) = artifact {
             if let Some(inode_key) = &artifact.inode_key {
-                // This is a simplified check: in a real implementation, we'd
-                // check all artifacts with the same inode_key. Here we assume
-                // the caller provides the artifact and we check if any rule
-                // matches any of its aliases. For now, we check if the path
-                // itself is protected.
-                // (The full implementation would require a registry of all
-                // artifacts.)
-                let _ = inode_key;
+                if self.protected_inodes.contains(inode_key) {
+                    return true;
+                }
             }
+        }
+
+        false
+    }
+
+    /// Check whether a path is protected, resolving hardlink aliases against
+    /// all known artifacts.
+    pub fn is_protected_with_aliases(
+        &self,
+        path: &str,
+        now_unix: u64,
+        artifact: Option<&WorkProductArtifact>,
+        all_artifacts: &[WorkProductArtifact],
+    ) -> bool {
+        if self.user_unlocks.contains(path) {
+            return false;
+        }
+
+        if self.is_protected(path, now_unix, artifact) {
+            return true;
+        }
+
+        let inode_key = artifact
+            .and_then(|a| a.inode_key.as_deref())
+            .or_else(|| {
+                all_artifacts
+                    .iter()
+                    .find(|a| a.path == path)
+                    .and_then(|a| a.inode_key.as_deref())
+            });
+
+        if let Some(key) = inode_key {
+            return all_artifacts.iter().any(|other| {
+                other.inode_key.as_deref() == Some(key)
+                    && (self.is_protected(&other.path, now_unix, Some(other))
+                        || other.is_unique_experiment_output()
+                        || other.is_unattributed_model()
+                        || classification_is_auto_protected(other.classification)
+                        || other.attribution_status == AttributionStatus::Unattributed
+                        || self.is_last_rerun_dependency(&other.path)
+                        || other.classification.is_always_listed_separately())
+            });
         }
 
         false
@@ -1131,10 +2131,35 @@ pub fn build_cleanup_preview(
     keep_rules: &KeepRuleSet,
     now_unix: u64,
 ) -> CleanupPreview {
+    let is_directly_protected = |artifact: &WorkProductArtifact| -> bool {
+        keep_rules.is_protected(&artifact.path, now_unix, Some(artifact))
+            || artifact.is_unique_experiment_output()
+            || artifact.is_unattributed_model()
+            || classification_is_auto_protected(artifact.classification)
+            || artifact.attribution_status == AttributionStatus::Unattributed
+            || keep_rules.is_last_rerun_dependency(&artifact.path)
+    };
+
+    // Pass 1: collect inode keys of every artifact that is protected directly
+    // or listed separately. Hardlink aliases share an inode key and must be
+    // protected together.
+    let mut protected_inodes: BTreeSet<&str> = BTreeSet::new();
+    for artifact in artifacts {
+        if artifact.classification.is_always_listed_separately()
+            || is_directly_protected(artifact)
+        {
+            if let Some(key) = artifact.inode_key.as_deref() {
+                protected_inodes.insert(key);
+            }
+        }
+    }
+
     let mut suggestions = Vec::new();
     let mut protected = Vec::new();
     let mut separately_listed = Vec::new();
 
+    // Pass 2: classify each artifact, honoring hardlink alias protection unless
+    // the user explicitly unlocked this path.
     for artifact in artifacts {
         // Untracked project files are always listed separately.
         if artifact.classification.is_always_listed_separately() {
@@ -1142,40 +2167,14 @@ pub fn build_cleanup_preview(
             continue;
         }
 
-        // Check if protected by keep rules.
-        if keep_rules.is_protected(&artifact.path, now_unix, Some(artifact)) {
-            protected.push(artifact.path.clone());
-            continue;
-        }
+        let protected_via_hardlink = !keep_rules.user_unlocks.contains(&artifact.path)
+            && artifact
+                .inode_key
+                .as_deref()
+                .is_some_and(|key| protected_inodes.contains(key));
 
-        // Unique experiment outputs are never cleanup-suggested.
-        if artifact.is_unique_experiment_output() {
-            protected.push(artifact.path.clone());
-            continue;
-        }
-
-        // Unattributed models are never auto-cleaned.
-        if artifact.is_unattributed_model() {
-            protected.push(artifact.path.clone());
-            continue;
-        }
-
-        // Model checkpoints, experiment outputs and generated media are never
-        // cleanup-suggested, regardless of attribution.
-        if classification_is_auto_protected(artifact.classification) {
-            protected.push(artifact.path.clone());
-            continue;
-        }
-
-        // Any unattributed artifact gets conservative protection (byte
-        // footprint only, never auto-cleaned).
-        if artifact.attribution_status == AttributionStatus::Unattributed {
-            protected.push(artifact.path.clone());
-            continue;
-        }
-
-        // Last rerun dependencies are excluded.
-        if keep_rules.is_last_rerun_dependency(&artifact.path) {
+        // Direct protection, keep rules, or a protected hardlink alias.
+        if is_directly_protected(artifact) || protected_via_hardlink {
             protected.push(artifact.path.clone());
             continue;
         }
@@ -1697,5 +2696,456 @@ mod tests {
                 .iter()
                 .any(|suggestion| suggestion.path == protected_path));
         }
+    }
+
+    fn unique_test_workspace(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let workspace = std::env::temp_dir().join(format!(
+            "diffspan-work-product-guard-{label}-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        workspace
+    }
+
+    fn write_sized_test_file(workspace: &std::path::Path, rel: &str, bytes: usize) {
+        let path = workspace.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent directory");
+        }
+        std::fs::write(&path, vec![b'x'; bytes]).expect("write test file");
+    }
+
+    fn count_test_files(root: &std::path::Path) -> usize {
+        let mut total = 0usize;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let entries = match std::fs::read_dir(&current) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(file_type) if file_type.is_dir() => stack.push(path),
+                    Ok(file_type) if file_type.is_file() => total += 1,
+                    _ => {}
+                }
+            }
+        }
+        total
+    }
+
+    fn remove_test_workspace(workspace: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn audit_820_files_exact_bytes_and_protected_at_first_mid_805_and_deep_subdir() {
+        let workspace = unique_test_workspace("audit-820");
+        for index in 0..820 {
+            write_sized_test_file(&workspace, &format!("target/debug/{index:04}.o"), 2048);
+        }
+
+        let clean_audit = audit_candidate_directory_cleanup(
+            &workspace,
+            std::path::Path::new("target/debug"),
+            &KeepRuleSet::new(),
+        );
+        assert_eq!(clean_audit.candidate_rel_path, "target/debug");
+        assert_eq!(clean_audit.total_files, 820);
+        assert_eq!(clean_audit.total_logical_bytes, 1_679_360);
+        assert_eq!(clean_audit.protected_file_count, 0);
+        assert_eq!(clean_audit.unknown_file_count, 0);
+        assert!(clean_audit.traversal_complete);
+        assert!(clean_audit.safe_to_auto_delete);
+        assert!(!clean_audit.locked_mixed_directory);
+        assert!(clean_audit.preselected);
+        assert!(
+            clean_audit.skip_reasons.is_empty(),
+            "{:?}",
+            clean_audit.skip_reasons
+        );
+
+        let protected_paths = [
+            "target/debug/0000_first.pdf",
+            "target/debug/0410_mid.rs",
+            "target/debug/0805_late.json",
+            "target/debug/d1/d2/d3/d4/d5/d6/plan.dwg",
+        ];
+
+        for protected_path in protected_paths {
+            write_sized_test_file(&workspace, protected_path, 64);
+            let audit = audit_candidate_directory_cleanup(
+                &workspace,
+                std::path::Path::new("target/debug"),
+                &KeepRuleSet::new(),
+            );
+            assert!(!audit.safe_to_auto_delete, "single {protected_path}");
+            assert!(audit.locked_mixed_directory, "single {protected_path}");
+            assert!(!audit.preselected, "single {protected_path}");
+            assert_eq!(audit.protected_file_count, 1, "single {protected_path}");
+            assert!(
+                audit
+                    .skip_reasons
+                    .iter()
+                    .any(|reason| reason.contains(protected_path)),
+                "single {protected_path}: {:?}",
+                audit.skip_reasons
+            );
+            std::fs::remove_file(workspace.join(protected_path))
+                .expect("remove single protected file");
+        }
+
+        for protected_path in protected_paths {
+            write_sized_test_file(&workspace, protected_path, 64);
+        }
+        let mixed_audit = audit_candidate_directory_cleanup(
+            &workspace,
+            std::path::Path::new("target/debug"),
+            &KeepRuleSet::new(),
+        );
+        assert!(!mixed_audit.safe_to_auto_delete);
+        assert!(mixed_audit.locked_mixed_directory);
+        assert!(!mixed_audit.preselected);
+        assert_eq!(mixed_audit.protected_file_count, 4);
+        for protected_path in protected_paths {
+            assert!(
+                mixed_audit
+                    .skip_reasons
+                    .iter()
+                    .any(|reason| reason.contains(protected_path)),
+                "missing {protected_path}: {:?}",
+                mixed_audit.skip_reasons
+            );
+        }
+
+        remove_test_workspace(&workspace);
+    }
+
+    #[test]
+    fn reverify_blocks_when_work_product_or_unknown_added_after_preview() {
+        let workspace = unique_test_workspace("reverify");
+        for index in 0..8 {
+            write_sized_test_file(&workspace, &format!("target/debug/{index:04}.o"), 512);
+        }
+
+        let candidate = std::path::Path::new("target/debug");
+        let preview = audit_candidate_directory_cleanup(&workspace, candidate, &KeepRuleSet::new());
+        assert!(preview.safe_to_auto_delete);
+
+        let clean_reverify = reverify_directory_before_cleanup(
+            &workspace,
+            candidate,
+            &KeepRuleSet::new(),
+            &preview,
+        );
+        assert!(clean_reverify.allowed);
+        assert!(!clean_reverify.drifted);
+
+        write_sized_test_file(&workspace, "target/debug/new_work.rs", 32);
+        write_sized_test_file(&workspace, "target/debug/report.pdf", 32);
+        let blocked = reverify_directory_before_cleanup(
+            &workspace,
+            candidate,
+            &KeepRuleSet::new(),
+            &preview,
+        );
+        assert!(!blocked.allowed);
+        assert!(blocked.drifted);
+        assert!(
+            blocked
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.contains("target/debug/new_work.rs")),
+            "{:?}",
+            blocked.blocking_reasons
+        );
+        assert!(
+            blocked
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.contains("target/debug/report.pdf")),
+            "{:?}",
+            blocked.blocking_reasons
+        );
+
+        let cache_candidate = std::path::Path::new("cache");
+        std::fs::create_dir_all(workspace.join("cache")).expect("create cache directory");
+        let cache_preview =
+            audit_candidate_directory_cleanup(&workspace, cache_candidate, &KeepRuleSet::new());
+        assert!(cache_preview.safe_to_auto_delete);
+
+        write_sized_test_file(&workspace, "cache/mystery.bin", 16);
+        let cache_blocked = reverify_directory_before_cleanup(
+            &workspace,
+            cache_candidate,
+            &KeepRuleSet::new(),
+            &cache_preview,
+        );
+        assert!(!cache_blocked.allowed);
+        assert!(cache_blocked.drifted);
+        assert!(
+            cache_blocked
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.contains("cache/mystery.bin")),
+            "{:?}",
+            cache_blocked.blocking_reasons
+        );
+
+        remove_test_workspace(&workspace);
+    }
+
+    #[test]
+    fn desktop_space_flow_locks_mixed_directory_and_blocks_post_preview_work_product() {
+        use crate::desktop_organizer_flows::{
+            DesktopSpaceConfig, DesktopSpaceError, DesktopSpaceFlow, SpaceBlockReason,
+        };
+
+        // (a) Mixed target directory: 805th .pdf plus deep .dwg lock the directory.
+        let workspace = unique_test_workspace("desktop-mixed");
+        let root = workspace.join("root");
+        let quarantine = workspace.join("quarantine");
+        std::fs::create_dir_all(&root).expect("create root");
+        for index in 0..820 {
+            write_sized_test_file(&root, &format!("target/debug/{index:04}.o"), 2048);
+        }
+        write_sized_test_file(&root, "target/debug/0805_late.pdf", 64);
+        write_sized_test_file(&root, "target/d1/d2/d3/d4/d5/d6/plan.dwg", 64);
+
+        let config = DesktopSpaceConfig::new(root.clone(), quarantine.clone(), 1_700_000_000);
+        let mut flow = DesktopSpaceFlow::open(config).expect("open desktop space flow");
+        flow.analyze(None).expect("analyze mixed workspace");
+
+        let mixed_audit = audit_candidate_directory_cleanup(
+            &root,
+            std::path::Path::new("target"),
+            &KeepRuleSet::new(),
+        );
+        assert!(mixed_audit.locked_mixed_directory);
+        assert!(!mixed_audit.preselected);
+        assert!(!mixed_audit.safe_to_auto_delete);
+        for protected_path in [
+            "target/debug/0805_late.pdf",
+            "target/d1/d2/d3/d4/d5/d6/plan.dwg",
+        ] {
+            assert!(
+                mixed_audit
+                    .skip_reasons
+                    .iter()
+                    .any(|reason| reason.contains(protected_path)),
+                "missing {protected_path}: {:?}",
+                mixed_audit.skip_reasons
+            );
+        }
+
+        let audits = flow.directory_audits().expect("directory audits");
+        let target_audit = audits
+            .iter()
+            .find(|audit| audit.candidate_rel_path == "target")
+            .expect("target directory audit present");
+        assert!(target_audit.locked_mixed_directory);
+        assert!(!target_audit.preselected);
+        assert!(!target_audit.safe_to_auto_delete);
+        for protected_path in [
+            "target/debug/0805_late.pdf",
+            "target/d1/d2/d3/d4/d5/d6/plan.dwg",
+        ] {
+            assert!(
+                target_audit
+                    .skip_reasons
+                    .iter()
+                    .any(|reason| reason.contains(protected_path)),
+                "missing {protected_path}: {:?}",
+                target_audit.skip_reasons
+            );
+        }
+
+        let selection = flow.select_audited_directory("target");
+        assert!(matches!(
+            selection,
+            Err(DesktopSpaceError::Blocked {
+                reason: SpaceBlockReason::Protected,
+                ..
+            })
+        ));
+        remove_test_workspace(&workspace);
+
+        // (b) Clean target/debug preview; a post-preview work product blocks confirmation.
+        let workspace = unique_test_workspace("desktop-clean");
+        let root = workspace.join("root");
+        let quarantine = workspace.join("quarantine");
+        std::fs::create_dir_all(&root).expect("create root");
+        for index in 0..16 {
+            write_sized_test_file(&root, &format!("target/debug/{index:04}.o"), 1024);
+        }
+
+        let config = DesktopSpaceConfig::new(root.clone(), quarantine.clone(), 1_700_000_000);
+        let mut flow = DesktopSpaceFlow::open(config).expect("open desktop space flow");
+        flow.analyze(None).expect("analyze clean workspace");
+        flow.select_audited_directory("target/debug")
+            .expect("select clean audited directory");
+        let prepared = flow.prepare_quarantine().expect("prepare quarantine");
+
+        write_sized_test_file(&root, "target/debug/added_after_preview.rs", 32);
+        let outcome = flow.confirm_quarantine(prepared.manifest_digest.as_str());
+        assert!(matches!(
+            outcome,
+            Err(DesktopSpaceError::Blocked {
+                reason: SpaceBlockReason::Protected,
+                ..
+            })
+        ));
+        assert!(root.join("target/debug/added_after_preview.rs").exists());
+        for index in 0..16 {
+            assert!(
+                root.join(format!("target/debug/{index:04}.o")).exists(),
+                "file {index:04}.o must not be moved on blocked confirmation"
+            );
+        }
+        assert_eq!(
+            count_test_files(&root.join("target/debug")),
+            17,
+            "zero files must be moved to quarantine on blocked confirmation"
+        );
+        assert!(
+            !quarantine.exists(),
+            "quarantine must not be created on blocked confirmation"
+        );
+
+        remove_test_workspace(&workspace);
+    }
+
+    fn wg_unique_temp_base() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dewg{}-{}", std::process::id(), sequence));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create unique temp dir");
+        dir
+    }
+
+    #[test]
+    fn organizer_protects_mov_identically_to_mp4_and_png() {
+        for rel_path in [
+            "media/large.mov",
+            "scene.mov",
+            "exports/anim.mov",
+            "movie.mp4",
+            "renders/hero.png",
+        ] {
+            assert!(
+                is_organizer_protected_work_product(rel_path),
+                "{rel_path} must be protected"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_rejects_outside_workspace_and_parent_traversal_without_leaking_host_path() {
+        let base = wg_unique_temp_base();
+        let workspace = base.join("ws");
+        let outside_name = "de_outside_marker_dir";
+        let outside = base.join(outside_name);
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(outside.join("data.bin"), b"outside marker content")
+            .expect("write outside file");
+
+        let keep_rules = KeepRuleSet::default();
+
+        let absolute_audit = audit_candidate_directory_cleanup(&workspace, &outside, &keep_rules);
+        assert!(!absolute_audit.safe_to_auto_delete);
+        assert!(absolute_audit.locked_mixed_directory);
+        assert!(!absolute_audit.traversal_complete);
+        assert!(!absolute_audit.preselected);
+        assert!(!absolute_audit.candidate_rel_path.contains(outside_name));
+        assert!(absolute_audit
+            .skip_reasons
+            .iter()
+            .all(|reason| !reason.contains(outside_name)));
+        assert!(absolute_audit
+            .skip_reasons
+            .iter()
+            .all(|reason| !reason.contains(&base.to_string_lossy().replace('\\', "/"))));
+
+        let relative_candidate = std::path::Path::new("../de_outside_marker_dir");
+        let relative_audit =
+            audit_candidate_directory_cleanup(&workspace, relative_candidate, &keep_rules);
+        assert!(!relative_audit.safe_to_auto_delete);
+        assert!(relative_audit.locked_mixed_directory);
+        assert!(!relative_audit.traversal_complete);
+        assert!(!relative_audit.preselected);
+        assert!(!relative_audit.candidate_rel_path.contains(outside_name));
+        assert!(relative_audit
+            .skip_reasons
+            .iter()
+            .all(|reason| !reason.contains(outside_name)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_records_depth_limit_exceeded_as_incomplete_and_locked() {
+        let base = wg_unique_temp_base();
+        let workspace = base.join("ws");
+        let mut deep = workspace.join("target");
+        std::fs::create_dir_all(&deep).expect("create target");
+        for _ in 0..66 {
+            deep.push("a");
+        }
+        std::fs::create_dir_all(&deep).expect("create deep tree");
+        std::fs::write(deep.join("leaf.bin"), b"leaf").expect("write leaf");
+
+        let audit = audit_candidate_directory_cleanup(
+            &workspace,
+            std::path::Path::new("target"),
+            &KeepRuleSet::default(),
+        );
+        assert!(!audit.traversal_complete);
+        assert!(!audit.safe_to_auto_delete);
+        assert!(audit.locked_mixed_directory);
+        assert!(!audit.preselected);
+        assert!(audit
+            .skip_reasons
+            .iter()
+            .any(|reason| reason.starts_with("scan depth limit exceeded:")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_allocated_bytes_verified_matches_build_capability() {
+        let base = wg_unique_temp_base();
+        let workspace = base.join("ws");
+        let cache_dir = workspace.join("target").join("debug");
+        std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+        std::fs::write(cache_dir.join("artifact.o"), vec![0u8; 64 * 1024])
+            .expect("write artifact");
+
+        let audit = audit_candidate_directory_cleanup(
+            &workspace,
+            std::path::Path::new("target/debug"),
+            &KeepRuleSet::default(),
+        );
+
+        #[cfg(any(feature = "directory", unix))]
+        {
+            assert!(audit.allocated_bytes_verified);
+            assert!(audit.total_allocated_bytes > 0);
+        }
+        #[cfg(all(not(feature = "directory"), not(unix)))]
+        {
+            assert!(!audit.allocated_bytes_verified);
+            assert_eq!(audit.total_allocated_bytes, 0);
+            assert!(audit.total_logical_bytes > 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
