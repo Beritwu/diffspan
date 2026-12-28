@@ -993,10 +993,10 @@ fn discover_linux(layout: &PlatformLayout, builder: &mut InventoryBuilder) {
                         }
                     }
                 }
-                Some(FsKind::Dir) => {
-                    if !is_application_dir && (is_app_container || !name.starts_with('.')) {
-                        builder.add_name(&name);
-                    }
+                Some(FsKind::Dir)
+                    if !is_application_dir && (is_app_container || !name.starts_with('.')) =>
+                {
+                    builder.add_name(&name);
                 }
                 _ => {}
             }
@@ -1324,7 +1324,7 @@ fn root_mappings(layout: &PlatformLayout) -> Vec<(String, &'static str)> {
     }
     add(&layout.home_dir, "home");
     add(&layout.container_root, "sandbox");
-    mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    mappings.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     mappings
 }
 
@@ -2211,7 +2211,7 @@ fn enumerate_targets(
     }
 
     let mut targets: Vec<ScanTarget> = map.into_values().collect();
-    targets.sort_by(|a, b| path_key(&a.path, platform).cmp(&path_key(&b.path, platform)));
+    targets.sort_by_key(|a| path_key(&a.path, platform));
     targets
 }
 fn classify_extra_path(path: &Path, layout: &PlatformLayout) -> Result<ScanTarget, &'static str> {
@@ -3402,7 +3402,7 @@ fn sanitize_session_error(
     push_path(&std::env::temp_dir(), "<TEMP>");
     push_path(&home_from_env(), "<HOME>");
 
-    replacements.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    replacements.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     for (needle, placeholder) in &replacements {
         if !needle.is_empty() {
             text = replace_ascii_case_insensitive(&text, needle, placeholder);
@@ -4789,7 +4789,7 @@ mod tests {
                 .arg(link)
                 .arg(target)
                 .status();
-            return status.map(|s| s.success()).unwrap_or(false);
+            status.map(|s| s.success()).unwrap_or(false)
         }
         #[cfg(unix)]
         {

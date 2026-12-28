@@ -535,7 +535,7 @@ pub fn probe_link_count(path: &Path) -> Option<u64> {
         let file = open_windows_file_for_identity(path)?;
         winapi_util::file::information(&file)
             .ok()
-            .map(|info| u64::from(info.number_of_links()))
+            .map(|info| info.number_of_links())
     }
 
     #[cfg(unix)]
