@@ -126,6 +126,9 @@ pub mod sheet_projection_text;
 pub mod sheet_projection_types;
 #[cfg(feature = "legacy-enterprise")]
 pub mod stale_recheck;
+/// Read-only storage scan and cleanup preview facade.
+#[cfg(feature = "directory")]
+pub mod storage_scan;
 #[cfg(feature = "multi-device-sync")]
 pub mod sync_conflict_soak;
 #[cfg(feature = "multi-device-sync")]

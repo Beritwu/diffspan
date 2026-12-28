@@ -1195,7 +1195,7 @@ pub fn canvas_tool_definitions() -> Vec<Value> {
     serde_json::json!([
         {
             "name": "diffspan_canvas_render",
-            "description": "Render sanitized visual review blocks into a co-create canvas session's scene.json (<= 64 blocks, <= 2 MiB). Omit session_id to auto-resolve the deterministic project-bound session for project_root or the primary allowed root. Never modifies workspace source files or self-approves changes.",
+            "description": "Call after diff/investigation/draft evidence is ready when you need a visual co-review canvas: render sanitized review blocks into a co-create canvas session's scene.json (<= 64 blocks, <= 2 MiB). Omit session_id to auto-resolve the deterministic project-bound session for project_root or the primary allowed root. Never modifies workspace source files or self-approves changes.",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -1236,7 +1236,7 @@ pub fn canvas_tool_definitions() -> Vec<Value> {
         },
         {
             "name": "diffspan_canvas_read_annotations",
-            "description": "Non-blocking read of human-committed canvas annotations strictly after since_seq. Omit session_id to auto-resolve the deterministic project-bound session for project_root or the primary allowed root. Immediately returns status=awaiting_human_commit when no new human commit exists; never leaks uncommitted drafts.",
+            "description": "Call to read human-committed annotations from a co-review canvas previously populated with diffspan_canvas_render: non-blocking read of committed annotations strictly after since_seq. Omit session_id to auto-resolve the deterministic project-bound session for project_root or the primary allowed root. Immediately returns status=awaiting_human_commit when no new human commit exists; never leaks uncommitted drafts.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,

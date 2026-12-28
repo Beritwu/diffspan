@@ -145,16 +145,24 @@ pub const STDIO_TOOL_NAMES: [&str; 11] = [
     "impact_trace",
 ];
 
-/// The three high-leverage intent tools added by Stage 2 Items 14–16.
-pub const HIGH_LEVERAGE_TOOL_NAMES: [&str; 3] =
-    ["diffspan_diff", "diffspan_investigate", "diffspan_drafts"];
-
-/// The five default `3+2` tools: the three high-leverage intent tools plus
-/// the two co-create visual canvas tools.
-pub const HIGH_LEVERAGE_5_TOOL_NAMES: [&str; 5] = [
+/// The high-leverage intent, verification, and read-only storage/cleanup
+/// preview tools added by Stage 2 Items 14–16 and the storage/cleanup pass.
+pub const HIGH_LEVERAGE_TOOL_NAMES: [&str; 5] = [
     "diffspan_diff",
     "diffspan_investigate",
     "diffspan_drafts",
+    "diffspan_storage",
+    "diffspan_cleanup",
+];
+
+/// The seven default `5+2` tools: the five high-leverage intent/storage tools
+/// plus the two co-create visual canvas tools.
+pub const HIGH_LEVERAGE_5_TOOL_NAMES: [&str; 7] = [
+    "diffspan_diff",
+    "diffspan_investigate",
+    "diffspan_drafts",
+    "diffspan_storage",
+    "diffspan_cleanup",
     "diffspan_canvas_render",
     "diffspan_canvas_read_annotations",
 ];
@@ -162,16 +170,19 @@ pub const HIGH_LEVERAGE_5_TOOL_NAMES: [&str; 5] = [
 /// Tool advertisement profile of a [`StdioToolServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolProfile {
-    /// Advertise only the three ultra-compact high-leverage intent tools.
+    /// Advertise only the high-leverage intent, verification, and read-only
+    /// storage/cleanup tools (profile name `high-leverage`).
     HighLeverage3,
-    /// Advertise the three high-leverage intent tools plus the two co-create
-    /// visual canvas tools (`3+2`).
+    /// Advertise the five high-leverage tools plus the two co-create visual
+    /// canvas tools (profile name `high-leverage-5`).
     HighLeverage5,
     /// Advertise and allow only the 11 historical stdio tools.
     Legacy11,
-    /// Advertise and allow the 11 legacy tools plus the 3 high-leverage tools and 2 canvas tools.
+    /// Advertise and allow the 11 legacy tools plus the high-leverage tools and
+    /// 2 canvas tools (profile name `full`).
     FullCompatible14,
-    /// Advertise the 3 high-leverage tools plus the 3 `@ds` gateway tools.
+    /// Advertise the high-leverage tools plus the 3 `@ds` gateway tools and
+    /// the 2 canvas tools (profile name `ds-gateway`).
     DsGateway,
 }
 
@@ -1218,6 +1229,8 @@ impl StdioToolServer {
             "diffspan_diff" => self.run_diffspan_diff(params)?,
             "diffspan_investigate" => self.run_diffspan_investigate(params)?,
             "diffspan_drafts" => self.run_diffspan_drafts(params)?,
+            "diffspan_storage" => self.run_diffspan_storage(params)?,
+            "diffspan_cleanup" => self.run_diffspan_cleanup(params)?,
             _ => return Err((-32601, format!("Method not found: `{name}`"), None)),
         };
         self.sanitize_payload(&mut output.payload);
@@ -3724,6 +3737,186 @@ impl StdioToolServer {
         Ok(HighLeverageOutput { markdown, payload })
     }
 
+    /// `diffspan_storage`: one-call strictly read-only storage scan and
+    /// cleanup preview over an authorized directory root.
+    fn run_diffspan_storage(
+        &mut self,
+        params: &Value,
+    ) -> Result<HighLeverageOutput, (i64, String, Option<Value>)> {
+        self.run_storage_scan_tool(params, false)
+    }
+
+    /// `diffspan_cleanup`: read-only cleanup preview. Non-preview/destructive
+    /// modes are refused before any scan or filesystem action.
+    fn run_diffspan_cleanup(
+        &mut self,
+        params: &Value,
+    ) -> Result<HighLeverageOutput, (i64, String, Option<Value>)> {
+        let mode = match params.get("mode") {
+            None | Some(Value::Null) => "preview",
+            Some(Value::String(text)) if !text.trim().is_empty() => text.trim(),
+            Some(Value::String(_)) => {
+                return Err((
+                    -32602,
+                    "Invalid params: `mode` must not be empty".to_string(),
+                    Some(
+                        json!({"hint": "only read-only preview mode is enabled; no files were modified"}),
+                    ),
+                ));
+            }
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "Invalid params: `mode` must be a string".to_string(),
+                    Some(
+                        json!({"hint": "only read-only preview mode is enabled; no files were modified"}),
+                    ),
+                ));
+            }
+        };
+        if !mode.eq_ignore_ascii_case("preview") {
+            return Err((
+                -32602,
+                format!(
+                    "diffspan_cleanup: only read-only preview mode is enabled; refused mode `{mode}`; no files were modified"
+                ),
+                Some(json!({
+                    "abort_reason": "destructive_mode_refused",
+                    "mode": mode,
+                    "read_only": true,
+                    "preview_only": true,
+                    "no_files_modified": true,
+                    "hint": "call diffspan_cleanup with mode \"preview\" (the default)"
+                })),
+            ));
+        }
+        self.run_storage_scan_tool(params, true)
+    }
+
+    fn run_storage_scan_tool(
+        &mut self,
+        params: &Value,
+        cleanup_preview: bool,
+    ) -> Result<HighLeverageOutput, (i64, String, Option<Value>)> {
+        let tool_name = if cleanup_preview {
+            "diffspan_cleanup"
+        } else {
+            "diffspan_storage"
+        };
+        let raw_path = match params.get("path") {
+            None | Some(Value::Null) => ".".to_string(),
+            Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
+            Some(Value::String(_)) => {
+                return Err((
+                    -32602,
+                    "Invalid params: `path` must not be empty".to_string(),
+                    Some(json!({"hint": "pass a directory path inside allowed_root or omit path"})),
+                ));
+            }
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "Invalid params: `path` must be a string".to_string(),
+                    Some(json!({"hint": "pass a directory path inside allowed_root or omit path"})),
+                ));
+            }
+        };
+        let canon = self.resolve_and_check_path(&raw_path)?;
+        if !canon.is_dir() {
+            return Err((
+                -32602,
+                format!(
+                    "Invalid params: {tool_name} path must be a directory inside allowed_root: {}",
+                    canon.display()
+                ),
+                None,
+            ));
+        }
+        let owning = self.owning_canon_root(&canon);
+        refuse_if_sensitive_path(owning, &canon)?;
+        let include_residuals = parse_bool_param(params, "include_residuals", false)?;
+        let include_agent_dirs = parse_bool_param(params, "include_agent_dirs", true)?;
+        let include_worktrees = parse_bool_param(params, "include_worktrees", true)?;
+        let redact_paths = parse_bool_param(params, "redact_paths", false)?;
+
+        #[cfg(feature = "directory")]
+        {
+            let mut config = diff_sdk::storage_scan::StorageScanConfig::new(canon.clone());
+            config.include_residuals = include_residuals;
+            config.include_agent_dirs = include_agent_dirs;
+            config.include_worktrees = include_worktrees;
+            config.redact_paths = redact_paths;
+            let report = diff_sdk::storage_scan::scan_storage(&config).map_err(|error| {
+                (
+                    -32603,
+                    format!("{tool_name}: {error}; no files were modified"),
+                    Some(json!({
+                        "read_only": true,
+                        "no_files_modified": true,
+                        "abort_reason": "storage_scan_failed",
+                    })),
+                )
+            })?;
+            let mut payload = serde_json::to_value(&report).map_err(|error| {
+                (
+                    -32603,
+                    format!("{tool_name}: failed to serialize report: {error}"),
+                    None,
+                )
+            })?;
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("read_only".to_string(), json!(true));
+                object.insert("preview_only".to_string(), json!(true));
+                object.insert("no_files_modified".to_string(), json!(true));
+                if cleanup_preview {
+                    object.insert("mode".to_string(), json!("preview"));
+                }
+            }
+            let markdown = render_storage_scan_markdown(&payload, cleanup_preview);
+            let scanned_files = ["clearable", "keep", "history", "work", "unknown"]
+                .iter()
+                .map(|bucket| payload["buckets"][bucket]["count"].as_u64().unwrap_or(0))
+                .sum::<u64>() as usize;
+            self.last_metrics = ToolCallMetrics {
+                returned_fragments: payload
+                    .get("agent_findings")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+                body_output_bytes: markdown.len(),
+                scanned_files,
+                coverage_partial: !payload["duplicate_summary"]["complete"]
+                    .as_bool()
+                    .unwrap_or(false),
+                ..ToolCallMetrics::default()
+            };
+            Ok(HighLeverageOutput { markdown, payload })
+        }
+
+        #[cfg(not(feature = "directory"))]
+        {
+            let _ = (
+                include_residuals,
+                include_agent_dirs,
+                include_worktrees,
+                redact_paths,
+                canon,
+            );
+            Err((
+                -32603,
+                format!(
+                    "{tool_name} requires the `directory` feature in this build; no files were modified. Rebuild diff-mcp/diff-cli with the default `directory` feature enabled."
+                ),
+                Some(json!({
+                    "abort_reason": "feature_required",
+                    "required_feature": "directory",
+                    "read_only": true,
+                    "preview_only": true,
+                    "no_files_modified": true,
+                })),
+            ))
+        }
+    }
+
     /// Find the `(raw_root, canon_root)` pair containing `canonical`.
     fn matching_root(&self, canonical: &Path) -> Option<(&Path, &Path)> {
         self.allowed_roots
@@ -5063,7 +5256,31 @@ fn high_leverage_structured_content(method_or_name: &str, args: &Value, payload:
     if is_high_leverage_tool(method_or_name)
         && !parse_output_format(args.get("format")).unwrap_or(false)
     {
-        crate::lean_render::build_lean_structured_summary(&payload)
+        let mut summary = crate::lean_render::build_lean_structured_summary(&payload);
+        if matches!(method_or_name, "diffspan_storage" | "diffspan_cleanup") {
+            let storage_keys = [
+                "root",
+                "redact_paths",
+                "total_scanned_bytes",
+                "estimated_reclaimable_bytes",
+                "buckets",
+                "concise_next_step",
+                "duplicate_summary",
+                "worktrees",
+                "residual_preview",
+                "mode",
+                "preview_only",
+                "no_files_modified",
+            ];
+            if let (Some(target), Some(source)) = (summary.as_object_mut(), payload.as_object()) {
+                for key in storage_keys {
+                    if let Some(value) = source.get(key) {
+                        target.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+        }
+        summary
     } else {
         payload
     }
@@ -5257,12 +5474,13 @@ fn format_coverage_notes_lines(format_coverage: &BTreeMap<String, Value>) -> Str
     out
 }
 
-/// Compact MCP tool schemas for the three high-leverage intent tools.
+/// Compact MCP tool schemas for the high-leverage intent, verification, and
+/// read-only storage/cleanup preview tools.
 fn high_leverage_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "diffspan_diff",
-            "description": "High-leverage read-only comparison for cases that would otherwise need scripting: no-openpyxl multi-sheet .xlsx diffs with a per-sheet overview and stratified cell order, keyed CSV reconciliation (pass key and optional tolerance), directory/archive comparison, and automatic format detection. Pass left and right as exact relative paths with file extensions inside allowed_root. Default output is lean Markdown (CSV row keys render as `row=<row_key>`) with a compact metadata-only structuredContent; pass format \"json\" for the full structured result. Small single-file reads do not need MCP.",
+            "description": "Call FIRST before writing ad-hoc scripts to compare Excel workbooks (cell-level), CSV tables (row-level), PDFs (page-level), Office/Word docs, JSON/config, or text files. Strictly read-only byte/structured verification with automatic format detection; reports where coverage is partial instead of guessing equality. Pass left and right as exact relative paths with file extensions inside allowed_root. Default output is lean Markdown with a compact structuredContent; pass format \"json\" for the full structured result.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -5314,7 +5532,7 @@ fn high_leverage_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "diffspan_investigate",
-            "description": "High-leverage bounded cross-file stale-reference search inside allowed_root: locate where a symbol, phrase, or change description still appears after an edit or removal, and return lean path:line excerpts with match-centered windows under budget_bytes. Default output is lean Markdown with a compact metadata-only structuredContent; pass format \"json\" for the full hits array. Small single-file reads do not need MCP.",
+            "description": "Call FIRST when searching a workspace for stale values, missed edits, or exact line-anchored evidence across files instead of ad-hoc grep/find shell scripts. Strictly read-only bounded cross-file search inside allowed_root that returns path:line excerpts with match-centered windows under budget_bytes and honestly reports partial coverage. Default output is lean Markdown with a compact structuredContent; pass format \"json\" for the full hits array.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -5345,7 +5563,7 @@ fn high_leverage_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "diffspan_drafts",
-            "description": "High-leverage multi-draft unique-paragraph and removal-safety check in one read-only round over draft files or a controlled directory inside allowed_root (directory expansion is bounded and skips symlinks, cloud placeholders, and sensitive files). Reports grouped duplicates, unique content locations, and blocked removals. Default output is lean Markdown with a compact metadata-only structuredContent; pass format \"json\" for full group and removal reports. Small single-file reads do not need MCP.",
+            "description": "Call FIRST before deleting or merging competing draft/version files: proves what is unique to each draft and blocks content-losing deletions. Strictly read-only multi-draft unique-paragraph and removal-safety check in one round over draft files or a controlled directory inside allowed_root (directory expansion is bounded and skips symlinks, cloud placeholders, and sensitive files). Reports grouped duplicates, unique content locations, and blocked removals. Default output is lean Markdown with a compact structuredContent; pass format \"json\" for full group and removal reports.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -5370,7 +5588,223 @@ fn high_leverage_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "diffspan_storage",
+            "description": "Call FIRST before running du/find to inspect disk usage, C-drive/user-dir space, ~/.codex/~/.claude/agent caches, or linked git worktrees. Strictly read-only one-call storage scan that returns grouped bucket counts and bytes (clearable, keep/protected, history, work, unknown/needs_review), estimated_reclaimable_bytes, linked git worktree safety states, optional app residual preview, and a concise_next_step. Never deletes, quarantines, or mutates files. Default output is compact Markdown with structured conclusions; pass format \"json\" for the full report.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional directory path inside allowed_root to scan; defaults to the primary allowed root when omitted. Relative paths resolve inside an authorized root."
+                    },
+                    "include_residuals": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include the optional read-only app residual preview scoped to the scanned root."
+                    },
+                    "include_agent_dirs": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include recognized agent directory and cache findings such as .codex, .claude, and .npm caches."
+                    },
+                    "include_worktrees": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include linked Git worktree safety findings (read-only; excludes .git internals)."
+                    },
+                    "redact_paths": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Redact host paths in the report while keeping relative findings readable."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "json"],
+                        "description": "Output format: \"markdown\" (default) returns a compact conclusion with structured buckets/worktrees; \"json\" returns the full structured report."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "diffspan_cleanup",
+            "description": "Call FIRST before deleting or cleaning any build directory (node_modules, target, .cache, .venv), agent cache, duplicate files, worktree, or app residuals. Strictly read-only preview (mode \"preview\", the default); never deletes files; protects auth/config/work-products and excludes .git/ internals. Any non-preview or destructive mode is refused with a clear error and no files are modified. Returns the same grouped buckets (clearable, keep/protected, history, work, unknown/needs_review), estimated_reclaimable_bytes, linked worktree safety states, optional residual preview, and concise_next_step as diffspan_storage.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["preview"],
+                        "default": "preview",
+                        "description": "Cleanup mode. Only \"preview\" (read-only) is enabled; any other mode is refused without modifying files."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional directory path inside allowed_root to preview; defaults to the primary allowed root when omitted."
+                    },
+                    "include_residuals": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include the optional read-only app residual preview scoped to the scanned root."
+                    },
+                    "include_agent_dirs": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include recognized agent directory and cache findings such as .codex, .claude, and .npm caches."
+                    },
+                    "include_worktrees": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include linked Git worktree safety findings (read-only; excludes .git internals)."
+                    },
+                    "redact_paths": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Redact host paths in the report while keeping relative findings readable."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "json"],
+                        "description": "Output format: \"markdown\" (default) returns a compact read-only preview; \"json\" returns the full structured preview report."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
+}
+
+/// Parse an optional boolean tool argument with a default.
+fn parse_bool_param(
+    params: &Value,
+    key: &str,
+    default: bool,
+) -> Result<bool, (i64, String, Option<Value>)> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err((
+            -32602,
+            format!("Invalid params: `{key}` must be a boolean"),
+            None,
+        )),
+    }
+}
+
+/// Render a compact Markdown storage/cleanup conclusion from the report payload.
+#[cfg(feature = "directory")]
+fn render_storage_scan_markdown(payload: &Value, cleanup_preview: bool) -> String {
+    let title = if cleanup_preview {
+        "diffspan_cleanup"
+    } else {
+        "diffspan_storage"
+    };
+    let mut out = format!("== {title}: read-only preview, no files modified ==\n");
+    out.push_str(&format!(
+        "root: {}\n",
+        payload["root"].as_str().unwrap_or("<unknown>")
+    ));
+    out.push_str(&format!(
+        "total_scanned_bytes: {}\n",
+        payload["total_scanned_bytes"].as_u64().unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "estimated_reclaimable_bytes: {}\n",
+        payload["estimated_reclaimable_bytes"].as_u64().unwrap_or(0)
+    ));
+    out.push_str("buckets:\n");
+    for (key, label) in [
+        ("clearable", "clearable"),
+        ("keep", "keep/protected"),
+        ("history", "history"),
+        ("work", "work"),
+        ("unknown", "unknown/needs_review"),
+    ] {
+        let bytes = payload["buckets"][key]["bytes"].as_u64().unwrap_or(0);
+        let count = payload["buckets"][key]["count"].as_u64().unwrap_or(0);
+        out.push_str(&format!("- {label}: {bytes} bytes ({count} files)\n"));
+    }
+    if let Some(worktrees) = payload.get("worktrees").and_then(Value::as_array) {
+        if worktrees.is_empty() {
+            out.push_str("git worktrees: none detected\n");
+        } else {
+            out.push_str("git worktrees:\n");
+            for worktree in worktrees {
+                out.push_str(&format!(
+                    "- {} [{}] branch={} size_bytes={} safe_to_remove={} dirty={} uncommitted={} unpushed={} merged={} - {}\n",
+                    worktree["path"].as_str().unwrap_or(""),
+                    if worktree["is_main"].as_bool().unwrap_or(false) {
+                        "main"
+                    } else {
+                        "linked"
+                    },
+                    worktree["branch"].as_str().unwrap_or("unknown"),
+                    worktree["size_bytes"].as_u64().unwrap_or(0),
+                    worktree["safe_to_remove"].as_bool().unwrap_or(false),
+                    worktree["dirty"].as_bool().unwrap_or(false),
+                    worktree["uncommitted_count"].as_u64().unwrap_or(0),
+                    worktree["unpushed_commits"].as_u64().unwrap_or(0),
+                    worktree["merged"].as_bool().unwrap_or(false),
+                    worktree["reason"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "duplicates: groups={} candidates={} reclaimable_bytes={} complete={}\n",
+        payload["duplicate_summary"]["group_count"]
+            .as_u64()
+            .unwrap_or(0),
+        payload["duplicate_summary"]["candidate_file_count"]
+            .as_u64()
+            .unwrap_or(0),
+        payload["duplicate_summary"]["reclaimable_bytes"]
+            .as_u64()
+            .unwrap_or(0),
+        payload["duplicate_summary"]["complete"]
+            .as_bool()
+            .unwrap_or(false),
+    ));
+    if let Some(residual) = payload.get("residual_preview").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "residual_preview: platform={} candidates={} safe_cache_bytes={} orphan_residual_bytes={} protected_or_active={} host_paths_redacted={}\n",
+            residual["platform"].as_str().unwrap_or("unknown"),
+            residual["candidate_count"].as_u64().unwrap_or(0),
+            residual["safe_cache_bytes"].as_u64().unwrap_or(0),
+            residual["orphan_residual_bytes"].as_u64().unwrap_or(0),
+            residual["protected_or_active_count"].as_u64().unwrap_or(0),
+            residual["host_paths_redacted"].as_bool().unwrap_or(false),
+        ));
+        if let Some(candidates) = residual.get("candidates").and_then(Value::as_array) {
+            for candidate in candidates {
+                out.push_str(&format!(
+                    "- {} [{}] bytes={} preselected={}\n",
+                    candidate["display_path"].as_str().unwrap_or(""),
+                    candidate["risk_tier"].as_str().unwrap_or("unknown"),
+                    candidate["bytes"].as_u64().unwrap_or(0),
+                    candidate["preselected"].as_bool().unwrap_or(false),
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "concise_next_step: {}\n",
+        payload["concise_next_step"].as_str().unwrap_or("")
+    ));
+    out.trim_end().to_string()
 }
 
 /// Parse the optional `format` argument: `false` for Markdown (default),

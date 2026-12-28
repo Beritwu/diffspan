@@ -13,7 +13,7 @@ only through explicit, journaled operations.
 | `diff-formats` | Structural parsers for JSON, JSONL, XML, XLSX/XLSM, HTML tables, DOCX/PPTX/PDF/legacy DOC, archives, images, media, SQLite, Parquet, source syntax, and optional local OCR (`DIFFSPAN_OCR_MODEL_DIR`). |
 | `diff-local` | Directory enumeration, pairing, snapshots, watch, history, physical-identity/allocated-size probes, exact duplicate detection, cloud-placeholder guards, and space-timeline accounting. Enabled by the `directory` feature. |
 | `diff-plan` | Three-way merge preview, patch preview, approval binding, preflight, single-file commit, reconcile, and undo. |
-| `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools. |
+| `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools: `legacy` (11 legacy tools), `high-leverage` (`diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup`), `high-leverage-5` (adds both canvas tools), `full` (legacy + high-leverage + canvas), and `ds-gateway` (high-leverage + gateway + canvas). Storage/cleanup tools reuse `diff_sdk::storage_scan` under the `directory` feature and fail closed with a structured error otherwise. |
 
 Safety properties that belong to this layer:
 
@@ -33,6 +33,7 @@ These modules live mainly in `diff-sdk` and are consumed by `diff-cli` /
 | `ai_draft_groups`, `multi_draft_composer` | Content-addressed draft grouping, unique-paragraph protection, and `SubstantiveRewrite` confirmation before Save-As. |
 | `desktop_organizer_flows`, `git_style_organizer` | Offline space cleanup and Git-style draft folding with quarantine/archive and undo. Code-repository roots are exempted from rewrite. |
 | `work_product_guard`, `app_residual` | Work-product auto-protection (models, experiment outputs, design/CAD/source assets, generated media), audited directory cleanup/re-verification, and read-only cross-platform residual app-cache scanning with host-path redaction. |
+| `storage_scan` | Read-only embeddable storage scan and cleanup preview facade (`StorageScanConfig`, `scan_storage_readonly` / `scan_storage`, `StorageScanReport`) composing space, duplicate, work-product, agent-dir, worktree, and optional app residual scanners. Exposed through `diffspan storage`, `diffspan clean --preview`, and the MCP `diffspan_storage` / `diffspan_cleanup` tools. Requires the `directory` feature. |
 | `cleanup_quarantine`, `workbench_hub` | Preflighted sandbox quarantine, tree-manifest and revision-verified restore (including alternate paths), digest-confirmed purge, and the idempotent long-term savings ledger with hardlink-aware release metrics. |
 | `desktop_workbench_readonly`, `host_workspace_pilot`, `stale_recheck` | Desktop comparison shell and host workspace pilot. Gated by `legacy-enterprise`. |
 | `secret_vault`, `dsvault_container`, `vault_cli` | Local encrypted vault and `.dsvault` edit sessions. |
@@ -47,7 +48,11 @@ Workflow safety properties:
 `diff-cli` ships two binaries:
 
 - `diff-cli` — JSON/JSONL protocol (`compare`, `batch`, `jsonl`, `session`, `facts`, `vault`, …).
-- `diffspan` — positional compare, `diffspan mcp`, and vault/open/run.
+- `diffspan` — positional compare, `diffspan mcp` (profile names `legacy`, `high-leverage`, `high-leverage-5`, `full`, `ds-gateway`), read-only `diffspan storage`, read-only `diffspan clean --preview`, and vault/open/run.
+
+Agent companion skills, client setup snippets, and the pre-delete guard hook
+template live under `skills/` (`diffspan-storage-cleanup`, `diffspan-verify`,
+`hooks/pre-delete-guard.sh`).
 
 `diff-plan-cli` is a JSON dispatcher for plan operations (`merge_preview`, `patch_preview`, `plan_approval`, `preflight`, `commit`, `reconcile`, `undo`).
 

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use diff_mcp::stdio_tools::{StdioToolServer, MCP_PROTOCOL_VERSION};
+use diff_mcp::stdio_tools::{StdioToolServer, HIGH_LEVERAGE_TOOL_NAMES, MCP_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
@@ -163,7 +163,7 @@ fn replay_4_drafts_dir_expansion_missing_ext_candidates_and_no_structured_bloat(
 
     let list = send(&mut server, 2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 3, "{list}");
+    assert_eq!(tools.len(), HIGH_LEVERAGE_TOOL_NAMES.len(), "{list}");
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
         let description = tool["description"].as_str().unwrap_or("");

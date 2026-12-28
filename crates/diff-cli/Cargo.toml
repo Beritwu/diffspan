@@ -108,6 +108,11 @@ path = "tests/tabular_stream_data_wire.rs"
 name = "workbook_image_wire"
 path = "tests/workbook_image_wire.rs"
 
+[[test]]
+name = "storage_cli"
+path = "tests/storage_cli.rs"
+required-features = ["directory"]
+
 [[example]]
 name = "wire_evidence"
 path = "examples/wire_evidence.rs"

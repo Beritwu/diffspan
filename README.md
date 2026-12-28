@@ -86,18 +86,41 @@ with `--features cli-legacy`.
 
 The server speaks MCP over stdio and confines paths to `--root` (repeatable).
 Optional flags: `--state-dir`, `--max-response-bytes`, `--sensitive-col` /
-`--redact-column`, `--tool-profile`.
+`--redact-column`, `--tool-profile` (also accepted as `--profile`).
 
 | `--tool-profile` | Tools |
 | --- | --- |
 | `legacy` (default without `--state-dir`) | `compare_files`, `compare_csv`, `compare_directories`, `capabilities`, `next_page`, `cancel`, `release`, `context_pack`, `context_pack_continue`, `search_candidates`, `impact_trace` |
-| `high-leverage` | `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts` |
-| `high-leverage-5` (default with `--state-dir`) | the three high-leverage tools plus `diffspan_canvas_render`, `diffspan_canvas_read_annotations` |
-| `full` | legacy tools plus high-leverage and canvas tools |
-| `ds-gateway` | high-leverage tools plus `ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks`, and the canvas tools |
+| `high-leverage` | `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup` |
+| `high-leverage-5` (default with `--state-dir`) | the five high-leverage tools plus `diffspan_canvas_render`, `diffspan_canvas_read_annotations` |
+| `full` | all 11 legacy tools plus the five high-leverage tools and both canvas tools |
+| `ds-gateway` | the five high-leverage tools plus `ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks`, and both canvas tools |
 
 Unknown tool names are rejected. Write tools exist only on the `ds-gateway`
 profile and still require the gateway's approval path.
+
+`diffspan_storage` and `diffspan_cleanup` are strictly **read-only previews**
+inside the authorized roots. They return one-call compact conclusions with
+grouped bucket counts/bytes (`clearable`, `keep`/protected, `history`, `work`,
+`unknown`/needs_review), `estimated_reclaimable_bytes`, linked git worktree
+safety states, optional app residual preview, and a `concise_next_step`.
+`diffspan_cleanup` defaults to `mode: "preview"` and refuses any non-preview or
+destructive mode without modifying files. The same facade is available from the
+CLI and SDK:
+
+```sh
+./target/debug/diffspan storage . --agent-dirs --worktrees --residuals --json
+./target/debug/diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+```
+
+`diffspan clean` without `--preview` is refused. In Rust, embedders can call
+`diff_sdk::storage_scan::scan_storage_readonly` (or its `scan_storage` alias)
+with `StorageScanConfig`; it is available when the `directory` feature is
+enabled. Both CLI and MCP return a clean structured error when the `directory`
+feature is missing.
+
+Companion agent skills, copy-paste MCP/CLI configs, and a pre-delete hook
+template live in [`skills/`](skills/README.md) (Claude Code, Codex, Cursor, Pi).
 
 ## Supported formats and safety guarantees
 
@@ -127,6 +150,7 @@ Safety rules that callers can rely on:
 - Work-product guards protect model/checkpoint weights, experiment outputs, design/CAD/source assets, and generated media before cache rules; candidate cache directories are audited and re-verified before cleanup.
 - Exact duplicate detection prefers content revisions and physical file identity, accounting hardlinked aliases once.
 - The residual app-cache scanner covers Windows, macOS, and Linux app-cache conventions read-only, redacts all host paths, and never preselects active app data or protected system/personal directories.
+- Storage scan and cleanup preview classify paths without opening credentials/auth/config files, exclude `.git/` internals from duplicate scanning, and never delete, quarantine, or mutate user files.
 - Quarantine verifies file revisions and directory tree manifests on restore (including alternate destinations). Permanent purge requires a digest-bound confirmation token and records logical bytes, hardlink-aware allocated bytes, and observed volume free-space delta separately in the savings ledger.
 - Git-style organize exempts roots that contain `.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, or a `*.sln` file.
 
@@ -135,8 +159,9 @@ Safety rules that callers can rely on:
 | Layer | Crates / modules |
 | --- | --- |
 | Core engine | `diff-core`, `diff-formats`, `diff-local`, `diff-plan`, `diff-mcp` |
-| Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, `work_product_guard`, `app_residual`, `cleanup_quarantine`, vault/sync helpers, workbench/pilot |
-| Front ends | `diff-cli`, `diffspan`, `diff-plan-cli` |
+| Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, `work_product_guard`, `app_residual`, `storage_scan`, `cleanup_quarantine`, vault/sync helpers, workbench/pilot |
+| Front ends | `diff-cli`, `diffspan` (`mcp`, `storage`, `clean --preview`), `diff-plan-cli` |
+| Agent companions | `skills/` (`diffspan-storage-cleanup`, `diffspan-verify`, pre-delete hook, client setup snippets) |
 
 Details, feature flags, and the write/read split are in [ARCHITECTURE.md](ARCHITECTURE.md).
 Protocol fields are in [docs/usage.md](docs/usage.md) and [docs/protocol.md](docs/protocol.md).

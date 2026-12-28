@@ -1205,6 +1205,13 @@ fn scan_root(root: &Path, quarantine_root: &Path) -> Result<Vec<ScannedFile>, De
         for entry in read {
             let entry =
                 entry.map_err(|error| DesktopSpaceError::Io(format!("read_dir entry: {error}")))?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git")
+            {
+                continue;
+            }
             let path = entry.path();
             if path.starts_with(quarantine_root) {
                 continue;

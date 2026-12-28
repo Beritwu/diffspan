@@ -166,14 +166,16 @@ fn diffspan_mcp_high_leverage_stdio_session_and_telemetry() {
         .collect();
     assert_eq!(
         names.len(),
-        5,
-        "default --state-dir profile must advertise 3+2 tools: {names:?}"
+        7,
+        "default --state-dir profile must advertise 5+2 tools: {names:?}"
     );
     for (name, expected) in names.iter().zip(
         [
             "diffspan_diff",
             "diffspan_investigate",
             "diffspan_drafts",
+            "diffspan_storage",
+            "diffspan_cleanup",
             "diffspan_canvas_render",
             "diffspan_canvas_read_annotations",
         ]
