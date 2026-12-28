@@ -171,3 +171,17 @@ texts and NOTICE attributions from the resolved crate sources, including
 Public Domain SQLite amalgamation bundled by `libsqlite3-sys`. This notice
 summarizes the workspace dependency policy and is not a substitute for the full
 license texts shipped with the crates.
+
+## Cross-platform residual & cache rule references
+
+The cross-platform application residual and safe-cache rule tables in
+`crates/diff-sdk/src/app_residual.rs` adapt declarative directory conventions
+and safety blacklists from the following permissive upstream projects and open
+specifications without adding any new third-party crate dependencies:
+
+| Source | Pinned release / commit | License | Attribution / adapted scope |
+| --- | --- | --- | --- |
+| `BCUninstaller/Bulk-Crap-Uninstaller` | `v6.3` (`30da609384c98ba6e35c6530129541ea4ff3970a`) | `Apache-2.0` (https://www.apache.org/licenses/LICENSE-2.0) | Copyright (c) 2017 Marcin Szeniak (`Licence.txt`). Adapted Windows search-root conventions (`APPDATA`/`LOCALAPPDATA`/`LocalLow`/`ProgramData`), `DirectoryNameBlacklist`, `QuestionableDirectoryNames`, and active-use protection heuristics (no C#/.NET code or registry mutation imported). |
+| `mac-cleanup/mac-cleanup-sh` | `v1.1.9` / `1d2c87d949b92c0c2221c93f1ad14b414c619175` | `MIT` | Copyright (c) 2020 Florian Wartner (`LICENSE`). Adapted read-only macOS app-cache and log path patterns; destructive system-cache/Trash/backup rules excluded. |
+| `mac-cleanup/mac-cleanup-py` | `3.4.0` (`219ab40e95bba5fd0d88ac79623710e50151e031`) | `Apache-2.0` (https://www.apache.org/licenses/LICENSE-2.0) | Adapted read-only macOS app-cache taxonomy (`default_modules.py`); destructive Trash/system/backup actions excluded. |
+| `lunacookies/etcetera` & `dirs/directories-rs` & XDG Base Dir Spec v0.8 | `v0.11.0` (`6afff5c7f2aa28784dc134e28d38a37df9f516c2`) / `6.0.0` (`1f285d9114176e7be8b85b354e3bfde7c3e6356e`) | `MIT OR Apache-2.0` (https://www.apache.org/licenses/LICENSE-2.0) / Open Standard | Path-layout conventions for Windows, macOS, and Linux XDG (`XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`), implemented with pure safe `std::env::var_os` and injectable `PlatformLayout`. |

@@ -46,6 +46,7 @@ pub use diff_plan;
 pub mod abi_core;
 pub mod action_pr_runner;
 pub mod ai_draft_groups;
+pub mod app_residual;
 pub mod bm25_index;
 #[cfg(feature = "cabi")]
 pub mod cabi_exports;
