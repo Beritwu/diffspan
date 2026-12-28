@@ -9,19 +9,29 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#mcp-server">MCP</a> · <a href="ARCHITECTURE.md">Architecture</a>
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="skills/README.md">Skills</a> · <a href="#quick-start">Quick start</a> · <a href="#mcp-server">MCP</a> · <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
-**DiffSpan** is a deterministic Rust diff and verification engine for AI agents
-and real-world documents. It compares bytes and structured content, reports
-where evidence is incomplete, and exposes a native MCP stdio server. Upper
-layers add fail-closed draft review, Office media coverage checks, work-product
-guards, cross-platform residual app-cache scanning, and transactional
-archive/quarantine/undo for cleaning agent work directories.
+**DiffSpan** is a deterministic Rust engine for two high-frequency agent jobs:
 
-Comparison itself is read-only. Writes happen only through explicit journaled
-operations (plan commit/undo, quarantine restore, organizer apply, vault
-sessions). A partial scan is never treated as proof that two inputs are equal.
+- **Read-only storage & cleanup preview** for AI agent workspaces (`.codex`,
+  `.claude`, linked Git worktrees, caches) and cross-platform app residuals,
+  with hard credential protection. CLI: `diffspan storage`,
+  `diffspan clean --preview`. MCP: `diffspan_storage`, `diffspan_cleanup`.
+- **Deterministic structured diff & verification** for real-world files,
+  documents, CSV, XLSX, JSON, and directories. CLI: `diffspan`. MCP:
+  `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`.
+
+It compares bytes and structured content, reports where evidence is
+incomplete, and exposes a native MCP stdio server. Upper layers add fail-closed
+draft review, Office media coverage checks, work-product guards, cross-platform
+residual app-cache scanning, and transactional archive/quarantine/undo for
+cleaning agent work directories.
+
+Comparison and storage/cleanup previews themselves are read-only. Writes
+happen only through explicit journaled operations (plan commit/undo,
+quarantine restore, organizer apply, vault sessions). A partial scan is never
+treated as proof that two inputs are equal.
 
 ### A row moved. Did the value change?
 
@@ -62,6 +72,16 @@ printf 'id,score\n2,11.00\n1,10.04\n' > /tmp/scores-right.csv
 Modes are `quick`, `exact`, and `semantic`. Exit `0` means equivalent, `1`
 means different/partial/failed, `2` means usage error.
 
+### Read-only storage & cleanup preview
+
+```sh
+./target/debug/diffspan storage . --agent-dirs --worktrees --residuals --json
+./target/debug/diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+```
+
+`diffspan clean` without `--preview` is refused and modifies nothing. Both
+commands are strictly read-only previews.
+
 ### JSON protocol (`diff-cli`)
 
 ```sh
@@ -77,6 +97,38 @@ process exit of `0` does not mean every item succeeded.
 
 `diff-cli local-op` is present in help but disabled unless the crate is built
 with `--features cli-legacy`.
+
+## Use with AI Agents (1-line setup)
+
+Copy-paste MCP setup, `SKILL.md` templates, CLI fallbacks, and the pre-delete
+guard hook live in [`skills/README.md`](skills/README.md).
+
+One-line MCP setup for Claude Code, Codex, and Pi (Cursor uses
+`~/.cursor/mcp.json` or a project `.cursor/mcp.json`; see
+[`skills/README.md`](skills/README.md) for the JSON block):
+
+```sh
+# Claude Code
+claude mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+
+# Codex
+codex mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+
+# Pi
+pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+```
+
+- **Skill templates:** [`skills/diffspan-storage-cleanup/SKILL.md`](skills/diffspan-storage-cleanup/SKILL.md)
+  for read-only storage/cleanup previews, and
+  [`skills/diffspan-verify/SKILL.md`](skills/diffspan-verify/SKILL.md) for
+  structured comparisons, stale-value investigation, and draft-safety checks.
+- **Pre-delete hook:** [`skills/hooks/pre-delete-guard.sh`](skills/hooks/pre-delete-guard.sh)
+  blocks risky recursive deletes in Claude Code (`PreToolUse`) or a plain
+  shell until a read-only preview runs; see
+  [`skills/hooks/claude-code-settings.example.json`](skills/hooks/claude-code-settings.example.json).
+- **Embed in Rust:** call `diff_sdk::storage_scan::scan_storage_readonly` (or
+  its `scan_storage` alias) with `StorageScanConfig` in your own product; the
+  module requires the `directory` feature of `diff-sdk`.
 
 ## MCP server
 
