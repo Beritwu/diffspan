@@ -1582,7 +1582,10 @@ mod tests {
         fs::write(root_b.join("beta_note.txt"), b"BetaCanaryUnique772").unwrap();
 
         let mut hub = WorkspaceSearchHub::open(&state_dir).unwrap();
-        hub.register_project("A", "Alpha", &root_a).unwrap();
+        let registered_root_a = hub
+            .register_project("A", "Alpha", &root_a)
+            .unwrap()
+            .root_path;
         hub.register_project("B", "Beta", &root_b).unwrap();
         hub.sync_project("A", FtsSyncMode::IncrementalStamp)
             .unwrap();
@@ -1590,10 +1593,11 @@ mod tests {
             .unwrap();
 
         // Pre-seed the primary db plus a dual-hash `\\?\` candidate db when present,
-        // with sidecars on every seeded db path. Windows temp roots yield a secondary
-        // verbatim candidate; Linux paths typically collapse to one candidate.
-        let primary_a = fts5_db_path_for_root(&state_dir, &root_a);
-        let candidates_a = fts5_candidate_db_paths_for_root(&state_dir, &root_a);
+        // with sidecars on every seeded db path. Build candidates from the registered
+        // (canonical) root so they match what cascade removes; Windows yields a
+        // secondary verbatim candidate, Linux paths typically collapse to one.
+        let primary_a = fts5_db_path_for_root(&state_dir, &registered_root_a);
+        let candidates_a = fts5_candidate_db_paths_for_root(&state_dir, &registered_root_a);
         let twin_a = candidates_a.iter().find(|p| **p != primary_a).cloned();
         #[cfg(windows)]
         assert!(
