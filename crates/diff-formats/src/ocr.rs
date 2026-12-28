@@ -265,10 +265,10 @@ fn is_path_start(text: &str, index: usize) -> bool {
     let rest_bytes = rest.as_bytes();
     if rest_bytes.len() > 2 && rest_bytes[0] == b'\\' && rest_bytes[1] == b'\\' {
         let third = rest_bytes[2];
-        if third != b'\\'
-            && !third.is_ascii_whitespace()
-            && !third.is_ascii_control()
-            && !(third.is_ascii() && is_path_delimiter(third as char))
+        if !(third == b'\\'
+            || third.is_ascii_whitespace()
+            || third.is_ascii_control()
+            || (third.is_ascii() && is_path_delimiter(third as char)))
         {
             return true;
         }

@@ -11,7 +11,7 @@ only through explicit, journaled operations.
 | --- | --- |
 | `diff-core` | Byte, text, and CSV/compound-CSV comparison. Fail-closed verdicts: incomplete coverage stays `unknown`. Text decoding covers UTF-8, UTF-16 with BOM, and GB18030. |
 | `diff-formats` | Structural parsers for JSON, JSONL, XML, XLSX/XLSM, HTML tables, DOCX/PPTX/PDF/legacy DOC, archives, images, media, SQLite, Parquet, source syntax, and optional local OCR (`DIFFSPAN_OCR_MODEL_DIR`). |
-| `diff-local` | Directory enumeration, pairing, snapshots, watch, and history. Enabled by the `directory` feature. |
+| `diff-local` | Directory enumeration, pairing, snapshots, watch, history, physical-identity/allocated-size probes, exact duplicate detection, cloud-placeholder guards, and space-timeline accounting. Enabled by the `directory` feature. |
 | `diff-plan` | Three-way merge preview, patch preview, approval binding, preflight, single-file commit, reconcile, and undo. |
 | `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools. |
 
@@ -32,10 +32,17 @@ These modules live mainly in `diff-sdk` and are consumed by `diff-cli` /
 | --- | --- |
 | `ai_draft_groups`, `multi_draft_composer` | Content-addressed draft grouping, unique-paragraph protection, and `SubstantiveRewrite` confirmation before Save-As. |
 | `desktop_organizer_flows`, `git_style_organizer` | Offline space cleanup and Git-style draft folding with quarantine/archive and undo. Code-repository roots are exempted from rewrite. |
+| `work_product_guard`, `app_residual` | Work-product auto-protection (models, experiment outputs, design/CAD/source assets, generated media), audited directory cleanup/re-verification, and read-only cross-platform residual app-cache scanning with host-path redaction. |
+| `cleanup_quarantine`, `workbench_hub` | Preflighted sandbox quarantine, tree-manifest and revision-verified restore (including alternate paths), digest-confirmed purge, and the idempotent long-term savings ledger with hardlink-aware release metrics. |
 | `desktop_workbench_readonly`, `host_workspace_pilot`, `stale_recheck` | Desktop comparison shell and host workspace pilot. Gated by `legacy-enterprise`. |
 | `secret_vault`, `dsvault_container`, `vault_cli` | Local encrypted vault and `.dsvault` edit sessions. |
 | `sync_endpoint_engine`, `sync_conflict_soak` | Two-device sync engines. Gated by `multi-device-sync`. |
-| `writeback_transaction`, `cleanup_quarantine`, `tree_restore_engine` | Journaled writeback, quarantine, restore, and undo. |
+| `writeback_transaction`, `tree_restore_engine` | Journaled writeback, tree restore, and undo. |
+
+Workflow safety properties:
+
+- Quarantine never follows symlinks/reparse points, journals intent before moving, verifies restore bytes and directory manifests, and requires a digest-bound confirmation token before permanent purge. Release accounting reports logical bytes, hardlink-aware allocated bytes, and volume free-space delta as separate measurements.
+- Work-product protection runs before any cache rule; candidate directory cleanup is audited and re-verified before selection, and residual app-cache scans redact all host paths with fail-closed read-only discovery.
 
 `diff-cli` ships two binaries:
 

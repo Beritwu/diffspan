@@ -2212,6 +2212,8 @@ pub enum SavingsActionKind {
     SupersededCandidate,
     /// A protected or retained item was deliberately kept.
     ProtectedOrRetained,
+    /// Confirmed purge permanently removed quarantined bytes from staging.
+    PurgedFromQuarantine,
 }
 
 /// One entry in the long-term savings ledger.
@@ -2231,6 +2233,10 @@ pub struct SavingsLedgerEntry {
     pub timestamp_unix_ms: u64,
     /// Human-readable note describing the event.
     pub note: String,
+    /// Optional three-metric physical space release accounting recorded for
+    /// confirmed quarantine purges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_release_metrics: Option<diff_local::space_dups::SpaceReleaseMetrics>,
 }
 
 /// Strictly non-overlapping byte totals computed from ledger entries.
@@ -2248,6 +2254,9 @@ pub struct SavingsSummary {
     pub protected_retained_bytes: u64,
     /// Number of ledger entries contributing to this summary.
     pub total_entries: usize,
+    /// Number of confirmed quarantine purge events recorded in the ledger.
+    #[serde(default)]
+    pub purged_events: usize,
     /// Most recent entry timestamp in Unix milliseconds, when any exists.
     pub last_updated_unix_ms: Option<u64>,
 }
@@ -2268,6 +2277,8 @@ impl SavingsSummary {
 pub struct LongTermSavingsLedger {
     #[serde(skip)]
     state_dir: PathBuf,
+    #[serde(skip)]
+    ledger_file_path: Option<PathBuf>,
     #[serde(default)]
     entries: Vec<SavingsLedgerEntry>,
 }
@@ -2291,10 +2302,12 @@ impl LongTermSavingsLedger {
         if path.exists() {
             let mut ledger: Self = read_json_required(&path)?;
             ledger.state_dir = state_dir.to_path_buf();
+            ledger.ledger_file_path = Some(path);
             Ok(ledger)
         } else {
             let ledger = Self {
                 state_dir: state_dir.to_path_buf(),
+                ledger_file_path: Some(path),
                 entries: Vec::new(),
             };
             ledger.save_atomic()?;
@@ -2302,16 +2315,103 @@ impl LongTermSavingsLedger {
         }
     }
 
-    /// Persist the ledger atomically to `<state_dir>/savings_ledger.json`.
+    /// Open the ledger at an explicit file path, creating the parent directory
+    /// and an empty ledger file when it does not exist.
     ///
     /// # Errors
     ///
-    /// Returns an error when `state_dir` is not configured or writing fails.
-    pub fn save_atomic(&self) -> Result<(), String> {
-        if self.state_dir.as_os_str().is_empty() {
-            return Err("savings ledger state_dir is not configured".to_string());
+    /// Returns an error when the parent directory cannot be created, an
+    /// existing file cannot be read or decoded, or the initial write fails.
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "create savings ledger directory {}: {error}",
+                        parent.display()
+                    )
+                })?;
+            }
         }
-        atomic_write_json(&self.state_dir.join(SAVINGS_LEDGER_FILE_NAME), self)
+        let state_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if path.exists() {
+            let mut ledger: Self = read_json_required(path)?;
+            ledger.state_dir = state_dir;
+            ledger.ledger_file_path = Some(path.to_path_buf());
+            Ok(ledger)
+        } else {
+            let ledger = Self {
+                state_dir,
+                ledger_file_path: Some(path.to_path_buf()),
+                entries: Vec::new(),
+            };
+            ledger.save_atomic()?;
+            Ok(ledger)
+        }
+    }
+
+    /// Persist the ledger to an explicit file path atomically, creating the
+    /// parent directory when needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the parent directory cannot be created or writing
+    /// fails.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "create savings ledger directory {}: {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        atomic_write_json(path, self)
+    }
+
+    /// Resolve the path this ledger persists to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when neither an explicit file path nor a non-empty
+    /// `state_dir` is configured.
+    fn target_path(&self) -> Result<PathBuf, String> {
+        if let Some(path) = &self.ledger_file_path {
+            Ok(path.clone())
+        } else if !self.state_dir.as_os_str().is_empty() {
+            Ok(self.state_dir.join(SAVINGS_LEDGER_FILE_NAME))
+        } else {
+            Err("savings ledger path is not configured".to_string())
+        }
+    }
+
+    /// Path this ledger persists to, when configured.
+    #[must_use]
+    pub fn ledger_path(&self) -> Option<PathBuf> {
+        self.target_path().ok()
+    }
+
+    /// Persist the ledger atomically to its configured path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no path is configured, the parent directory
+    /// cannot be created, or writing fails.
+    pub fn save_atomic(&self) -> Result<(), String> {
+        let path = self.target_path()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "create savings ledger directory {}: {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        atomic_write_json(&path, self)
     }
 
     /// Record one ledger entry idempotently by `event_id`.
@@ -2387,6 +2487,7 @@ impl LongTermSavingsLedger {
             bytes,
             timestamp_unix_ms,
             note,
+            space_release_metrics: None,
         })
     }
 
@@ -2417,10 +2518,51 @@ impl LongTermSavingsLedger {
             bytes: outcome.restored_bytes,
             timestamp_unix_ms,
             note,
+            space_release_metrics: None,
         })
     }
 
-    /// Compute strictly non-overlapping totals across the five action kinds.
+    /// Record the savings outcome of one confirmed quarantine purge as
+    /// [`SavingsActionKind::PurgedFromQuarantine`].
+    ///
+    /// The recorded `bytes` value is the allocated space reported as freed by
+    /// the receipt's three-metric accounting, and the full metrics are stored
+    /// in [`SavingsLedgerEntry::space_release_metrics`] so later summary
+    /// calculations can distinguish logical deletion from physical release.
+    /// Returns `Ok(false)` when `event_id` was already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Propagates persistence errors from [`Self::record_entry`].
+    pub fn record_purge_receipt(
+        &mut self,
+        event_id: &str,
+        project_id: &str,
+        rel_path: &str,
+        receipt: &crate::cleanup_quarantine::PurgeReceipt,
+        timestamp_unix_ms: u64,
+    ) -> Result<bool, String> {
+        let metrics = &receipt.space_release_metrics;
+        let mut note = format!(
+            "confirmed purge removed `{}`: logically deleted {} bytes, freed {} allocated bytes",
+            rel_path, metrics.deleted_logical_bytes, metrics.freed_allocated_bytes
+        );
+        if let Some(delta) = metrics.volume_free_delta_bytes {
+            note.push_str(&format!(", volume free delta {} bytes", delta));
+        }
+        self.record_entry(SavingsLedgerEntry {
+            event_id: event_id.to_string(),
+            project_id: project_id.to_string(),
+            rel_path: rel_path.to_string(),
+            kind: SavingsActionKind::PurgedFromQuarantine,
+            bytes: metrics.freed_allocated_bytes,
+            timestamp_unix_ms,
+            note,
+            space_release_metrics: Some(metrics.clone()),
+        })
+    }
+
+    /// Compute strictly non-overlapping totals across all action kinds.
     #[must_use]
     pub fn summary(&self) -> SavingsSummary {
         let mut summary = SavingsSummary::default();
@@ -2429,6 +2571,16 @@ impl LongTermSavingsLedger {
                 SavingsActionKind::CrossVolumeReclaimed => {
                     summary.actually_freed_bytes =
                         summary.actually_freed_bytes.saturating_add(entry.bytes);
+                }
+                SavingsActionKind::PurgedFromQuarantine => {
+                    summary.purged_events += 1;
+                    let freed = entry
+                        .space_release_metrics
+                        .as_ref()
+                        .map(|m| m.freed_allocated_bytes)
+                        .unwrap_or(entry.bytes);
+                    summary.actually_freed_bytes =
+                        summary.actually_freed_bytes.saturating_add(freed);
                 }
                 SavingsActionKind::SameVolumeMoveQuarantined => {
                     summary.quarantined_same_volume_bytes = summary
@@ -2931,6 +3083,128 @@ mod tests {
             fs::read(restore_dir.join("legacy.txt")).expect("read restored legacy file"),
             payload
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn savings_ledger_records_purged_from_quarantine_and_decodes_legacy_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "diff-sdk-savings-purge-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create test dir");
+
+        let metrics = diff_local::space_dups::SpaceReleaseMetrics {
+            deleted_logical_bytes: 4096,
+            freed_allocated_bytes: 4096,
+            allocated_bytes_verified: true,
+            volume_free_delta_bytes: Some(4096),
+        };
+        let receipt = crate::cleanup_quarantine::PurgeReceipt {
+            purged: vec!["dir/file.bin".to_string()],
+            total_bytes: 4096,
+            space_release_metrics: metrics.clone(),
+            ledger_path: None,
+            ledger_event_id: None,
+            ledger_summary: None,
+        };
+
+        let mut ledger = LongTermSavingsLedger::open_or_create(&base).expect("open ledger");
+        assert!(ledger
+            .record_purge_receipt("purge-1", "proj", "dir/file.bin", &receipt, 1234)
+            .expect("record purge"));
+
+        // Duplicate event ids are idempotent and never double-count.
+        assert!(!ledger
+            .record_purge_receipt("purge-1", "proj", "dir/file.bin", &receipt, 1234)
+            .expect("record duplicate purge"));
+
+        let entry = ledger.entries().last().expect("entry recorded");
+        assert_eq!(entry.kind, SavingsActionKind::PurgedFromQuarantine);
+        assert_eq!(entry.bytes, 4096);
+        assert_eq!(entry.space_release_metrics.as_ref(), Some(&metrics));
+        assert!(entry.note.contains("4096"));
+
+        let reopened = LongTermSavingsLedger::open_or_create(&base).expect("reopen ledger");
+        assert_eq!(reopened.entries(), ledger.entries());
+        assert_eq!(reopened.summary().actually_freed_bytes, 4096);
+        assert_eq!(reopened.summary().purged_events, 1);
+
+        // A surviving external hardlink frees no allocated blocks even though
+        // the logical file bytes were removed.
+        let hardlink_metrics = diff_local::space_dups::SpaceReleaseMetrics {
+            deleted_logical_bytes: 8192,
+            freed_allocated_bytes: 0,
+            allocated_bytes_verified: true,
+            volume_free_delta_bytes: Some(0),
+        };
+        let hardlink_receipt = crate::cleanup_quarantine::PurgeReceipt {
+            purged: vec!["dir/hardlink.bin".to_string()],
+            total_bytes: 8192,
+            space_release_metrics: hardlink_metrics,
+            ledger_path: None,
+            ledger_event_id: None,
+            ledger_summary: None,
+        };
+        assert!(ledger
+            .record_purge_receipt(
+                "purge-2",
+                "proj",
+                "dir/hardlink.bin",
+                &hardlink_receipt,
+                1235
+            )
+            .expect("record hardlink purge"));
+        assert_eq!(ledger.summary().actually_freed_bytes, 4096);
+        assert_eq!(ledger.summary().purged_events, 2);
+
+        let legacy_json = r#"{
+            "event_id": "legacy-1",
+            "project_id": "proj",
+            "rel_path": "dir/legacy.bin",
+            "kind": "cross_volume_reclaimed",
+            "bytes": 128,
+            "timestamp_unix_ms": 100,
+            "note": "legacy entry"
+        }"#;
+        let legacy: SavingsLedgerEntry =
+            serde_json::from_str(legacy_json).expect("decode legacy entry");
+        assert_eq!(legacy.space_release_metrics, None);
+        assert_eq!(legacy.bytes, 128);
+
+        // Explicit-path ledgers create nested parents, round-trip entries and
+        // keep duplicate records idempotent across reloads.
+        let custom_file = base.join("custom").join("custom_savings.json");
+        let mut custom =
+            LongTermSavingsLedger::load_from_path(&custom_file).expect("load custom ledger");
+        assert!(custom_file.exists());
+        assert_eq!(custom.ledger_path(), Some(custom_file.clone()));
+        assert!(custom
+            .record_purge_receipt("custom-purge-1", "proj", "dir/file.bin", &receipt, 2000)
+            .expect("record custom purge"));
+        custom
+            .save_to_path(&custom_file)
+            .expect("save custom ledger");
+        custom
+            .save_to_path(&custom_file)
+            .expect("save custom ledger again");
+        custom.save_atomic().expect("save custom ledger atomically");
+
+        let mut reopened_custom =
+            LongTermSavingsLedger::load_from_path(&custom_file).expect("reopen custom ledger");
+        assert_eq!(reopened_custom.entries(), custom.entries());
+        assert_eq!(reopened_custom.entries().len(), 1);
+        assert_eq!(reopened_custom.summary().purged_events, 1);
+        assert_eq!(reopened_custom.summary().actually_freed_bytes, 4096);
+        assert!(!reopened_custom
+            .record_purge_receipt("custom-purge-1", "proj", "dir/file.bin", &receipt, 2000)
+            .expect("record duplicate custom purge"));
+
+        let reloaded_custom =
+            LongTermSavingsLedger::load_from_path(&custom_file).expect("reload custom ledger");
+        assert_eq!(reloaded_custom.entries().len(), 1);
 
         let _ = fs::remove_dir_all(&base);
     }

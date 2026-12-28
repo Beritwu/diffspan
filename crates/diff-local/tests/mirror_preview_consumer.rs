@@ -104,8 +104,9 @@ fn op_for<'a>(report: &'a MirrorPlanReport, rel_path: &str) -> &'a PlannedOpKind
         .op
 }
 
-/// Materialize a real dehydrated cloud-placeholder stub for `path`, using a
-/// zero-block sparse file on Unix and `FILE_ATTRIBUTE_OFFLINE` on Windows.
+/// Best-effort materialization of a dehydrated cloud-placeholder stub for
+/// `path` using `FILE_ATTRIBUTE_OFFLINE` on Windows; returns `false` when the
+/// platform cannot represent a placeholder stub.
 fn create_cold_stub(path: &Path, logical_len: u64) -> bool {
     let _ = logical_len;
     if let Some(parent) = path.parent() {

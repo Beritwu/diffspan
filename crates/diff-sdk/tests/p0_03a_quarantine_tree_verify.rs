@@ -25,8 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use diff_core::ContentRevision;
 use diff_sdk::cleanup_quarantine::{
-    verify_tree_manifest, BudgetSnapshot, JournalRecord, JournalRecordKind,
-    QuarantineSandboxExecutor, ReadOnlyOverrides, CLEANUP_QUARANTINE_SCHEMA,
+    verify_tree_manifest, BudgetSnapshot, Journal, JournalRecord, JournalRecordKind,
+    QuarantineSandboxExecutor, ReadOnlyOverrides, CLEANUP_QUARANTINE_SCHEMA, JOURNAL_DIR_NAME,
+    JOURNAL_FILE_NAME,
 };
 
 /// A temp workspace removed on drop.
@@ -331,4 +332,325 @@ fn legacy_journal_record_without_tree_manifest_fields_decodes_with_defaults() {
     let encoded = serde_json::to_string(&record).expect("encode legacy record");
     assert!(!encoded.contains("tree_entries"));
     assert!(!encoded.contains("tree_dirs"));
+}
+
+fn p4a3_journal_path(staging: &Path) -> PathBuf {
+    staging.join(JOURNAL_DIR_NAME).join(JOURNAL_FILE_NAME)
+}
+
+fn p4a3_read_journal(journal: &Path) -> Journal {
+    let bytes = fs::read(journal).expect("read journal");
+    serde_json::from_slice(&bytes).expect("decode journal")
+}
+
+fn p4a3_journal_to_value(journal: &Journal) -> serde_json::Value {
+    serde_json::to_value(journal).expect("encode journal")
+}
+
+fn p4a3_write_journal(journal: &Path, value: &serde_json::Value) {
+    let bytes = serde_json::to_vec(value).expect("encode journal");
+    fs::write(journal, bytes).expect("write journal");
+}
+
+fn p4a3_record_object_mut<'a>(
+    journal: &'a mut serde_json::Value,
+    rel_path: &str,
+) -> &'a mut serde_json::Map<String, serde_json::Value> {
+    let records = journal
+        .get_mut("records")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("journal records array");
+    records
+        .iter_mut()
+        .find_map(|record| {
+            let object = record.as_object_mut()?;
+            if object.get("rel_path").and_then(serde_json::Value::as_str) == Some(rel_path) {
+                Some(object)
+            } else {
+                None
+            }
+        })
+        .expect("journal record for rel_path")
+}
+
+fn p4a3_has_purged_record(journal: &Journal, rel_path: &str) -> bool {
+    let value = p4a3_journal_to_value(journal);
+    let records = match value.get("records").and_then(serde_json::Value::as_array) {
+        Some(records) => records,
+        None => return false,
+    };
+    records.iter().any(|record| {
+        let object = match record.as_object() {
+            Some(object) => object,
+            None => return false,
+        };
+        let is_target =
+            object.get("rel_path").and_then(serde_json::Value::as_str) == Some(rel_path);
+        let is_purged = match object.get("kind") {
+            Some(serde_json::Value::String(kind)) => kind.eq_ignore_ascii_case("purged"),
+            Some(serde_json::Value::Object(kind)) => {
+                kind.keys().any(|key| key.eq_ignore_ascii_case("purged"))
+            }
+            _ => false,
+        };
+        is_target && is_purged
+    })
+}
+
+/// P4a-3 Table 12: an existing conflicting file at the original path is never
+/// overwritten; restoring to an alternate path is idempotent across reopen.
+#[test]
+fn e8_table12_conflict_preserves_new_file_and_alternate_restore_is_idempotent() {
+    let ws = TempWorkspace::new("p4a3-t12");
+    let root = ws.join("root");
+    let staging = ws.join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    let rel = "conflict.txt";
+    let original = b"original quarantined bytes".to_vec();
+    fs::write(root.join(rel), &original).unwrap();
+    fs::create_dir_all(root.join("tree/empty_sub")).unwrap();
+
+    let mut exec = open_executor(&root, &staging);
+    let _ = exec.quarantine_item(rel).expect("quarantine file");
+    let _ = exec.quarantine_item("tree").expect("quarantine dir");
+    assert!(!root.join(rel).exists());
+    assert!(!root.join("tree").exists());
+
+    let conflict = b"new conflicting file".to_vec();
+    fs::write(root.join(rel), &conflict).unwrap();
+
+    assert!(exec.restore_item(rel, None).is_err());
+    assert_eq!(fs::read(root.join(rel)).unwrap(), conflict);
+
+    let alternate = ws.join("alt/restored.txt");
+    fs::create_dir_all(alternate.parent().expect("alternate parent")).unwrap();
+    let first = exec
+        .restore_item(rel, Some(alternate.as_path()))
+        .expect("alternate restore");
+    assert!(!first.already_restored);
+    assert!(first.used_alternate_path);
+    assert_eq!(first.restored_to, alternate);
+    assert_eq!(fs::read(&alternate).unwrap(), original);
+    assert_eq!(fs::read(root.join(rel)).unwrap(), conflict);
+
+    let second = exec.restore_item(rel, None).expect("idempotent restore");
+    assert!(second.already_restored);
+    assert!(second.used_alternate_path);
+    assert_eq!(second.restored_to, alternate);
+
+    let mut reopened = open_executor(&root, &staging);
+    let third = reopened
+        .restore_item(rel, None)
+        .expect("idempotent restore after reopen");
+    assert!(third.already_restored);
+    assert!(third.used_alternate_path);
+    assert_eq!(third.restored_to, alternate);
+    assert_eq!(fs::read(root.join(rel)).unwrap(), conflict);
+    assert_eq!(fs::read(&alternate).unwrap(), original);
+}
+
+/// P4a-3 Table 13: tampered 8-byte and equal-length 14-byte staged files are
+/// rejected before any move and remain untouched in staging.
+#[test]
+fn e8_table13_tampered_14b_to_8b_and_equal_length_rejected_before_move() {
+    let ws = TempWorkspace::new("p4a3-t13-tamper");
+    let root = ws.join("root");
+    let staging = ws.join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    fs::write(root.join("short.bin"), b"0123456789abcd").unwrap();
+    fs::write(root.join("equal.bin"), b"0123456789abcd").unwrap();
+    let mut exec = open_executor(&root, &staging);
+    let short_rec = exec.quarantine_item("short.bin").expect("quarantine short");
+    let equal_rec = exec.quarantine_item("equal.bin").expect("quarantine equal");
+
+    let short_staged = staging.join(&short_rec.staging_rel);
+    let equal_staged = staging.join(&equal_rec.staging_rel);
+    fs::write(&short_staged, b"01234567").unwrap();
+    fs::write(&equal_staged, b"0123456789abce").unwrap();
+
+    assert!(exec.restore_item("short.bin", None).is_err());
+    assert!(exec.restore_item("equal.bin", None).is_err());
+    assert!(!root.join("short.bin").exists());
+    assert!(!root.join("equal.bin").exists());
+    assert_eq!(fs::read(&short_staged).unwrap(), b"01234567");
+    assert_eq!(fs::read(&equal_staged).unwrap(), b"0123456789abce");
+}
+
+/// P4a-3 Table 13: legacy file and legacy empty-directory records without
+/// revision/manifest fail closed for restore, but unverified copy succeeds
+/// with explicit provenance.
+#[test]
+fn e8_table13_legacy_missing_revision_or_empty_dir_manifest_refused_and_unverified_copy_succeeds() {
+    let ws = TempWorkspace::new("p4a3-t13-legacy");
+    let root = ws.join("root");
+    let staging = ws.join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    let file_bytes = b"legacy file payload".to_vec();
+    fs::write(root.join("legacy.txt"), &file_bytes).unwrap();
+    fs::create_dir(root.join("legacy_empty_dir")).unwrap();
+
+    let mut exec = open_executor(&root, &staging);
+    let file_outcome = exec
+        .quarantine_item("legacy.txt")
+        .expect("quarantine legacy file");
+    let dir_outcome = exec
+        .quarantine_item("legacy_empty_dir")
+        .expect("quarantine legacy empty dir");
+
+    let staged_file = staging.join(&file_outcome.staging_rel);
+    let staged_dir = staging.join(&dir_outcome.staging_rel);
+    assert_eq!(fs::read(&staged_file).unwrap(), file_bytes);
+    assert!(staged_dir.is_dir());
+    assert!(fs::read_dir(&staged_dir).unwrap().next().is_none());
+
+    let journal = p4a3_journal_path(&staging);
+    let journal_doc = p4a3_read_journal(&journal);
+    let mut journal_value = p4a3_journal_to_value(&journal_doc);
+
+    {
+        let file_object = p4a3_record_object_mut(&mut journal_value, "legacy.txt");
+        let _ = file_object.remove("original_revision");
+    }
+    {
+        let dir_object = p4a3_record_object_mut(&mut journal_value, "legacy_empty_dir");
+        let _ = dir_object.remove("original_revision");
+        let _ = dir_object.remove("tree_entries");
+        let _ = dir_object.remove("tree_dirs");
+    }
+    p4a3_write_journal(&journal, &journal_value);
+    let journal_before = fs::read(&journal).unwrap();
+
+    let mut reopened = open_executor(&root, &staging);
+    assert!(reopened.restore_item("legacy.txt", None).is_err());
+    assert!(reopened.restore_item("legacy_empty_dir", None).is_err());
+    assert!(!root.join("legacy.txt").exists());
+    assert!(!root.join("legacy_empty_dir").exists());
+    assert_eq!(fs::read(&staged_file).unwrap(), file_bytes);
+    assert!(staged_dir.is_dir());
+    assert!(fs::read_dir(&staged_dir).unwrap().next().is_none());
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+
+    let file_dest = ws.join("unverified_file.txt");
+    let file_copy = reopened
+        .save_unverified_copy("legacy.txt", &file_dest)
+        .expect("unverified file copy");
+    assert!(!file_copy.verified_against_original);
+    assert!(!file_copy.is_dir);
+    assert!(!file_copy.provenance_note.trim().is_empty());
+    assert_eq!(fs::read(&file_dest).unwrap(), file_bytes);
+    assert!(!root.join("legacy.txt").exists());
+    assert_eq!(fs::read(&staged_file).unwrap(), file_bytes);
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+
+    let dir_dest = ws.join("unverified_dir");
+    let dir_copy = reopened
+        .save_unverified_copy("legacy_empty_dir", &dir_dest)
+        .expect("unverified empty dir copy");
+    assert!(!dir_copy.verified_against_original);
+    assert!(dir_copy.is_dir);
+    assert!(!dir_copy.provenance_note.trim().is_empty());
+    assert!(dir_dest.is_dir());
+    assert!(fs::read_dir(&dir_dest).unwrap().next().is_none());
+    assert!(!root.join("legacy_empty_dir").exists());
+    assert!(staged_dir.is_dir());
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+}
+
+/// P4a-3: confirmed purge requires explicit confirmation plus matching token,
+/// rejects post-preview drift, records Purged, and reports logical deletion.
+#[test]
+fn confirmed_purge_enforces_token_drift_and_three_metric_release() {
+    let ws = TempWorkspace::new("p4a3-purge");
+    let root = ws.join("root");
+    let staging = ws.join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    let rel = "purge.bin";
+    let content = b"purge me safely".to_vec();
+    let file_len = content.len() as u64;
+    fs::write(root.join(rel), &content).unwrap();
+    let mut exec = open_executor(&root, &staging);
+    let rec = exec.quarantine_item(rel).expect("quarantine");
+    let staged = staging.join(&rec.staging_rel);
+    let targets = [rel.to_string()];
+
+    let plan = exec.prepare_purge(Some(&targets)).expect("prepare purge");
+    assert!(exec
+        .confirm_purge(&plan, &plan.confirmation_token, false)
+        .is_err());
+    assert!(exec.confirm_purge(&plan, "wrong-token", true).is_err());
+    assert!(staged.exists());
+
+    let mutated = b"tampered after preview".to_vec();
+    fs::write(&staged, &mutated).unwrap();
+    assert!(exec
+        .confirm_purge(&plan, &plan.confirmation_token, true)
+        .is_err());
+    assert!(staged.exists());
+    assert!(!root.join(rel).exists());
+
+    fs::write(&staged, &content).unwrap();
+    let fresh = exec
+        .prepare_purge(Some(&targets))
+        .expect("fresh purge plan");
+    let receipt = exec
+        .confirm_purge(&fresh, &fresh.confirmation_token, true)
+        .expect("confirmed purge");
+    assert_eq!(receipt.total_bytes, file_len);
+    let metrics = &receipt.space_release_metrics;
+    assert!(!staged.exists());
+    assert!(!root.join(rel).exists());
+
+    let journal_path = p4a3_journal_path(&staging);
+    let journal = p4a3_read_journal(&journal_path);
+    assert!(p4a3_has_purged_record(&journal, rel));
+    assert!(exec.restore_item(rel, None).is_err());
+    assert!(exec.prepare_purge(Some(&targets)).is_err());
+
+    assert_eq!(metrics.deleted_logical_bytes, file_len);
+}
+
+/// P4a-3: purging one hardlink while an external link survives releases no
+/// allocated bytes even though logical bytes are removed.
+#[cfg(any(unix, feature = "directory"))]
+#[test]
+fn confirmed_purge_hardlink_reports_logical_release_without_allocated_release() {
+    let ws = TempWorkspace::new("p4a3-hardlink");
+    let root = ws.join("root");
+    let staging = ws.join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    let rel = "linked.bin";
+    let content = b"shared hardlink payload".to_vec();
+    let root_file = root.join(rel);
+    let external = ws.join("external-link.bin");
+    fs::write(&root_file, &content).unwrap();
+    fs::hard_link(&root_file, &external).expect("create hardlink");
+
+    let mut exec = open_executor(&root, &staging);
+    let rec = exec.quarantine_item(rel).expect("quarantine hardlink");
+    let staged = staging.join(&rec.staging_rel);
+    let targets = [rel.to_string()];
+    let plan = exec
+        .prepare_purge(Some(&targets))
+        .expect("prepare hardlink purge");
+    let receipt = exec
+        .confirm_purge(&plan, &plan.confirmation_token, true)
+        .expect("confirm hardlink purge");
+    let metrics = &receipt.space_release_metrics;
+
+    assert!(!staged.exists());
+    assert!(external.exists());
+    assert_eq!(fs::read(&external).unwrap(), content);
+
+    assert!(metrics.deleted_logical_bytes > 0);
+    assert_eq!(metrics.freed_allocated_bytes, 0);
 }

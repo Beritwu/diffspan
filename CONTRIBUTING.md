@@ -13,6 +13,5 @@ cargo test --workspace --no-default-features --locked
 ```
 
 4. Record third-party provenance, license and any changes to dependencies. Keep all license notices intact.
-5. Contributions are accepted under the repository's [MIT License](LICENSE). Do not submit third-party code without compatible licensing and attribution.
 
 For API changes include compatibility notes, the affected fixture and expected output. Keep billing, application-specific policy and access credentials outside this repository.

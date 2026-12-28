@@ -167,7 +167,10 @@ fn desktop_space_flow_drills_down_cancels_zero_write_quarantines_and_undoes_exac
     assert_eq!(large_files[0].bytes, large.len() as u64);
     assert!(!large_files[0].is_duplicate);
     assert!(!large_files[0].is_cache);
-    assert_eq!(large_files[0].block_reason, None);
+    assert_eq!(
+        large_files[0].block_reason,
+        Some(SpaceBlockReason::Protected)
+    );
 
     // --- Drilldown: caches -------------------------------------------------
     let caches = flow.caches().expect("caches").to_vec();

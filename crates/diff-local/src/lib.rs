@@ -85,8 +85,34 @@ pub fn is_cloud_placeholder_attributes(attrs: u32) -> bool {
     (attrs & (0x0040_0000 | 0x0004_0000 | 0x0000_1000)) != 0
 }
 
-/// Returns `true` when `meta` describes a dehydrated cloud-placeholder file
-/// (Windows `RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE`; Unix `is_file() && st_blocks == 0 && len > 0`).
+/// macOS APFS dataless cloud-placeholder `st_flags` bit (`SF_DATALESS`,
+/// `0x4000_0000`).
+///
+/// Set on files whose contents have been evicted to the cloud (for example
+/// iCloud Drive "Optimize Mac Storage" stubs). The value mirrors the
+/// `SF_DATALESS` constant from `<sys/stat.h>`.
+pub const SF_DATALESS: u32 = 0x4000_0000;
+
+/// Returns `true` when a macOS `st_flags` bitmask marks a dataless (cloud
+/// placeholder) file.
+///
+/// The check is available on every platform so flag masks can be verified in
+/// unit tests without macOS: it matches [`SF_DATALESS`] and rejects ordinary
+/// flags such as `0` or `0x10`.
+pub fn is_macos_dataless_flags(st_flags: u32) -> bool {
+    (st_flags & SF_DATALESS) != 0
+}
+
+/// Returns `true` when `meta` describes a dehydrated cloud-placeholder file.
+///
+/// - **Windows**: matches `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`,
+///   `FILE_ATTRIBUTE_RECALL_ON_OPEN`, and `FILE_ATTRIBUTE_OFFLINE` via
+///   [`is_cloud_placeholder_attributes`].
+/// - **macOS**: matches the APFS `SF_DATALESS` bit in `st_flags` via
+///   [`is_macos_dataless_flags`].
+/// - **Other Unix platforms**: always returns `false`. Plain zero-block sparse
+///   files (`st_blocks == 0 && len > 0`) are ordinary files, not cloud
+///   placeholders, and must never be classified as such.
 ///
 /// Opening or reading a cloud-placeholder stub can trigger slow network
 /// hydration, so content-reading directory walkers check this predicate before
@@ -101,16 +127,31 @@ pub fn is_cloud_placeholder(meta: &std::fs::Metadata) -> bool {
         }
         is_cloud_placeholder_attributes(meta.file_attributes())
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.is_file() && meta.blocks() == 0 && meta.len() > 0
+        use std::os::macos::fs::MetadataExt as _;
+        meta.is_file() && is_macos_dataless_flags(meta.st_flags())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Ordinary zero-block sparse files (`st_blocks == 0 && len > 0`) are
+        // legitimate files on Unix, so never classify them as placeholders.
+        let _ = meta;
+        false
     }
     #[cfg(not(any(windows, unix)))]
     {
         let _ = meta;
         false
     }
+}
+
+/// Probes the available free bytes on the filesystem volume containing `path`.
+///
+/// Uses `fs2::available_space` without any `unsafe` code. Returns `None` if
+/// the volume cannot be queried.
+pub fn probe_volume_free_bytes(path: &std::path::Path) -> Option<u64> {
+    fs2::available_space(path).ok()
 }
 
 #[cfg(test)]
@@ -138,6 +179,11 @@ mod cloud_placeholder_tests {
         assert!(!is_cloud_placeholder_attributes(0x200)); // SPARSE_FILE
         assert!(!is_cloud_placeholder_attributes(0x400)); // REPARSE_POINT
         assert!(!is_cloud_placeholder_attributes(0x20 | 0x400 | 0x200));
+
+        // macOS APFS dataless flag helper.
+        assert!(is_macos_dataless_flags(SF_DATALESS));
+        assert!(!is_macos_dataless_flags(0));
+        assert!(!is_macos_dataless_flags(0x10));
     }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -177,15 +223,15 @@ mod cloud_placeholder_tests {
         #[cfg(unix)]
         {
             // On Unix a file extended with `set_len` without writing has
-            // `st_blocks == 0` and a non-zero logical length, matching the
-            // dehydrated-placeholder heuristic.
+            // `st_blocks == 0` and a non-zero logical length, but plain sparse
+            // files are ordinary files, not cloud placeholders.
             let file = fs::File::create(&path).expect("create sparse fixture");
             file.set_len(64 * 1024).expect("extend sparse fixture");
             drop(file);
             let meta = fs::symlink_metadata(&path).expect("stat sparse fixture");
             assert!(
-                is_cloud_placeholder(&meta),
-                "sparse zero-block non-empty file must be treated as a placeholder"
+                !is_cloud_placeholder(&meta),
+                "sparse zero-block non-empty file must not be classified as a cloud placeholder"
             );
         }
 
@@ -222,5 +268,14 @@ mod cloud_placeholder_tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_volume_free_bytes_returns_nonzero_for_temp_dir() {
+        let free = probe_volume_free_bytes(&std::env::temp_dir());
+        assert!(
+            matches!(free, Some(bytes) if bytes > 0),
+            "temp dir volume should report some free bytes, got {free:?}"
+        );
     }
 }

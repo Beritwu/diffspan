@@ -427,9 +427,10 @@ fn hardlink_same_name_and_unreadable_never_promise_reclaim() {
     }
 }
 
-/// Materialize a real dehydrated cloud-placeholder stub for `path`, using a
-/// zero-block sparse file on Unix and `FILE_ATTRIBUTE_OFFLINE` on Windows.
-/// Returns `true` when `diff_local::is_cloud_placeholder` recognizes it.
+/// Best-effort materialization of a dehydrated cloud-placeholder stub for
+/// `path`. Returns `true` only when `diff_local::is_cloud_placeholder`
+/// recognizes the resulting metadata; platforms without a configurable
+/// placeholder flag skip the test.
 #[cfg(feature = "directory")]
 fn create_dehydrated_placeholder(path: &Path, logical_len: u64) -> bool {
     let _ = logical_len;

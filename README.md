@@ -15,8 +15,9 @@
 **DiffSpan** is a deterministic Rust diff and verification engine for AI agents
 and real-world documents. It compares bytes and structured content, reports
 where evidence is incomplete, and exposes a native MCP stdio server. Upper
-layers add fail-closed draft review, Office media coverage checks, and
-transactional archive/undo for cleaning agent work directories.
+layers add fail-closed draft review, Office media coverage checks, work-product
+guards, cross-platform residual app-cache scanning, and transactional
+archive/quarantine/undo for cleaning agent work directories.
 
 Comparison itself is read-only. Writes happen only through explicit journaled
 operations (plan commit/undo, quarantine restore, organizer apply, vault
@@ -123,6 +124,10 @@ Safety rules that callers can rely on:
 - Draft removal is blocked when unique paragraphs, line order, or multiplicity would be lost, or when a `SubstantiveRewrite` slot is unconfirmed.
 - Office cleanup coverage inspects `word/media/`, `xl/media/`, `ppt/media/`, drawings, charts, macros, and formulas. Incomplete structural coverage blocks automated deletion.
 - Organizer and quarantine flows refuse symlink/reparse traversal, journal mutations, and restore bytes through undo.
+- Work-product guards protect model/checkpoint weights, experiment outputs, design/CAD/source assets, and generated media before cache rules; candidate cache directories are audited and re-verified before cleanup.
+- Exact duplicate detection prefers content revisions and physical file identity, accounting hardlinked aliases once.
+- The residual app-cache scanner covers Windows, macOS, and Linux app-cache conventions read-only, redacts all host paths, and never preselects active app data or protected system/personal directories.
+- Quarantine verifies file revisions and directory tree manifests on restore (including alternate destinations). Permanent purge requires a digest-bound confirmation token and records logical bytes, hardlink-aware allocated bytes, and observed volume free-space delta separately in the savings ledger.
 - Git-style organize exempts roots that contain `.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, or a `*.sln` file.
 
 ## Architecture
@@ -130,7 +135,7 @@ Safety rules that callers can rely on:
 | Layer | Crates / modules |
 | --- | --- |
 | Core engine | `diff-core`, `diff-formats`, `diff-local`, `diff-plan`, `diff-mcp` |
-| Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, vault/sync helpers, workbench/pilot |
+| Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, `work_product_guard`, `app_residual`, `cleanup_quarantine`, vault/sync helpers, workbench/pilot |
 | Front ends | `diff-cli`, `diffspan`, `diff-plan-cli` |
 
 Details, feature flags, and the write/read split are in [ARCHITECTURE.md](ARCHITECTURE.md).

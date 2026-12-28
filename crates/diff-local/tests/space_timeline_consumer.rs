@@ -275,10 +275,21 @@ fn consumer_reconciles_space_waterfall_and_verifies_aged_large_stability() {
     // End-to-end real directory scan -> space_timeline waterfall and stability:
     // scan real files on disk via diff_local::space_dups::scan_real_directory.
     let dir = TempTimelineDir::new("real_scan");
+    // The scanners report real OS-allocated bytes, which are block-rounded on
+    // most filesystems (for example 4 KiB for every small file). Keep the
+    // large fixture an order of magnitude above any ordinary allocation unit
+    // and the threshold well above it so the filter is filesystem-block-size
+    // independent.
+    const LARGE_FIXTURE_BYTES: usize = 4 * 1024 * 1024;
+    const LARGE_THRESHOLD_BYTES: u64 = 1024 * 1024;
     fs::write(dir.path().join("01_keep.bin"), vec![b'K'; 300]).expect("write keep");
     fs::write(dir.path().join("02_grow.bin"), vec![b'G'; 200]).expect("write grow");
     fs::write(dir.path().join("03_shrink.bin"), vec![b'S'; 400]).expect("write shrink");
-    fs::write(dir.path().join("04_large_stable.bin"), vec![b'L'; 2048]).expect("write large");
+    fs::write(
+        dir.path().join("04_large_stable.bin"),
+        vec![b'L'; LARGE_FIXTURE_BYTES],
+    )
+    .expect("write large");
 
     let mut id_table = BTreeMap::new();
     let mut next_id = 0u64;
@@ -311,11 +322,12 @@ fn consumer_reconciles_space_waterfall_and_verifies_aged_large_stability() {
 
     let expected_large_phys = phys(&real_day0, "04_large_stable.bin");
     let real_day2 = scan_to_snapshot(dir.path(), 2, &mut id_table, &mut next_id);
-    let real_stable = classify_large_unchanged(&[real_day0, real_day1, real_day2], 1024, 3);
+    let real_stable =
+        classify_large_unchanged(&[real_day0, real_day1, real_day2], LARGE_THRESHOLD_BYTES, 3);
     assert_eq!(real_stable.len(), 1);
     assert_eq!(real_stable[0].path, "04_large_stable.bin");
     assert_eq!(real_stable[0].size_bytes, expected_large_phys);
-    assert!(real_stable[0].size_bytes >= 2048);
+    assert!(real_stable[0].size_bytes >= LARGE_FIXTURE_BYTES as u64);
     assert_eq!(real_stable[0].observed_stable_days, 3);
     assert_eq!(
         real_stable[0].status,

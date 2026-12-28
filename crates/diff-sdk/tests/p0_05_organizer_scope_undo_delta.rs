@@ -582,7 +582,7 @@ fn undo_restores_directory_tree_and_verifies_recursively() {
 
     let total_bytes = b"alpha".len() as u64 + b"beta-beta".len() as u64;
     let journal_path = quarantine.join("journal/quarantine-journal.json");
-    let journal = serde_json::json!({
+    let legacy_journal = serde_json::json!({
         "schema_version": DESKTOP_SPACE_SCHEMA_VERSION,
         "records": [{
             "rel_path": "projects/bundle",
@@ -592,7 +592,7 @@ fn undo_restores_directory_tree_and_verifies_recursively() {
             "undone": false
         }]
     });
-    write_file(&journal_path, journal.to_string().as_bytes());
+    write_file(&journal_path, legacy_journal.to_string().as_bytes());
 
     let config = DesktopSpaceConfig::new(root.clone(), quarantine.clone(), now_unix_seconds());
     let mut flow = DesktopSpaceFlow::open(config).expect("open with preexisting journal");
@@ -607,6 +607,103 @@ fn undo_restores_directory_tree_and_verifies_recursively() {
             "projects/missing".to_string()
         ))
     );
+
+    // E8 fail-closed: a legacy directory record without a tree manifest is not restorable.
+    assert!(matches!(
+        flow.undo_quarantine_items(&["projects/bundle".to_string()]),
+        Err(DesktopSpaceError::VerificationFailed(_))
+    ));
+    assert!(!root.join("projects/bundle").exists());
+    assert!(staged_root.is_dir());
+    assert_eq!(
+        fs::read(staged_root.join("alpha.txt")).expect("staged alpha"),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(staged_root.join("nested/beta.bin")).expect("staged beta"),
+        b"beta-beta"
+    );
+    assert!(staged_root.join("empty").is_dir());
+    let legacy_record = record_for(&flow, "projects/bundle");
+    assert!(!legacy_record.undone);
+    assert!(legacy_record.tree_manifest.is_none());
+
+    // Unverified export remains available even when verified restore is refused.
+    let export_root = temp.join("unverified_export/bundle");
+    let export_report = flow
+        .save_unverified_copy_to("projects/bundle", &export_root)
+        .expect("unverified copy of staged directory");
+    assert!(!export_report.verified_against_original);
+    assert!(export_report.is_dir);
+    assert_eq!(
+        fs::read(export_root.join("alpha.txt")).expect("exported alpha"),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(export_root.join("nested/beta.bin")).expect("exported beta"),
+        b"beta-beta"
+    );
+    assert!(export_root.join("empty").is_dir());
+    assert!(!root.join("projects/bundle").exists());
+    assert!(staged_root.is_dir());
+    let unchanged_record = record_for(&flow, "projects/bundle");
+    assert!(!unchanged_record.undone);
+    assert!(unchanged_record.tree_manifest.is_none());
+    let persisted = serde_json::from_str::<serde_json::Value>(
+        &fs::read_to_string(&journal_path).expect("read legacy journal"),
+    )
+    .expect("parse legacy journal");
+    let persisted_record = &persisted["records"][0];
+    assert_eq!(persisted_record["undone"], serde_json::json!(false));
+    assert!(persisted_record["tree_manifest"].is_null());
+
+    drop(flow);
+
+    // A complete, sorted manifest allows verified directory restoration.
+    let valid_journal = serde_json::json!({
+        "schema_version": DESKTOP_SPACE_SCHEMA_VERSION,
+        "records": [{
+            "rel_path": "projects/bundle",
+            "quarantine_rel": "projects/bundle",
+            "bytes": total_bytes,
+            "original_revision": null,
+            "tree_manifest": [
+                {
+                    "rel_path": "alpha.txt",
+                    "is_dir": false,
+                    "bytes": 5,
+                    "content_revision": ContentRevision::of_bytes(b"alpha").to_string()
+                },
+                {
+                    "rel_path": "empty",
+                    "is_dir": true,
+                    "bytes": 0,
+                    "content_revision": ContentRevision::of_bytes(&[]).to_string()
+                },
+                {
+                    "rel_path": "nested",
+                    "is_dir": true,
+                    "bytes": 0,
+                    "content_revision": ContentRevision::of_bytes(&[]).to_string()
+                },
+                {
+                    "rel_path": "nested/beta.bin",
+                    "is_dir": false,
+                    "bytes": 9,
+                    "content_revision": ContentRevision::of_bytes(b"beta-beta").to_string()
+                }
+            ],
+            "undone": false
+        }]
+    });
+    write_file(&journal_path, valid_journal.to_string().as_bytes());
+
+    let mut flow = DesktopSpaceFlow::open(DesktopSpaceConfig::new(
+        root.clone(),
+        quarantine.clone(),
+        now_unix_seconds(),
+    ))
+    .expect("reopen with complete tree manifest");
 
     let report = flow
         .undo_quarantine_items(&["projects/bundle".to_string()])
@@ -726,6 +823,23 @@ fn auto_protected_work_products_are_blocked_even_under_cache() {
         "cache/outputs/o.txt",
         "cache/Models/upper.txt",
         "cache/WEIGHTS.SAFETENSORS",
+        "drafts/note.md",
+        "src/main.rs",
+        "docs/report.pdf",
+        "scripts/tool.py",
+        "web/app.ts",
+        "config/app.json",
+        "Cargo.toml",
+        "cad/plan.dwg",
+        "docs/spec.docx",
+        "docs/budget.xlsx",
+        "docs/deck.pptx",
+        "cache/logo.png",
+        "target/debug/clip.mp4",
+        "build/app.rs",
+        "dist/spec.json",
+        "tmp/draft.dwg",
+        "target/debug/report.pdf",
     ] {
         assert!(
             is_protected_work_product_rel_path(path),
@@ -735,8 +849,10 @@ fn auto_protected_work_products_are_blocked_even_under_cache() {
     for path in [
         "cache/ordinary.tmp",
         "cache/model.bin",
-        "drafts/note.md",
-        "src/main.rs",
+        ".mypy_cache/3.12/metadata.json",
+        "node_modules/.cache/babel-loader/abc.json",
+        "target/debug/.fingerprint/pkg/dep-lib.json",
+        "node_modules/lodash/index.js",
     ] {
         assert!(
             !is_protected_work_product_rel_path(path),
@@ -974,4 +1090,118 @@ fn dynamic_exclude_protected_and_escape_rules_are_revalidated_everywhere() {
     assert!(flow.config().protected_prefixes.is_empty());
     assert!(candidate_for(&flow, "cache/p.tmp").reclaimable);
     assert!(candidate_for(&flow, "cache/e.tmp").reclaimable);
+}
+
+#[test]
+fn p4a_1_desktop_space_flow_uses_unified_agent_junk_rules_and_guards_work_products() {
+    let temp = TempDir::new("p4a1-unified-junk");
+    let root = temp.join("root");
+    let quarantine = temp.join("quarantine");
+    fs::create_dir_all(&root).expect("create root");
+
+    let config = DesktopSpaceConfig::new(root.clone(), quarantine.clone(), now_unix_seconds() + 60);
+    for name in [
+        ".venv",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".turbo",
+        ".pnpm-store",
+        "pnpm-store",
+        "npm-cache",
+        "cmake-build-debug",
+        "cmake-build-release",
+        "tmp",
+        "temp",
+        ".tmp",
+        ".pytest_tmp",
+    ] {
+        assert!(
+            config
+                .cache_dir_names
+                .iter()
+                .any(|dir| dir.as_str() == name),
+            "{name} must be an authoritative agent junk directory"
+        );
+    }
+
+    let rebuildable = [
+        "target/debug/deps/foo.d",
+        ".mypy_cache/3.12/metadata.json",
+        "node_modules/.cache/babel/abc.json",
+        ".next/cache/chunk.bin",
+        "win-unpacked/temp.bin",
+        "test-sandbox-1/blob.dat",
+        "cmake-build-debug/app.o",
+    ];
+    let work_products = [
+        "target/debug/report.pdf",
+        "build/app.rs",
+        "dist/spec.json",
+        "tmp/draft.dwg",
+        "cache/logo.png",
+        "target/debug/clip.mp4",
+    ];
+
+    for path in rebuildable.iter().chain(work_products.iter()) {
+        let full = root.join(*path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, format!("payload-{path}").as_bytes()).expect("write fixture file");
+    }
+
+    let mut flow = DesktopSpaceFlow::open(config).expect("open desktop space flow");
+    flow.analyze(None).expect("analyze desktop space");
+
+    for path in rebuildable {
+        let candidate = candidate_for(&flow, path);
+        assert_eq!(
+            candidate.block_reason, None,
+            "{path} must be reclaimable junk"
+        );
+        assert!(candidate.reclaimable, "{path} must be reclaimable");
+
+        let cache = cache_for(&flow, path);
+        assert_eq!(
+            cache.block_reason, None,
+            "{path} must have a reclaimable cache entry"
+        );
+        assert!(cache.reclaimable, "{path} cache entry must be reclaimable");
+    }
+
+    for path in work_products {
+        {
+            let candidate = candidate_for(&flow, path);
+            assert_eq!(
+                candidate.block_reason,
+                Some(SpaceBlockReason::Protected),
+                "{path} must be auto-protected"
+            );
+            assert!(!candidate.reclaimable, "{path} must not be reclaimable");
+
+            let cache = cache_for(&flow, path);
+            assert_eq!(
+                cache.block_reason,
+                Some(SpaceBlockReason::Protected),
+                "{path} must have an auto-protected cache entry"
+            );
+            assert!(
+                !cache.reclaimable,
+                "{path} cache entry must not be reclaimable"
+            );
+        }
+        assert_eq!(
+            flow.select(path),
+            Err(DesktopSpaceError::Blocked {
+                rel_path: path.to_string(),
+                reason: SpaceBlockReason::Protected,
+            })
+        );
+    }
 }

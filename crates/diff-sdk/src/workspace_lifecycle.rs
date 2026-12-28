@@ -42,7 +42,9 @@ use diff_local::space_dups::{
 use serde::{Deserialize, Serialize};
 
 use crate::work_product_guard::{
-    classify_path_automatically, is_auto_protected_work_product, ArtifactClassification,
+    classify_path_automatically, is_agent_build_output_dir_segment, is_agent_cache_dir_segment,
+    is_agent_dependency_dir_segment, is_agent_junk_dir_pair, is_agent_temp_or_sandbox_dir_segment,
+    is_auto_protected_work_product, ArtifactClassification,
 };
 
 // ---------------------------------------------------------------------------
@@ -625,6 +627,9 @@ fn score_record_domains(segments: &[&str], filename: &str, scores: &mut [u64; 3]
     if has_suffix(filename, CODE_SUFFIXES)
         || filename == "cargo.toml"
         || parent_has_segment(segments, CODE_SIGNAL_DIRS)
+        || segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .any(|s| is_agent_dependency_dir_segment(s) || is_agent_build_output_dir_segment(s))
     {
         scores[2] = scores[2].saturating_add(1);
     }
@@ -670,51 +675,46 @@ fn classify_bucket_index(domain: ProjectDomain, rel_path: &str) -> usize {
     classify_bucket_index_parts(domain, &segments, filename)
 }
 
+/// Returns `true` when the parent directories contain a recognized agent junk
+/// directory pair, such as `node_modules/.cache`.
+fn parents_have_agent_junk_pair(segments: &[&str]) -> bool {
+    segments.len() >= 3
+        && segments[..segments.len() - 1]
+            .windows(2)
+            .any(|w| is_agent_junk_dir_pair(w[0], w[1]))
+}
+
 fn classify_bucket_index_parts(domain: ProjectDomain, segments: &[&str], filename: &str) -> usize {
+    let parents = &segments[..segments.len().saturating_sub(1)];
     match domain {
         ProjectDomain::Code => {
             if has_suffix(
                 filename,
                 &[".pyc", ".o", ".obj", ".pdb", ".d", ".tmp", ".temp", ".bak"],
-            ) || parent_has_segment(
-                segments,
-                &[
-                    ".cache",
-                    "__pycache__",
-                    ".pytest_cache",
-                    ".mypy_cache",
-                    ".ruff_cache",
-                    ".turbo",
-                    "cache",
-                    "caches",
-                    ".gradle",
-                    ".m2",
-                    ".npm",
-                    ".yarn",
-                    "tmp",
-                    "temp",
-                    ".tmp",
-                ],
-            ) {
+            ) || parents_have_agent_junk_pair(segments)
+                || parents.iter().copied().any(|segment| {
+                    is_agent_cache_dir_segment(segment)
+                        || is_agent_temp_or_sandbox_dir_segment(segment)
+                        || matches!(segment, ".gradle" | ".m2" | ".npm" | ".yarn")
+                })
+            {
                 2
-            } else if parent_has_segment(
-                segments,
-                &[
-                    "node_modules",
-                    "vendor",
-                    "third_party",
-                    "third-party",
-                    "site-packages",
-                    ".venv",
-                    "venv",
-                    "bower_components",
-                ],
-            ) {
+            } else if parents.iter().copied().any(|segment| {
+                is_agent_dependency_dir_segment(segment)
+                    || matches!(
+                        segment,
+                        "vendor"
+                            | "third_party"
+                            | "third-party"
+                            | "site-packages"
+                            | "bower_components"
+                    )
+            }) {
                 1
-            } else if parent_has_segment(
-                segments,
-                &["target", "dist", "build", "out", ".next", "bin", "obj"],
-            ) {
+            } else if parents.iter().copied().any(|segment| {
+                is_agent_build_output_dir_segment(segment)
+                    || matches!(segment, "out" | ".next" | "bin" | "obj")
+            }) {
                 3
             } else {
                 0
@@ -723,13 +723,14 @@ fn classify_bucket_index_parts(domain: ProjectDomain, segments: &[&str], filenam
         ProjectDomain::Creative => {
             if has_suffix(filename, &[".tmp", ".temp", ".bak"])
                 || filename.ends_with('~')
-                || parent_has_segment(segments, &["tmp", "temp", ".tmp", "tmpdir"])
+                || parents.iter().copied().any(|segment| {
+                    is_agent_temp_or_sandbox_dir_segment(segment) || segment == "tmpdir"
+                })
             {
                 3
-            } else if parent_has_segment(
-                segments,
-                &["cache", ".cache", "caches", "proxy", "proxies"],
-            ) || has_suffix(filename, &[".pyc"])
+            } else if parents.iter().copied().any(|segment| {
+                is_agent_cache_dir_segment(segment) || matches!(segment, "proxy" | "proxies")
+            }) || has_suffix(filename, &[".pyc"])
             {
                 2
             } else if parent_has_segment(
@@ -755,23 +756,15 @@ fn classify_bucket_index_parts(domain: ProjectDomain, segments: &[&str], filenam
             {
                 0
             } else if has_suffix(filename, &[".tmp", ".part", ".bak", ".o", ".pyc"])
-                || parent_has_segment(
-                    segments,
-                    &[
-                        "cache",
-                        ".cache",
-                        "tmp",
-                        "temp",
-                        ".tmp",
-                        "intermediate",
-                        "intermediates",
-                        "runs",
-                        "wandb",
-                        "logs",
-                        "log",
-                        "__pycache__",
-                    ],
-                )
+                || parents_have_agent_junk_pair(segments)
+                || parents.iter().copied().any(|segment| {
+                    is_agent_cache_dir_segment(segment)
+                        || is_agent_temp_or_sandbox_dir_segment(segment)
+                        || matches!(
+                            segment,
+                            "intermediate" | "intermediates" | "runs" | "wandb" | "logs" | "log"
+                        )
+                })
             {
                 2
             } else if has_suffix(

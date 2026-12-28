@@ -273,11 +273,6 @@ pub fn compute_space_tree(records: &[SpaceFileRecord]) -> SpaceTreeReport {
 /// terminate safely instead of exhausting the stack.
 const MAX_SCAN_DEPTH: usize = 64;
 
-/// Maximum regular files inside a regenerable cache directory before
-/// `scan_real_directory_for_workspace` collapses the directory into a single
-/// aggregated cache bundle record without per-file physical-identity opens.
-const WORKSPACE_CACHE_BUNDLE_THRESHOLD: usize = 32;
-
 /// True when metadata describes a symlink or, on Windows, any reparse point
 /// (including NTFS directory junctions created with `mklink /J`).
 #[cfg(windows)]
@@ -297,22 +292,59 @@ fn is_vcs_or_offline_skip_dir(name: &str) -> bool {
     name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("offline-cache")
 }
 
-fn is_regenerable_cache_dir(name: &str) -> bool {
+/// Returns true when a directory name matches a regenerable cache/build
+/// directory pattern, using ASCII case-insensitive matching for both exact
+/// names and dynamic staging/unpack/extract/sandbox prefixes and suffixes.
+pub fn is_regenerable_cache_dir_name(name: &str) -> bool {
     const CACHE_DIRS: &[&str] = &[
         "target",
         "node_modules",
         ".venv",
         "venv",
+        "dist",
+        "build",
+        ".cache",
         "__pycache__",
-        "intermediate",
-        "deriveddatacache",
-        ".next",
-        ".turbo",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".turbo",
+        ".next",
+        ".gradle",
+        ".pnpm-store",
+        "pnpm-store",
+        "npm-cache",
+        "intermediate",
+        "deriveddatacache",
+        "cmake-build-debug",
+        "cmake-build-release",
     ];
-    CACHE_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir))
+    if CACHE_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("-staging")
+        || lower.ends_with("-unpacked")
+        || lower.starts_with("extract-")
+        || lower.starts_with("test-sandbox-")
+}
+
+fn is_regenerable_cache_dir(name: &str) -> bool {
+    is_regenerable_cache_dir_name(name)
+}
+
+/// Returns true when `parent/child` matches a known nested regenerable cache
+/// location (ASCII case-insensitive), such as `.cargo/registry`.
+fn is_regenerable_cache_dir_pair(parent: &str, child: &str) -> bool {
+    const CACHE_DIR_PAIRS: &[(&str, &str)] = &[
+        (".cargo", "registry"),
+        (".next", "cache"),
+        (".gradle", "caches"),
+        ("node_modules", ".cache"),
+    ];
+    CACHE_DIR_PAIRS
+        .iter()
+        .any(|(p, c)| parent.eq_ignore_ascii_case(p) && child.eq_ignore_ascii_case(c))
 }
 
 fn push_symlink_loop(records: &mut Vec<SpaceFileRecord>, rel: &str) {
@@ -484,6 +516,179 @@ pub fn probe_allocated_and_sparse(path: &Path, meta: &fs::Metadata) -> (u64, boo
     }
 }
 
+/// Probes the hard-link count of a regular file without following symlinks or
+/// Windows reparse points, and without hydrating cloud placeholders.
+///
+/// Returns `None` when the path cannot be inspected, is not a regular file, is
+/// a symlink/reparse point, or is a dehydrated cloud placeholder.
+pub fn probe_link_count(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        if crate::is_cloud_placeholder(&meta) {
+            return None;
+        }
+        let file = open_windows_file_for_identity(path)?;
+        winapi_util::file::information(&file)
+            .ok()
+            .map(|info| u64::from(info.number_of_links()))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.nlink())
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Probes the free byte count of the volume containing `path`.
+///
+/// Returns `None` when the platform or path cannot provide a reliable probe.
+pub fn probe_volume_free_bytes(path: &Path) -> Option<u64> {
+    crate::probe_volume_free_bytes(path)
+}
+
+/// Three-metric accounting for space released by deleting files.
+///
+/// The three values are intentionally distinct and never fabricated from one
+/// another: logical size, actual OS-allocated size freed, and the observed
+/// volume free-space delta.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceReleaseMetrics {
+    /// Sum of logical file lengths across all deleted files.
+    pub deleted_logical_bytes: u64,
+    /// OS-allocated bytes actually freed once hard-link survival is accounted.
+    pub freed_allocated_bytes: u64,
+    /// Observed change in volume free bytes, when both probes are available.
+    pub volume_free_delta_bytes: Option<i64>,
+    /// Whether `freed_allocated_bytes` was backed by real OS allocation and
+    /// hard-link probes (`true` on supported probes, `false` when physical
+    /// block release could not be verified).
+    #[serde(default)]
+    pub allocated_bytes_verified: bool,
+}
+
+/// Snapshot of a single deleted regular file used for release accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedFileSnapshot {
+    /// Physical object identity (volume + inode/file index), when available.
+    pub physical_id: Option<PhysicalObjectId>,
+    /// Logical file length in bytes.
+    pub logical_bytes: u64,
+    /// OS-allocated byte size of the file.
+    pub allocated_bytes: u64,
+    /// Hard-link count observed at deletion time.
+    pub link_count: u64,
+}
+
+/// Captures a release-accounting snapshot for a regular file at `path`.
+///
+/// Returns `None` for symlinks/reparse points, non-files, cloud placeholders,
+/// or paths that cannot be inspected.
+pub fn snapshot_file_for_release_metrics(path: &Path) -> Option<DeletedFileSnapshot> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || crate::is_cloud_placeholder(&meta) {
+        return None;
+    }
+    let physical_id = probe_physical_object_id(path);
+    let (allocated_bytes, _) = probe_allocated_and_sparse(path, &meta);
+    let link_count = probe_link_count(path).unwrap_or(1).max(1);
+    Some(DeletedFileSnapshot {
+        physical_id,
+        logical_bytes: meta.len(),
+        allocated_bytes,
+        link_count,
+    })
+}
+
+/// Computes release metrics from deleted-file snapshots and optional volume
+/// free-space probes.
+///
+/// Logical bytes always sum across every deleted file. Allocated bytes are
+/// credited only when a physical object has no surviving external hard links
+/// (i.e. the number of removed links reaches the observed link count). The
+/// volume free-space delta is reported only when both probes succeed; it is
+/// never synthesized from logical or allocated totals. If any snapshot reports
+/// a zero link count the physical release cannot be verified, so allocated
+/// bytes and the volume delta are withheld and `allocated_bytes_verified` is
+/// `false`.
+pub fn compute_space_release_metrics(
+    deleted_files: &[DeletedFileSnapshot],
+    volume_free_before: Option<u64>,
+    volume_free_after: Option<u64>,
+) -> SpaceReleaseMetrics {
+    let mut deleted_logical_bytes: u64 = 0;
+    let mut freed_allocated_bytes: u64 = 0;
+    let mut all_verified = true;
+    let mut grouped: std::collections::HashMap<(u64, u64), (u64, u64, u64)> =
+        std::collections::HashMap::new();
+
+    for entry in deleted_files {
+        deleted_logical_bytes = deleted_logical_bytes.saturating_add(entry.logical_bytes);
+        if entry.link_count == 0 {
+            all_verified = false;
+            continue;
+        }
+        let link_count = entry.link_count.max(1);
+        match entry.physical_id {
+            Some(pid) => {
+                let key = (pid.volume_id, pid.object_id);
+                let slot = grouped
+                    .entry(key)
+                    .or_insert((0, link_count, entry.allocated_bytes));
+                slot.0 = slot.0.saturating_add(1);
+                slot.1 = slot.1.min(link_count);
+                slot.2 = slot.2.max(entry.allocated_bytes);
+            }
+            None => {
+                if entry.link_count <= 1 {
+                    freed_allocated_bytes =
+                        freed_allocated_bytes.saturating_add(entry.allocated_bytes);
+                }
+            }
+        }
+    }
+
+    for (_, (removed_count, min_link_count, allocated_bytes)) in grouped {
+        if removed_count >= min_link_count {
+            freed_allocated_bytes = freed_allocated_bytes.saturating_add(allocated_bytes);
+        }
+    }
+
+    if !all_verified {
+        freed_allocated_bytes = 0;
+    }
+
+    let volume_free_delta_bytes = if all_verified {
+        match (volume_free_before, volume_free_after) {
+            (Some(before), Some(after)) => {
+                let delta = i128::from(after) - i128::from(before);
+                Some(delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    SpaceReleaseMetrics {
+        deleted_logical_bytes,
+        freed_allocated_bytes,
+        volume_free_delta_bytes,
+        allocated_bytes_verified: all_verified,
+    }
+}
+
 #[cfg(windows)]
 fn push_windows_file_record(
     full_path: &Path,
@@ -559,7 +764,33 @@ fn push_regular_file_record(
     {
         push_windows_file_record(full_path, rel, meta, records, counter);
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = full_path;
+        let _ = &counter;
+        if crate::is_cloud_placeholder(meta) {
+            return;
+        }
+        let logical_bytes = meta.len();
+        let allocated_bytes = meta.blocks().saturating_mul(512);
+        let is_sparse = allocated_bytes < logical_bytes;
+        records.push(SpaceFileRecord {
+            rel_path: rel,
+            physical_id: Some(PhysicalObjectId {
+                volume_id: meta.dev(),
+                object_id: meta.ino(),
+            }),
+            logical_bytes,
+            allocated_bytes,
+            is_sparse,
+            unreadable: false,
+            symlink_loop: false,
+            bytes: None,
+            hint_digest: None,
+        });
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = full_path;
         *counter += 1;
@@ -607,7 +838,8 @@ fn walk(
     counter: &mut u64,
 ) {
     if depth > MAX_SCAN_DEPTH {
-        push_symlink_loop(records, rel_base);
+        push_unreadable(records, &format!("scan depth limit exceeded: {rel_base}"));
+        *complete = false;
         return;
     }
     let identity = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -666,7 +898,8 @@ fn walk(
         if meta.is_dir() {
             let rel = entry_rel(&entry, rel_base);
             if depth >= MAX_SCAN_DEPTH {
-                push_symlink_loop(records, &rel);
+                push_unreadable(records, &format!("scan depth limit exceeded: {rel}"));
+                *complete = false;
                 continue;
             }
             let child_path = entry.path();
@@ -689,52 +922,25 @@ fn walk(
     }
 }
 
-/// Lightweight metadata-only scan state for a regenerable cache directory.
-struct CacheDirScan {
-    small_entries: Vec<(PathBuf, String, fs::Metadata)>,
-    file_count: usize,
-    total_bytes: u64,
-    bundled: bool,
-}
-
-impl CacheDirScan {
-    fn new() -> Self {
-        Self {
-            small_entries: Vec::new(),
-            file_count: 0,
-            total_bytes: 0,
-            bundled: false,
-        }
-    }
-
-    fn record_file(&mut self, entry: &fs::DirEntry, rel_base: &str, meta: fs::Metadata) {
-        self.file_count = self.file_count.saturating_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(meta.len());
-        if self.bundled {
-            return;
-        }
-        if self.file_count > WORKSPACE_CACHE_BUNDLE_THRESHOLD {
-            self.bundled = true;
-            self.small_entries.clear();
-            return;
-        }
-        let rel = entry_rel(entry, rel_base);
-        self.small_entries.push((entry.path(), rel, meta));
-    }
-}
-
-fn scan_cache_dir_lightweight(
+/// Iteratively scans a regenerable cache directory in full, with no file-count
+/// cap and no bundling/truncation. Every regular file emits its own
+/// [`SpaceFileRecord`] with its real relative path and physical attributes.
+#[allow(clippy::too_many_arguments)]
+fn scan_cache_dir_full(
     dir: &Path,
     rel_cache_dir: &str,
     start_depth: usize,
     visited: &mut HashSet<PathBuf>,
+    records: &mut Vec<SpaceFileRecord>,
     complete: &mut bool,
-) -> CacheDirScan {
-    let mut scan = CacheDirScan::new();
+    counter: &mut u64,
+) {
     let mut stack: Vec<(PathBuf, String, usize)> =
         vec![(dir.to_path_buf(), rel_cache_dir.to_string(), start_depth)];
     while let Some((dir, rel_base, depth)) = stack.pop() {
         if depth > MAX_SCAN_DEPTH {
+            push_unreadable(records, &format!("scan depth limit exceeded: {rel_base}"));
+            *complete = false;
             continue;
         }
         let identity = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
@@ -744,6 +950,7 @@ fn scan_cache_dir_lightweight(
         let read = match fs::read_dir(&dir) {
             Ok(r) => r,
             Err(_) => {
+                push_unreadable(records, &rel_base);
                 *complete = false;
                 continue;
             }
@@ -760,34 +967,46 @@ fn scan_cache_dir_lightweight(
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => {
+                    let rel = entry_rel(&entry, rel_base.as_str());
+                    push_unreadable(records, &rel);
                     *complete = false;
                     continue;
                 }
             };
-            if is_symlink_or_reparse(&meta) {
+            if meta.file_type().is_symlink() {
+                let rel = entry_rel(&entry, rel_base.as_str());
+                push_symlink_loop(records, &rel);
                 continue;
             }
             if !meta.is_dir() && crate::is_cloud_placeholder(&meta) {
                 continue;
             }
+            if is_symlink_or_reparse(&meta) {
+                let rel = entry_rel(&entry, rel_base.as_str());
+                push_symlink_loop(records, &rel);
+                continue;
+            }
             if meta.is_dir() {
-                if depth >= MAX_SCAN_DEPTH {
-                    continue;
-                }
                 let os_name = entry.file_name();
                 let name = os_name.to_string_lossy();
+                let rel = format_rel(rel_base.as_str(), &name);
+                if depth >= MAX_SCAN_DEPTH {
+                    push_unreadable(records, &format!("scan depth limit exceeded: {rel}"));
+                    *complete = false;
+                    continue;
+                }
                 if is_vcs_or_offline_skip_dir(&name) {
                     continue;
                 }
-                let rel = format!("{rel_base}/{name}");
                 let child_path = entry.path();
                 stack.push((child_path, rel, depth + 1));
             } else if meta.is_file() {
-                scan.record_file(&entry, &rel_base, meta);
+                let rel = entry_rel(&entry, rel_base.as_str());
+                let full_path = entry.path();
+                push_regular_file_record(&full_path, rel, &meta, records, counter);
             }
         }
     }
-    scan
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,7 +1020,8 @@ fn walk_workspace(
     counter: &mut u64,
 ) {
     if depth > MAX_SCAN_DEPTH {
-        push_symlink_loop(records, rel_base);
+        push_unreadable(records, &format!("scan depth limit exceeded: {rel_base}"));
+        *complete = false;
         return;
     }
     let identity = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -858,10 +1078,13 @@ fn walk_workspace(
             }
             if depth >= MAX_SCAN_DEPTH {
                 let rel = format_rel(rel_base, &name);
-                push_symlink_loop(records, &rel);
+                push_unreadable(records, &format!("scan depth limit exceeded: {rel}"));
+                *complete = false;
                 continue;
             }
-            let is_cache = is_regenerable_cache_dir(&name);
+            let parent_name = rel_base.rsplit('/').next().unwrap_or("");
+            let is_cache = is_regenerable_cache_dir(&name)
+                || (!parent_name.is_empty() && is_regenerable_cache_dir_pair(parent_name, &name));
             let rel = if rel_base.is_empty() {
                 name.into_owned()
             } else {
@@ -869,35 +1092,15 @@ fn walk_workspace(
             };
             let child_path = entry.path();
             if is_cache {
-                let cache_scan =
-                    scan_cache_dir_lightweight(&child_path, &rel, depth + 1, visited, complete);
-                if cache_scan.bundled {
-                    *counter += 1;
-                    records.push(SpaceFileRecord {
-                        rel_path: format!("{rel}/__diffspan_cache_bundle__.tmp"),
-                        physical_id: Some(PhysicalObjectId {
-                            volume_id: 0,
-                            object_id: *counter,
-                        }),
-                        logical_bytes: cache_scan.total_bytes,
-                        allocated_bytes: cache_scan.total_bytes,
-                        is_sparse: false,
-                        unreadable: false,
-                        symlink_loop: false,
-                        bytes: None,
-                        hint_digest: None,
-                    });
-                } else {
-                    for (entry_path, entry_rel, entry_meta) in cache_scan.small_entries {
-                        push_regular_file_record(
-                            &entry_path,
-                            entry_rel,
-                            &entry_meta,
-                            records,
-                            counter,
-                        );
-                    }
-                }
+                scan_cache_dir_full(
+                    &child_path,
+                    &rel,
+                    depth + 1,
+                    visited,
+                    records,
+                    complete,
+                    counter,
+                );
                 continue;
             }
             walk_workspace(
@@ -948,15 +1151,20 @@ pub fn scan_real_directory(root: &Path) -> (Vec<SpaceFileRecord>, bool) {
 /// Scans a workspace directory tree with VCS and regenerable-cache pruning.
 ///
 /// Skips `.git` and `offline-cache` directories (ASCII case-insensitive), and
-/// walks regenerable build/environment cache directories (`target`,
-/// `node_modules`, `.venv`, `venv`, `__pycache__`, `Intermediate`,
-/// `DerivedDataCache`, `.next`, `.turbo`, `.pytest_cache`, `.mypy_cache`,
-/// `.ruff_cache`) using lightweight `DirEntry::metadata()` calls only. Cache
-/// directories with at most 32 regular files emit normal [`SpaceFileRecord`]
-/// entries; once more than 32 files are present, per-file physical-identity
-/// handles are skipped and a single aggregated record
-/// `<rel_cache_dir>/__diffspan_cache_bundle__.tmp` is emitted with both
-/// `logical_bytes` and `allocated_bytes` equal to the summed byte total.
+/// recognizes regenerable build/environment cache directories (`target`,
+/// `node_modules`, `.venv`, `venv`, `dist`, `build`, `.cache`,
+/// `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.turbo`,
+/// `.next`, `.gradle`, `.pnpm-store`, `pnpm-store`, `npm-cache`,
+/// `intermediate`, `deriveddatacache`, `cmake-build-debug`,
+/// `cmake-build-release`, dynamic `-staging`, `-unpacked`, `extract-`, and
+/// `test-sandbox-` names, plus nested pair patterns such as
+/// `.cargo/registry`).
+///
+/// Cache directories are traversed in full with no file-count cap and zero
+/// 32-file collapse: every regular file, whether the 1st, 33rd, or 801st,
+/// retains its own [`SpaceFileRecord`] with its real relative path, physical
+/// identity, logical bytes, allocated bytes, and sparse flag. No aggregated
+/// `__diffspan_cache_bundle__.tmp` record is ever synthesized.
 ///
 /// Never follows symlinks or Windows NTFS reparse points/junctions and enforces
 /// a maximum recursion depth of 64 plus a canonical visited-directory set.
@@ -1772,7 +1980,10 @@ mod tests {
 
         assert!(complete);
         assert!(records.iter().all(|r| !r.rel_path.starts_with(".git/")));
-        assert_eq!(records.len(), 5);
+        assert!(records
+            .iter()
+            .all(|r| !r.rel_path.ends_with("__diffspan_cache_bundle__.tmp")));
+        assert_eq!(records.len(), 1 + 3 + 40);
 
         let src_rec = records
             .iter()
@@ -1795,13 +2006,12 @@ mod tests {
             .iter()
             .filter(|r| r.rel_path.starts_with("node_modules/"))
             .collect();
-        assert_eq!(nm_recs.len(), 1);
-        assert_eq!(
-            nm_recs[0].rel_path,
-            "node_modules/__diffspan_cache_bundle__.tmp"
-        );
-        assert_eq!(nm_recs[0].logical_bytes, expected_nm_bytes);
-        assert_eq!(nm_recs[0].allocated_bytes, expected_nm_bytes);
+        assert_eq!(nm_recs.len(), 40);
+        assert!(nm_recs
+            .iter()
+            .all(|r| !r.rel_path.ends_with("__diffspan_cache_bundle__.tmp")));
+        let nm_bytes: u64 = nm_recs.iter().map(|r| r.logical_bytes).sum();
+        assert_eq!(nm_bytes, expected_nm_bytes);
 
         let total_logical: u64 = records.iter().map(|r| r.logical_bytes).sum();
         assert_eq!(
@@ -2480,5 +2690,163 @@ mod tests {
         );
         let zero = png_header_with_dimensions(0, 0);
         assert!(compute_image_perceptual_hash(&zero, PerceptualHashAlg::Average).is_err());
+    }
+
+    #[test]
+    fn workspace_scan_preserves_820_cache_files_and_deep_protected_file() {
+        let base = std::env::temp_dir().join(format!(
+            "space_dups_ws_820_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("node_modules")).unwrap();
+        for i in 0..820usize {
+            let rel = format!("node_modules/f_{i:04}.js");
+            fs::write(base.join(rel), vec![3u8; 2048]).unwrap();
+        }
+
+        let deep_rel = "target/debug/a/b/c/d/e/f/report.pdf";
+        fs::create_dir_all(base.join("target/debug/a/b/c/d/e/f")).unwrap();
+        fs::write(base.join(deep_rel), vec![9u8; 4096]).unwrap();
+
+        let (records, complete) = scan_real_directory_for_workspace(&base);
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(complete);
+        assert!(records
+            .iter()
+            .all(|r| !r.rel_path.ends_with("__diffspan_cache_bundle__.tmp")));
+        assert_eq!(records.len(), 821);
+
+        let nm_recs: Vec<&SpaceFileRecord> = records
+            .iter()
+            .filter(|r| r.rel_path.starts_with("node_modules/"))
+            .collect();
+        assert_eq!(nm_recs.len(), 820);
+        let nm_bytes: u64 = nm_recs.iter().map(|r| r.logical_bytes).sum();
+        assert_eq!(nm_bytes, 1_679_360);
+
+        let deep_rec = records
+            .iter()
+            .find(|r| r.rel_path == deep_rel)
+            .expect("deep protected file must be preserved");
+        assert_eq!(deep_rec.logical_bytes, 4096);
+
+        let total_logical: u64 = records.iter().map(|r| r.logical_bytes).sum();
+        assert_eq!(total_logical, 1_679_360 + 4096);
+    }
+
+    #[test]
+    fn hardlink_delete_metrics_distinguish_logical_allocated_and_volume_delta() {
+        let base = std::env::temp_dir().join(format!(
+            "space_dups_hardlink_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let first = base.join("first.bin");
+        let second = base.join("second.bin");
+        fs::write(&first, vec![7u8; 8192]).unwrap();
+        fs::hard_link(&first, &second).unwrap();
+
+        assert_eq!(probe_link_count(&first), Some(2));
+        let first_snap =
+            snapshot_file_for_release_metrics(&first).expect("hardlink snapshot must exist");
+        assert_eq!(first_snap.link_count, 2);
+
+        let first_metrics = compute_space_release_metrics(&[first_snap], None, None);
+        assert_eq!(first_metrics.deleted_logical_bytes, 8192);
+        assert_eq!(first_metrics.freed_allocated_bytes, 0);
+        assert_eq!(first_metrics.volume_free_delta_bytes, None);
+        assert!(first_metrics.allocated_bytes_verified);
+
+        fs::remove_file(&first).unwrap();
+        assert_eq!(probe_link_count(&second), Some(1));
+        let final_snap =
+            snapshot_file_for_release_metrics(&second).expect("final link snapshot must exist");
+        assert_eq!(final_snap.link_count, 1);
+        assert!(final_snap.allocated_bytes > 0);
+
+        let final_metrics =
+            compute_space_release_metrics(std::slice::from_ref(&final_snap), None, None);
+        assert_eq!(final_metrics.deleted_logical_bytes, 8192);
+        assert_eq!(
+            final_metrics.freed_allocated_bytes,
+            final_snap.allocated_bytes
+        );
+        assert_eq!(final_metrics.volume_free_delta_bytes, None);
+        assert!(final_metrics.allocated_bytes_verified);
+
+        let free = probe_volume_free_bytes(&base).expect("volume free bytes must be available");
+        assert!(free > 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sparse_file_release_metrics_separate_logical_allocated_and_volume_delta() {
+        let snapshot = DeletedFileSnapshot {
+            physical_id: None,
+            logical_bytes: 1_048_576,
+            allocated_bytes: 4096,
+            link_count: 1,
+        };
+        let metrics = compute_space_release_metrics(
+            std::slice::from_ref(&snapshot),
+            Some(10_000_000),
+            Some(10_008_192),
+        );
+        assert_eq!(metrics.deleted_logical_bytes, 1_048_576);
+        assert_eq!(metrics.freed_allocated_bytes, 4096);
+        assert_eq!(metrics.volume_free_delta_bytes, Some(8192));
+        assert!(metrics.allocated_bytes_verified);
+        assert_ne!(metrics.deleted_logical_bytes, metrics.freed_allocated_bytes);
+
+        let without_volume = compute_space_release_metrics(&[snapshot], None, None);
+        assert_eq!(without_volume.deleted_logical_bytes, 1_048_576);
+        assert_eq!(without_volume.freed_allocated_bytes, 4096);
+        assert_eq!(without_volume.volume_free_delta_bytes, None);
+        assert!(without_volume.allocated_bytes_verified);
+    }
+
+    #[test]
+    fn unverified_zero_link_snapshot_does_not_claim_allocated_release() {
+        let snapshot = DeletedFileSnapshot {
+            physical_id: None,
+            logical_bytes: 1_048_576,
+            allocated_bytes: 4096,
+            link_count: 0,
+        };
+        let metrics =
+            compute_space_release_metrics(&[snapshot], Some(10_000_000), Some(10_008_192));
+        assert!(!metrics.allocated_bytes_verified);
+        assert_eq!(metrics.freed_allocated_bytes, 0);
+        assert_eq!(metrics.deleted_logical_bytes, 1_048_576);
+        assert!(metrics.deleted_logical_bytes > 0);
+        assert_eq!(metrics.volume_free_delta_bytes, None);
+    }
+
+    #[test]
+    fn scan_cache_dir_exceeding_max_depth_records_explicit_skip_reason_and_incomplete() {
+        let base = std::env::temp_dir().join(format!("sdmd{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut nested = base.join("target");
+        for _ in 0..66 {
+            nested.push("a");
+        }
+        fs::create_dir_all(&nested).unwrap();
+
+        let (records, complete) = scan_real_directory_for_workspace(&base);
+        let report = compute_space_tree(&records);
+        assert!(!complete);
+        assert!(!report.complete);
+        assert!(report
+            .unknown_entries
+            .iter()
+            .any(|e| e.starts_with("scan depth limit exceeded:")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

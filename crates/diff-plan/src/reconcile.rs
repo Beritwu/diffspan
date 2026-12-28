@@ -390,30 +390,30 @@ fn derive_one(
 
     let noop_allowed = match &step.action {
         StepActionKind::SyntheticRename { .. } => match target {
-            Some(snapshot) => !snapshot
+            Some(snapshot) => snapshot
                 .live_rev
                 .as_ref()
-                .is_some_and(|rev| rev != &step.expected_after_rev),
+                .is_none_or(|rev| rev == &step.expected_after_rev),
             None => false,
         },
         StepActionKind::SyntheticDelete => false,
         StepActionKind::SyntheticCreate => match target {
             Some(snapshot) => {
                 snapshot.present
-                    && !snapshot
+                    && snapshot
                         .live_rev
                         .as_ref()
-                        .is_some_and(|rev| rev != &step.expected_after_rev)
+                        .is_none_or(|rev| rev == &step.expected_after_rev)
             }
             None => false,
         },
         StepActionKind::OverwriteFile => match target {
             Some(snapshot) => {
                 snapshot.present
-                    && !snapshot
+                    && snapshot
                         .live_rev
                         .as_ref()
-                        .is_some_and(|rev| rev != &step.expected_after_rev)
+                        .is_none_or(|rev| rev == &step.expected_after_rev)
             }
             None => true,
         },
