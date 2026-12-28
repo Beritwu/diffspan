@@ -1,6 +1,6 @@
 [package]
 name = "diff-plan"
-description = "Read-only three-way merge and patch preview planner for DiffSpan"
+description = "Core DiffSpan merge, patch preview, approval, commit, and undo primitives"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

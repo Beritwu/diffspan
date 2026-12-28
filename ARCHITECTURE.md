@@ -1,0 +1,65 @@
+# DiffSpan architecture
+
+DiffSpan is a Cargo workspace. The crates split into a **core deterministic
+engine** and **upper-level workflow / host integration**. Comparison verdicts
+always come from the core. Workflow modules may organize, archive, or write
+only through explicit, journaled operations.
+
+## Core engine
+
+| Crate | Role |
+| --- | --- |
+| `diff-core` | Byte, text, and CSV/compound-CSV comparison. Fail-closed verdicts: incomplete coverage stays `unknown`. Text decoding covers UTF-8, UTF-16 with BOM, and GB18030. |
+| `diff-formats` | Structural parsers for JSON, JSONL, XML, XLSX/XLSM, HTML tables, DOCX/PPTX/PDF/legacy DOC, archives, images, media, SQLite, Parquet, source syntax, and optional local OCR (`DIFFSPAN_OCR_MODEL_DIR`). |
+| `diff-local` | Directory enumeration, pairing, snapshots, watch, history, physical-identity/allocated-size probes, exact duplicate detection, cloud-placeholder guards, and space-timeline accounting. Enabled by the `directory` feature. |
+| `diff-plan` | Three-way merge preview, patch preview, approval binding, preflight, single-file commit, reconcile, and undo. |
+| `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools. |
+
+Safety properties that belong to this layer:
+
+- Byte identity and semantic equivalence are independent.
+- Partial scans, budget exhaustion, and parse failures never become proof of equality.
+- Office/PDF extraction reports visible text separately from original package bytes.
+- Draft and cleanup coverage checks inspect embedded Office media, drawings, charts, macros, and formulas; incomplete structural coverage blocks automated deletion.
+- Writeback goes through staged, journaled commit/undo with read-back verification.
+
+## Workflow and host integration
+
+These modules live mainly in `diff-sdk` and are consumed by `diff-cli` /
+`diffspan`. They are kept in the open-source tree.
+
+| Surface | Role |
+| --- | --- |
+| `ai_draft_groups`, `multi_draft_composer` | Content-addressed draft grouping, unique-paragraph protection, and `SubstantiveRewrite` confirmation before Save-As. |
+| `desktop_organizer_flows`, `git_style_organizer` | Offline space cleanup and Git-style draft folding with quarantine/archive and undo. Code-repository roots are exempted from rewrite. |
+| `work_product_guard`, `app_residual` | Work-product auto-protection (models, experiment outputs, design/CAD/source assets, generated media), audited directory cleanup/re-verification, and read-only cross-platform residual app-cache scanning with host-path redaction. |
+| `cleanup_quarantine`, `workbench_hub` | Preflighted sandbox quarantine, tree-manifest and revision-verified restore (including alternate paths), digest-confirmed purge, and the idempotent long-term savings ledger with hardlink-aware release metrics. |
+| `desktop_workbench_readonly`, `host_workspace_pilot`, `stale_recheck` | Desktop comparison shell and host workspace pilot. Gated by `legacy-enterprise`. |
+| `secret_vault`, `dsvault_container`, `vault_cli` | Local encrypted vault and `.dsvault` edit sessions. |
+| `sync_endpoint_engine`, `sync_conflict_soak` | Two-device sync engines. Gated by `multi-device-sync`. |
+| `writeback_transaction`, `tree_restore_engine` | Journaled writeback, tree restore, and undo. |
+
+Workflow safety properties:
+
+- Quarantine never follows symlinks/reparse points, journals intent before moving, verifies restore bytes and directory manifests, and requires a digest-bound confirmation token before permanent purge. Release accounting reports logical bytes, hardlink-aware allocated bytes, and volume free-space delta as separate measurements.
+- Work-product protection runs before any cache rule; candidate directory cleanup is audited and re-verified before selection, and residual app-cache scans redact all host paths with fail-closed read-only discovery.
+
+`diff-cli` ships two binaries:
+
+- `diff-cli` — JSON/JSONL protocol (`compare`, `batch`, `jsonl`, `session`, `facts`, `vault`, …).
+- `diffspan` — positional compare, `diffspan mcp`, and vault/open/run.
+
+`diff-plan-cli` is a JSON dispatcher for plan operations (`merge_preview`, `patch_preview`, `plan_approval`, `preflight`, `commit`, `reconcile`, `undo`).
+
+## Feature flags
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `directory` | on for `diff-cli` / `diff-mcp`; off for `diff-sdk` | Local directory comparison and related stores. |
+| `cli-legacy` | off | Enables `diff-cli local-op`. |
+| `cabi` | off | C ABI exports. |
+| `eval-lab` | off | Evaluation/benchmark modules. |
+| `multi-device-sync` | off | Sync engines. |
+| `legacy-enterprise` | off | Enables `multi-device-sync` plus workbench/pilot/stale-recheck modules. |
+
+See [README.md](README.md) for CLI and MCP usage.

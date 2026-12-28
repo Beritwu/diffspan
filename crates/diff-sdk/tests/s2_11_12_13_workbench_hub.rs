@@ -1,5 +1,3 @@
-#![cfg(feature = "directory")]
-
 //! Integration coverage for Stage 2 Items 11, 12 and 13 in
 //! `diff_sdk::workbench_hub`.
 //!
@@ -14,6 +12,7 @@
 //!   exact percentages use known totals, pause cursors survive reload, and
 //!   silenced alerts survive reload and restore back to active.
 
+#![cfg(feature = "directory")]
 #![forbid(unsafe_code)]
 
 use diff_core::ContentRevision;

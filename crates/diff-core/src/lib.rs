@@ -1,17 +1,21 @@
-//! Diff Engine core: a headless, read-only comparison kernel.
+//! Core DiffSpan comparison kernel.
 //!
-//! The crate is organised in three layers:
+//! This crate is the deterministic, fail-closed comparison engine. It does
+//! not walk directories, parse Office packages, or mutate a workspace.
 //!
 //! * [`model`] — the versioned request/result contract shared by all
 //!   callers and adapters.
 //! * [`bytes`] — exact byte verification and located byte ranges.
 //! * [`text`] — unified text rules (case, whitespace, line endings, regex
 //!   replacements), original-byte mapping, alignment and cancellation.
-//! * [`csv`] — keyed table comparison over `ca-table`, exact decimal
+//!   Text decoding accepts strict UTF-8, UTF-16 with BOM, and GB18030.
+//! * [`csv`] / [`compound_csv`] — keyed table comparison with exact decimal
 //!   tolerance, original cell spans and type fallback recording.
 //!
 //! [`engine::compare_pair`] orchestrates the layers for a request. Every
-//! result is read-only: `applicable` is always `false`.
+//! comparison result is read-only: `applicable` is always `false`.
+//! Incomplete coverage, cancellation, and decode failures stay `unknown`;
+//! they are never promoted to `same` or `equivalent`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

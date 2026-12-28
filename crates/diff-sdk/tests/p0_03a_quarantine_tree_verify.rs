@@ -528,9 +528,7 @@ fn e8_table13_legacy_missing_revision_or_empty_dir_manifest_refused_and_unverifi
 
     let mut reopened = open_executor(&root, &staging);
     assert!(reopened.restore_item("legacy.txt", None).is_err());
-    assert!(reopened
-        .restore_item("legacy_empty_dir", None)
-        .is_err());
+    assert!(reopened.restore_item("legacy_empty_dir", None).is_err());
     assert!(!root.join("legacy.txt").exists());
     assert!(!root.join("legacy_empty_dir").exists());
     assert_eq!(fs::read(&staged_file).unwrap(), file_bytes);
@@ -583,15 +581,11 @@ fn confirmed_purge_enforces_token_drift_and_three_metric_release() {
     let staged = staging.join(&rec.staging_rel);
     let targets = [rel.to_string()];
 
-    let plan = exec
-        .prepare_purge(Some(&targets))
-        .expect("prepare purge");
+    let plan = exec.prepare_purge(Some(&targets)).expect("prepare purge");
     assert!(exec
         .confirm_purge(&plan, &plan.confirmation_token, false)
         .is_err());
-    assert!(exec
-        .confirm_purge(&plan, "wrong-token", true)
-        .is_err());
+    assert!(exec.confirm_purge(&plan, "wrong-token", true).is_err());
     assert!(staged.exists());
 
     let mutated = b"tampered after preview".to_vec();

@@ -608,8 +608,8 @@ pub(crate) struct PurgeFileProbe {
 /// reparse points, and non-file paths.
 #[cfg(feature = "directory")]
 pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
     if is_symlink_or_reparse(&meta) {
         return Err(format!(
             "symlink or reparse point {} is not supported for purge",
@@ -636,8 +636,8 @@ pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, Str
 pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
     use std::os::unix::fs::MetadataExt;
 
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
     if is_symlink_or_reparse(&meta) {
         return Err(format!(
             "symlink or reparse point {} is not supported for purge",
@@ -662,8 +662,8 @@ pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, Str
 /// reparse points, and non-file paths.
 #[cfg(all(not(feature = "directory"), not(unix)))]
 pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
     if is_symlink_or_reparse(&meta) {
         return Err(format!(
             "symlink or reparse point {} is not supported for purge",
@@ -687,8 +687,8 @@ pub(crate) fn snapshot_file_for_purge(path: &Path) -> Result<PurgeFileProbe, Str
 /// Collect purge probes for every regular file below `root` using an iterative
 /// DFS, sorted by path and rejecting any symlink, reparse point, or cycle.
 pub(crate) fn collect_tree_purge_probes(root: &Path) -> Result<Vec<PurgeFileProbe>, String> {
-    let root_meta = fs::symlink_metadata(root)
-        .map_err(|e| format!("metadata {}: {e}", root.display()))?;
+    let root_meta =
+        fs::symlink_metadata(root).map_err(|e| format!("metadata {}: {e}", root.display()))?;
     if is_symlink_or_reparse(&root_meta) {
         return Err(format!(
             "symlink or reparse point {} is not supported for purge",
@@ -709,8 +709,8 @@ pub(crate) fn collect_tree_purge_probes(root: &Path) -> Result<Vec<PurgeFileProb
     let mut visited = BTreeSet::new();
     let mut probes: Vec<(PathBuf, PurgeFileProbe)> = Vec::new();
     while let Some(dir) = stack.pop() {
-        let canon = fs::canonicalize(&dir)
-            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        let canon =
+            fs::canonicalize(&dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
         if !visited.insert(canon) {
             return Err(format!("directory cycle detected at {}", dir.display()));
         }
@@ -776,11 +776,10 @@ pub(crate) fn compute_purge_release_metrics(
         }
         match probe.physical_id {
             Some(id) => {
-                let entry = groups.entry(id).or_insert((
-                    0,
-                    probe.allocated_bytes,
-                    probe.link_count,
-                ));
+                let entry =
+                    groups
+                        .entry(id)
+                        .or_insert((0, probe.allocated_bytes, probe.link_count));
                 entry.0 = entry.0.saturating_add(1);
                 entry.1 = entry.1.min(probe.allocated_bytes);
                 entry.2 = entry.2.min(probe.link_count);
@@ -821,8 +820,8 @@ pub(crate) fn compute_purge_release_metrics(
 /// points. Directory trees are verified to contain zero symlinks/reparse
 /// points before any deletion begins.
 pub(crate) fn remove_path_no_symlink_follow(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
     if is_symlink_or_reparse(&meta) {
         return Err(format!(
             "refusing to remove symlink or reparse point {}",
@@ -844,8 +843,8 @@ pub(crate) fn remove_path_no_symlink_follow(path: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     while let Some(dir) = stack.pop() {
-        let canon = fs::canonicalize(&dir)
-            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        let canon =
+            fs::canonicalize(&dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
         if !visited.insert(canon) {
             return Err(format!("directory cycle detected at {}", dir.display()));
         }
@@ -881,7 +880,7 @@ pub(crate) fn remove_path_no_symlink_follow(path: &Path) -> Result<(), String> {
     for file in files {
         fs::remove_file(&file).map_err(|e| format!("remove file {}: {e}", file.display()))?;
     }
-    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in dirs {
         fs::remove_dir(&dir).map_err(|e| format!("remove dir {}: {e}", dir.display()))?;
     }
@@ -968,8 +967,8 @@ pub(crate) fn copy_unverified_path_readonly(
     let mut dir_rels = BTreeSet::new();
     let mut file_rels: Vec<(PathBuf, String)> = Vec::new();
     while let Some((dir, rel)) = stack.pop() {
-        let canon = fs::canonicalize(&dir)
-            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+        let canon =
+            fs::canonicalize(&dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
         if !visited.insert(canon) {
             return Err(format!("directory cycle detected at {}", dir.display()));
         }
@@ -1021,8 +1020,7 @@ pub(crate) fn copy_unverified_path_readonly(
     for (src, rel) in file_rels {
         let dst = dest.join(&rel);
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create destination parent: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create destination parent: {e}"))?;
         }
         let bytes = fs::read(&src).map_err(|e| format!("read staged: {e}"))?;
         fs::copy(&src, &dst).map_err(|e| format!("copy staged file: {e}"))?;
@@ -1300,7 +1298,7 @@ fn is_read_only(path: &Path, is_dir: bool) -> bool {
             // A directory needs write permission on itself to be removable.
             return mode & 0o200 == 0;
         }
-        return mode & 0o222 == 0;
+        mode & 0o222 == 0
     }
     #[cfg(not(unix))]
     {
@@ -1832,6 +1830,7 @@ impl QuarantineSandboxExecutor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_record_with_revision(
         &mut self,
         kind: JournalRecordKind,
@@ -2193,8 +2192,7 @@ impl QuarantineSandboxExecutor {
             let expected = original_revision.as_ref().ok_or_else(|| {
                 format!("legacy quarantine for `{rel_norm}` has no original revision")
             })?;
-            let staged_file = fs::File::open(&staged)
-                .map_err(|e| format!("open staged: {e}"))?;
+            let staged_file = fs::File::open(&staged).map_err(|e| format!("open staged: {e}"))?;
             let staged_revision = ContentRevision::of_reader(staged_file)
                 .map_err(|e| format!("revision staged: {e}"))?;
             if &staged_revision != expected {
@@ -2310,8 +2308,8 @@ impl QuarantineSandboxExecutor {
             let expected = original_revision.as_ref().ok_or_else(|| {
                 format!("legacy quarantine for `{rel_norm}` has no original revision")
             })?;
-            let restored_file = fs::File::open(&target)
-                .map_err(|e| format!("open restored: {e}"))?;
+            let restored_file =
+                fs::File::open(&target).map_err(|e| format!("open restored: {e}"))?;
             let restored_revision = ContentRevision::of_reader(restored_file)
                 .map_err(|e| format!("revision restored: {e}"))?;
             exact_ok && &restored_revision == expected
@@ -2379,15 +2377,13 @@ impl QuarantineSandboxExecutor {
                         || !record.tree_dirs.is_empty()
                         || record.original_revision.as_ref()
                             == Some(&digest_tree_manifest(&BTreeMap::new(), &BTreeSet::new()));
-                    manifest_proof
-                        && entries == record.tree_entries
-                        && dirs == record.tree_dirs
+                    manifest_proof && entries == record.tree_entries && dirs == record.tree_dirs
                 } else {
                     let expected = record.original_revision.as_ref().ok_or_else(|| {
                         format!("legacy quarantine for `{rel}` has no original revision")
                     })?;
-                    let file = fs::File::open(&original)
-                        .map_err(|e| format!("open restored: {e}"))?;
+                    let file =
+                        fs::File::open(&original).map_err(|e| format!("open restored: {e}"))?;
                     let revision = ContentRevision::of_reader(file)
                         .map_err(|e| format!("revision restored: {e}"))?;
                     &revision == expected
@@ -2581,9 +2577,7 @@ impl QuarantineSandboxExecutor {
                     fs::canonicalize(dest_path.parent().unwrap_or(dest_path)),
                     fs::canonicalize(&staged),
                 ) {
-                    (Ok(dest_parent), Ok(staged_canon)) => {
-                        dest_parent.starts_with(&staged_canon)
-                    }
+                    (Ok(dest_parent), Ok(staged_canon)) => dest_parent.starts_with(&staged_canon),
                     _ => false,
                 }
             }
@@ -2833,10 +2827,7 @@ impl QuarantineSandboxExecutor {
                 (revision, probes)
             } else {
                 if !meta.is_file() {
-                    return Err(format!(
-                        "staged item {} is not a file",
-                        staged.display()
-                    ));
+                    return Err(format!("staged item {} is not a file", staged.display()));
                 }
                 let revision = digest_file(&staged)?;
                 if let Some(expected) = &original_revision {
@@ -3477,9 +3468,7 @@ mod tests {
                 .records
                 .iter_mut()
                 .rev()
-                .find(|r| {
-                    r.rel_path == "empty-legacy" && r.kind == JournalRecordKind::Quarantined
-                })
+                .find(|r| r.rel_path == "empty-legacy" && r.kind == JournalRecordKind::Quarantined)
                 .expect("legacy quarantine record");
             record.original_revision = None;
             record.tree_entries.clear();
@@ -3512,9 +3501,7 @@ mod tests {
             record.original_revision = None;
         }
         let dest = root.join("exported.bin");
-        let receipt = executor
-            .save_unverified_copy("legacy.bin", &dest)
-            .unwrap();
+        let receipt = executor.save_unverified_copy("legacy.bin", &dest).unwrap();
         assert!(!receipt.verified_against_original);
         assert!(!receipt.is_dir);
         assert_eq!(receipt.copied_bytes, b"legacy bytes".len() as u64);
@@ -3542,9 +3529,7 @@ mod tests {
             .is_err());
         assert!(a_staged.exists() && b_staged.exists());
 
-        assert!(executor
-            .confirm_purge(&plan, "bad-token", true)
-            .is_err());
+        assert!(executor.confirm_purge(&plan, "bad-token", true).is_err());
         assert!(a_staged.exists() && b_staged.exists());
 
         // Drift after preview must abort before deleting any item.
@@ -3557,14 +3542,20 @@ mod tests {
             err.contains("drifted") || err.contains("does not match"),
             "unexpected error: {err}"
         );
-        assert!(a_staged.exists(), "drift must abort before deleting any item");
+        assert!(
+            a_staged.exists(),
+            "drift must abort before deleting any item"
+        );
         assert!(b_staged.exists());
         fs::write(&b_staged, original_b).unwrap();
 
         let receipt = executor
             .confirm_purge(&plan, &plan.confirmation_token, true)
             .unwrap();
-        assert_eq!(receipt.purged, vec!["a.bin".to_string(), "b.bin".to_string()]);
+        assert_eq!(
+            receipt.purged,
+            vec!["a.bin".to_string(), "b.bin".to_string()]
+        );
         assert_eq!(receipt.total_bytes, 10);
         assert!(!a_staged.exists() && !b_staged.exists());
         assert!(executor
@@ -3656,7 +3647,10 @@ mod tests {
             first.space_release_metrics.freed_allocated_bytes,
             first.space_release_metrics.deleted_logical_bytes
         );
-        assert!(first.space_release_metrics.volume_free_delta_bytes.is_none());
+        assert!(first
+            .space_release_metrics
+            .volume_free_delta_bytes
+            .is_none());
 
         let (root2, mut single_executor) = new_executor("purge-single-unverified");
         fs::write(single_executor.cleanup_root.join("single.bin"), &payload).unwrap();
@@ -3673,7 +3667,10 @@ mod tests {
             single.space_release_metrics.freed_allocated_bytes,
             single.space_release_metrics.deleted_logical_bytes
         );
-        assert!(single.space_release_metrics.volume_free_delta_bytes.is_none());
+        assert!(single
+            .space_release_metrics
+            .volume_free_delta_bytes
+            .is_none());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);

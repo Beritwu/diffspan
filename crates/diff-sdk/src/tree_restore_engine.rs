@@ -700,15 +700,17 @@ pub fn preview_restore(
                     already_present.push(entry.path.clone());
                     continue;
                 }
-                if authorization.is_overwrite_authorized(&entry.path, observed.revision.as_ref())
-                {
+                if authorization.is_overwrite_authorized(&entry.path, observed.revision.as_ref()) {
                     if entry.kind == SnapshotEntryKind::File {
                         required_bytes += entry.size_bytes;
                     }
                     executable.push(entry);
                     continue;
                 }
-                let reason = if authorization.authorized_overwrites.contains_key(&entry.path) {
+                let reason = if authorization
+                    .authorized_overwrites
+                    .contains_key(&entry.path)
+                {
                     format!(
                         "destination content differs from the authorized revision for `{}`",
                         entry.path
@@ -719,7 +721,10 @@ pub fn preview_restore(
                         entry.path
                     )
                 } else {
-                    format!("missing per-path overwrite authorization for `{}`", entry.path)
+                    format!(
+                        "missing per-path overwrite authorization for `{}`",
+                        entry.path
+                    )
                 };
                 overwrite_blocks.push(OverwriteBlock {
                     path: entry.path.clone(),
@@ -1197,11 +1202,10 @@ fn verify_pre_overwrite_authorization(
                         path: planned.path.clone(),
                         source: e,
                     })?;
-                if planned.kind == SnapshotEntryKind::File
-                    && planned.revision.as_ref() == Some(&current_rev)
+                if (planned.kind == SnapshotEntryKind::File
+                    && planned.revision.as_ref() == Some(&current_rev))
+                    || authorization.is_overwrite_authorized(&planned.path, Some(&current_rev))
                 {
-                    Ok(())
-                } else if authorization.is_overwrite_authorized(&planned.path, Some(&current_rev)) {
                     Ok(())
                 } else {
                     Err(RestoreError::Blocked {
@@ -1213,9 +1217,7 @@ fn verify_pre_overwrite_authorization(
                 }
             } else if meta.is_dir() && planned.kind == SnapshotEntryKind::Directory {
                 Ok(())
-            } else if meta.file_type().is_symlink()
-                && planned.kind == SnapshotEntryKind::Symlink
-            {
+            } else if meta.file_type().is_symlink() && planned.kind == SnapshotEntryKind::Symlink {
                 let current_target = fs::read_link(dest_path)
                     .ok()
                     .map(|t| t.to_string_lossy().to_string());
@@ -1383,11 +1385,7 @@ pub fn execute_staged_restore(
                         source: e,
                     })?;
                 }
-                if let Err(error) =
-                    verify_pre_overwrite_authorization(&dest_path, planned, authorization)
-                {
-                    return Err(error);
-                }
+                verify_pre_overwrite_authorization(&dest_path, planned, authorization)?;
                 let degraded = create_link(&dest_path, &target).map_err(|e| RestoreError::Io {
                     path: planned.path.clone(),
                     source: e,
@@ -1835,7 +1833,9 @@ mod tests {
         assert!(broad.blocked);
         assert_eq!(broad.overwrite_blocks.len(), 1);
         assert!(broad.blocking_reasons.iter().any(|reason| {
-            reason.contains("overwrite requires explicit per-path target revision authorization: f.txt")
+            reason.contains(
+                "overwrite requires explicit per-path target revision authorization: f.txt",
+            )
         }));
 
         let authorized = preview_restore(
@@ -1933,8 +1933,7 @@ mod tests {
             entries: Vec::new(),
         };
 
-        let mut digest_snap =
-            TreeSnapshot::new(1, "g1", 10, true, vec![file_entry("a.txt", b"a")]);
+        let mut digest_snap = TreeSnapshot::new(1, "g1", 10, true, vec![file_entry("a.txt", b"a")]);
         // Adding an entry after construction leaves the stored manifest digest stale.
         digest_snap.entries.push(file_entry("b.txt", b"b"));
         let digest_report = preview_restore(
@@ -2017,13 +2016,9 @@ mod tests {
             assert!(default_report.blocked, "{label}");
             assert_eq!(default_report.overwrite_blocks.len(), 1, "{label}");
 
-            let broad_report = preview_restore(
-                &snap,
-                &target,
-                &RestoreScope::FullTree,
-                &broad_auth,
-            )
-            .expect("broad preview");
+            let broad_report =
+                preview_restore(&snap, &target, &RestoreScope::FullTree, &broad_auth)
+                    .expect("broad preview");
             assert!(broad_report.blocked, "{label}");
             assert_eq!(broad_report.overwrite_blocks.len(), 1, "{label}");
             assert!(

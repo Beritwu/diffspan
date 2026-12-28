@@ -1,6 +1,6 @@
 [package]
 name = "diff-sdk"
-description = "Read-only DiffSpan SDK: capabilities, compare, batch and wire protocol"
+description = "DiffSpan SDK: comparison protocol plus workflow modules for drafts, organizer, vault, and writeback"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

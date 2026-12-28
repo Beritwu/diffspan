@@ -120,11 +120,14 @@ pub(crate) fn apply_workspace_manual(
             workspace_root.display()
         ));
     }
-    let canon_root = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("canonicalize workspace root {}: {e}", workspace_root.display()))?;
+    let canon_root = fs::canonicalize(workspace_root).map_err(|e| {
+        format!(
+            "canonicalize workspace root {}: {e}",
+            workspace_root.display()
+        )
+    })?;
 
-    let (run_id, manifest_rel, uses_runs_dir) =
-        inspect_manifest_slot(workspace_root, &canon_root)?;
+    let (run_id, manifest_rel, uses_runs_dir) = inspect_manifest_slot(workspace_root, &canon_root)?;
 
     let diffspan_dir = workspace_root.join(".diffspan");
     match fs::symlink_metadata(&diffspan_dir) {
@@ -260,16 +263,12 @@ pub(crate) fn apply_workspace_manual(
 fn compute_manifest_digest(manifest: &UndoManifest) -> Result<String, String> {
     let mut cloned = manifest.clone();
     cloned.manifest_digest = None;
-    let bytes = serde_json::to_vec(&cloned)
-        .map_err(|e| format!("encode undo manifest for digest: {e}"))?;
+    let bytes =
+        serde_json::to_vec(&cloned).map_err(|e| format!("encode undo manifest for digest: {e}"))?;
     Ok(ContentRevision::of_bytes(&bytes).to_string())
 }
 
-fn manifest_is_verified_unmodified(
-    manifest: &UndoManifest,
-    raw: &str,
-    expected_rel: &str,
-) -> bool {
+fn manifest_is_verified_unmodified(manifest: &UndoManifest, raw: &str, expected_rel: &str) -> bool {
     let Some(digest) = manifest.manifest_digest.as_deref() else {
         return false;
     };
@@ -365,11 +364,7 @@ fn write_file_create_new_atomic(
         }
         Err(_) => {
             let _ = fs::remove_file(&tmp_path);
-            let mut file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)
-            {
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(target) {
                 Ok(file) => {
                     verification_cleanup.armed = true;
                     file
@@ -391,8 +386,8 @@ fn write_file_create_new_atomic(
         }
     }
 
-    let disk = fs::read(target)
-        .map_err(|e| format!("read back target file {}: {e}", target.display()))?;
+    let disk =
+        fs::read(target).map_err(|e| format!("read back target file {}: {e}", target.display()))?;
     if disk.as_slice() != bytes {
         return Err(format!(
             "read-back mismatch for target file {}",
@@ -419,7 +414,7 @@ fn next_monotonic_run_id(organizer_dir: &Path) -> String {
                 let stem_owned = stem.to_string();
                 if max_existing
                     .as_deref()
-                    .map_or(true, |current| stem_owned.as_str() > current)
+                    .is_none_or(|current| stem_owned.as_str() > current)
                 {
                     max_existing = Some(stem_owned);
                 }
@@ -471,10 +466,7 @@ fn inspect_manifest_slot(
             ));
         }
         Err(e) => {
-            return Err(format!(
-                "inspect undo manifest {}: {e}",
-                primary.display()
-            ));
+            return Err(format!("inspect undo manifest {}: {e}", primary.display()));
         }
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -496,7 +488,11 @@ fn inspect_manifest_slot(
             primary.display()
         ));
     }
-    if fs::canonicalize(Path::new(&existing.workspace_root)).ok().as_deref() != Some(canon_root) {
+    if fs::canonicalize(Path::new(&existing.workspace_root))
+        .ok()
+        .as_deref()
+        != Some(canon_root)
+    {
         return Err(format!(
             "undo manifest {} belongs to a different workspace root",
             primary.display()
@@ -769,11 +765,14 @@ pub(crate) fn execute_or_plan_organization(
             workspace_root.display()
         ));
     }
-    let canon_root = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("canonicalize workspace root {}: {e}", workspace_root.display()))?;
+    let canon_root = fs::canonicalize(workspace_root).map_err(|e| {
+        format!(
+            "canonicalize workspace root {}: {e}",
+            workspace_root.display()
+        )
+    })?;
 
-    let (run_id, manifest_rel, uses_runs_dir) =
-        inspect_manifest_slot(workspace_root, &canon_root)?;
+    let (run_id, manifest_rel, uses_runs_dir) = inspect_manifest_slot(workspace_root, &canon_root)?;
 
     let mut seen_dests: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for plan in plans {
@@ -788,10 +787,7 @@ pub(crate) fn execute_or_plan_organization(
             let from_meta = fs::symlink_metadata(&from_path)
                 .map_err(|e| format!("inspect move source {}: {e}", from_path.display()))?;
             if from_meta.file_type().is_symlink() {
-                return Err(format!(
-                    "move source is a symlink: {}",
-                    from_path.display()
-                ));
+                return Err(format!("move source is a symlink: {}", from_path.display()));
             }
             if !from_meta.is_file() {
                 return Err(format!(
@@ -807,8 +803,7 @@ pub(crate) fn execute_or_plan_organization(
                     from_path.display()
                 ));
             }
-            let to_path =
-                canonicalize_checked_target(&canon_root, workspace_root, &to_rel, false)?;
+            let to_path = canonicalize_checked_target(&canon_root, workspace_root, &to_rel, false)?;
             match fs::symlink_metadata(&to_path) {
                 Ok(_) => {
                     return Err(format!(
@@ -1065,10 +1060,7 @@ pub(crate) fn execute_or_plan_organization(
             index_byte_len = size_bytes as usize;
         }
         let manifest_path = workspace_root.join(&manifest_rel);
-        if let Some(parent) = manifest_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-        {
+        if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_tracked_dir(workspace_root, parent, &mut created_dirs)?;
         }
         let dir_snapshot = DirectorySnapshot {
@@ -1440,33 +1432,32 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
     let mut manifest: UndoManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("decode undo manifest {}: {e}", undo_manifest_path.display()))?;
 
-    let verify_manifest_workspace = |manifest: &UndoManifest,
-                                     manifest_path: &Path|
-     -> Result<(), String> {
-        let root = PathBuf::from(manifest.workspace_root.as_str());
-        let root_meta = fs::symlink_metadata(&root)
-            .map_err(|e| format!("inspect workspace root {}: {e}", root.display()))?;
-        if root_meta.file_type().is_symlink() {
-            return Err(format!("workspace root is a symlink: {}", root.display()));
-        }
-        if !root_meta.is_dir() {
-            return Err(format!(
-                "workspace root is not a directory: {}",
-                root.display()
-            ));
-        }
-        let canon_root = fs::canonicalize(&root)
-            .map_err(|e| format!("canonicalize workspace root {}: {e}", root.display()))?;
-        if canon_root != canon_manifest_workspace {
-            return Err(format!(
-                "undo manifest {} workspace_root {} does not match containing workspace {}",
-                manifest_path.display(),
-                root.display(),
-                manifest_workspace_dir.display()
-            ));
-        }
-        Ok(())
-    };
+    let verify_manifest_workspace =
+        |manifest: &UndoManifest, manifest_path: &Path| -> Result<(), String> {
+            let root = PathBuf::from(manifest.workspace_root.as_str());
+            let root_meta = fs::symlink_metadata(&root)
+                .map_err(|e| format!("inspect workspace root {}: {e}", root.display()))?;
+            if root_meta.file_type().is_symlink() {
+                return Err(format!("workspace root is a symlink: {}", root.display()));
+            }
+            if !root_meta.is_dir() {
+                return Err(format!(
+                    "workspace root is not a directory: {}",
+                    root.display()
+                ));
+            }
+            let canon_root = fs::canonicalize(&root)
+                .map_err(|e| format!("canonicalize workspace root {}: {e}", root.display()))?;
+            if canon_root != canon_manifest_workspace {
+                return Err(format!(
+                    "undo manifest {} workspace_root {} does not match containing workspace {}",
+                    manifest_path.display(),
+                    root.display(),
+                    manifest_workspace_dir.display()
+                ));
+            }
+            Ok(())
+        };
     verify_manifest_workspace(&manifest, undo_manifest_path)?;
 
     let mut effective_manifest_path = undo_manifest_path.to_path_buf();
@@ -1490,10 +1481,7 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
             let mut candidates: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
             for entry in entries {
                 let entry = entry.map_err(|e| {
-                    format!(
-                        "read runs directory entry {}: {e}",
-                        runs_dir.display()
-                    )
+                    format!("read runs directory entry {}: {e}", runs_dir.display())
                 })?;
                 let entry_path = entry.path();
                 let entry_meta = fs::symlink_metadata(&entry_path)
@@ -1532,19 +1520,18 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
         }
     }
 
-    let effective_manifest_rel = if effective_manifest_path.as_path() == undo_manifest_path
-        && is_primary
-    {
-        format!("{ORGANIZER_DIR}/{UNDO_MANIFEST_FILE}")
-    } else {
-        format!(
-            "{ORGANIZER_DIR}/{RUNS_SUBDIR}/{}",
-            effective_manifest_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-        )
-    };
+    let effective_manifest_rel =
+        if effective_manifest_path.as_path() == undo_manifest_path && is_primary {
+            format!("{ORGANIZER_DIR}/{UNDO_MANIFEST_FILE}")
+        } else {
+            format!(
+                "{ORGANIZER_DIR}/{RUNS_SUBDIR}/{}",
+                effective_manifest_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            )
+        };
 
     let root = PathBuf::from(manifest.workspace_root.as_str());
     let canon_root = fs::canonicalize(&root)
@@ -1592,8 +1579,8 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
                 original.display()
             ));
         }
-        let bytes = fs::read(&folded)
-            .map_err(|e| format!("read folded {}: {e}", folded.display()))?;
+        let bytes =
+            fs::read(&folded).map_err(|e| format!("read folded {}: {e}", folded.display()))?;
         if ContentRevision::of_bytes(&bytes) != entry.revision {
             return Err(format!(
                 "folded revision mismatch for {}",
@@ -1609,19 +1596,13 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
 
     let mut candidate_aux_files: Vec<String> = Vec::new();
     for rel in &manifest.created_files {
-        if !candidate_aux_files
-            .iter()
-            .any(|existing| existing == rel)
-        {
+        if !candidate_aux_files.iter().any(|existing| existing == rel) {
             candidate_aux_files.push(rel.clone());
         }
     }
     for record in &manifest.created_file_records {
         let rel = &record.rel_path;
-        if !candidate_aux_files
-            .iter()
-            .any(|existing| existing == rel)
-        {
+        if !candidate_aux_files.iter().any(|existing| existing == rel) {
             candidate_aux_files.push(rel.clone());
         }
     }
@@ -1691,12 +1672,7 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
     for (rel, path) in &checked_aux_files {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(format!(
-                    "inspect generated file {}: {e}",
-                    path.display()
-                ))
-            }
+            Err(e) => return Err(format!("inspect generated file {}: {e}", path.display())),
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     push_unique(&mut preserved_auxiliary_files, rel);
@@ -1721,10 +1697,7 @@ pub(crate) fn execute_undo(undo_manifest_path: &Path) -> Result<UndoExecutionRep
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
-                            return Err(format!(
-                                "remove generated file {}: {e}",
-                                path.display()
-                            ))
+                            return Err(format!("remove generated file {}: {e}", path.display()))
                         }
                     }
                 } else {
@@ -2346,6 +2319,59 @@ fn discover_visual_duplicates(
         .collect()
 }
 
+fn collect_plan_scope(
+    workspace_root: &Path,
+    plans: &[DraftGroupPlan],
+    total_planned_moves: usize,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut unresolved_conflicts: Vec<String> = Vec::new();
+    let mut skipped_paths: Vec<String> = Vec::new();
+    let mut preserved_existing_files: Vec<String> = Vec::new();
+
+    for plan in plans {
+        if plan.summary.merge3_conflicts > 0 || plan.summary.parallel_branches_detected {
+            let mut had_non_main_branch = false;
+            for version in &plan.summary.versions {
+                if version.branch_id != "main" {
+                    push_unique(&mut unresolved_conflicts, &version.rel_path);
+                    had_non_main_branch = true;
+                }
+            }
+            if !had_non_main_branch {
+                push_unique(&mut unresolved_conflicts, &plan.summary.head_rel_path);
+            }
+        }
+        for version in &plan.summary.versions {
+            if !version.is_head
+                && !plan
+                    .moves
+                    .iter()
+                    .any(|mv| mv.from_rel_path == version.rel_path)
+            {
+                push_unique(&mut skipped_paths, &version.rel_path);
+            }
+        }
+        if !plan.moves.is_empty()
+            && fs::symlink_metadata(workspace_root.join(&plan.summary.history_doc_rel_path)).is_ok()
+        {
+            push_unique(
+                &mut preserved_existing_files,
+                &plan.summary.history_doc_rel_path,
+            );
+            push_unique(&mut skipped_paths, &plan.summary.history_doc_rel_path);
+        }
+    }
+    if total_planned_moves > 0 && fs::symlink_metadata(workspace_root.join(INDEX_FILE)).is_ok() {
+        push_unique(&mut preserved_existing_files, INDEX_FILE);
+        push_unique(&mut skipped_paths, INDEX_FILE);
+    }
+    (
+        unresolved_conflicts,
+        skipped_paths,
+        preserved_existing_files,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2917,19 +2943,14 @@ mod tests {
                 .undo_manifest
                 .as_ref()
                 .expect("undo manifest should exist");
-            assert!(!manifest
-                .created_files
-                .iter()
-                .any(|path| path == INDEX_FILE));
+            assert!(!manifest.created_files.iter().any(|path| path == INDEX_FILE));
             assert!(!manifest
                 .created_file_records
                 .iter()
                 .any(|record| record.rel_path == INDEX_FILE));
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(root.join(INDEX_FILE)).unwrap(),
                 "My private memo"
@@ -2946,10 +2967,8 @@ mod tests {
             let report = organize_workspace(root, &opts).expect("organize should succeed");
             std::fs::write(root.join(INDEX_FILE), "My private memo").unwrap();
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(root.join(INDEX_FILE)).unwrap(),
                 "My private memo"
@@ -2975,10 +2994,8 @@ mod tests {
             std::fs::remove_file(&index_path).unwrap();
             std::fs::write(&index_path, "Replaced index bytes").unwrap();
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(&index_path).unwrap(),
                 "Replaced index bytes"
@@ -3023,10 +3040,8 @@ mod tests {
                 .iter()
                 .any(|dir| dir == HISTORY_DIR));
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(root.join(HISTORY_REL)).unwrap(),
                 "Handwritten history"
@@ -3046,10 +3061,8 @@ mod tests {
             let report = organize_workspace(root, &opts).expect("organize should succeed");
             std::fs::write(root.join(HISTORY_REL), "Edited history").unwrap();
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(root.join(HISTORY_REL)).unwrap(),
                 "Edited history"
@@ -3079,10 +3092,8 @@ mod tests {
             std::fs::remove_file(&history_path).unwrap();
             std::fs::write(&history_path, "Replaced history").unwrap();
 
-            let undo_report = undo_organize(
-                &root.join(report.undo_log_path.as_deref().unwrap()),
-            )
-            .expect("undo should succeed");
+            let undo_report = undo_organize(&root.join(report.undo_log_path.as_deref().unwrap()))
+                .expect("undo should succeed");
             assert_eq!(
                 std::fs::read_to_string(&history_path).unwrap(),
                 "Replaced history"
@@ -3164,11 +3175,7 @@ mod tests {
             let mut value: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&undo_path).unwrap()).unwrap();
             value["user_note"] = serde_json::Value::String("keep this file".to_string());
-            std::fs::write(
-                &undo_path,
-                serde_json::to_string_pretty(&value).unwrap(),
-            )
-            .unwrap();
+            std::fs::write(&undo_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 
             let undo = undo_organize(&undo_path).expect("undo should succeed");
             assert_eq!(undo.restored_files, 2);
@@ -3239,11 +3246,7 @@ mod tests {
                     .cloned()
                     .unwrap_or(serde_json::json!([])),
             });
-            std::fs::write(
-                &undo_path,
-                serde_json::to_string_pretty(&forged).unwrap(),
-            )
-            .unwrap();
+            std::fs::write(&undo_path, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
 
             let undo = undo_organize(&undo_path).expect("forged v1 manifest should still undo");
             assert_drafts_restored(root);
@@ -3269,11 +3272,7 @@ mod tests {
             let tmp = TempDir::new("p3-2-legacy-v1");
             let root = tmp.path();
             std::fs::create_dir_all(root.join("_历史版本_legacy")).unwrap();
-            std::fs::write(
-                root.join("_历史版本_legacy/doc_v1.md"),
-                b"legacy v1 body",
-            )
-            .unwrap();
+            std::fs::write(root.join("_历史版本_legacy/doc_v1.md"), b"legacy v1 body").unwrap();
             std::fs::write(
                 root.join("_历史版本_legacy/_版本演进记录.md"),
                 b"legacy history",
@@ -3316,10 +3315,7 @@ mod tests {
                     .preserved_auxiliary_files
                     .iter()
                     .any(|path| path == rel));
-                assert!(undo
-                    .skipped_unverified_files
-                    .iter()
-                    .any(|path| path == rel));
+                assert!(undo.skipped_unverified_files.iter().any(|path| path == rel));
             }
         }
 
@@ -3328,11 +3324,7 @@ mod tests {
             let tmp = TempDir::new("p3-2-preexisting-dirs");
             let root = tmp.path();
             std::fs::create_dir_all(root.join(".diffspan-organizer")).unwrap();
-            std::fs::write(
-                root.join(".diffspan-organizer/user_note.txt"),
-                "keep me",
-            )
-            .unwrap();
+            std::fs::write(root.join(".diffspan-organizer/user_note.txt"), "keep me").unwrap();
             setup_drafts(root);
 
             let report = organize_workspace(root, &opts).expect("organize should succeed");
@@ -3363,36 +3355,24 @@ mod tests {
             let undo = undo_organize(&undo_path).expect("undo should succeed");
             assert_drafts_restored(root);
             assert_eq!(
-                std::fs::read_to_string(
-                    root.join(".diffspan-organizer/user_note.txt")
-                )
-                .unwrap(),
+                std::fs::read_to_string(root.join(".diffspan-organizer/user_note.txt")).unwrap(),
                 "keep me"
             );
             assert_eq!(
-                std::fs::read_to_string(
-                    root.join(HISTORY_DIR).join("user_extra.txt")
-                )
-                .unwrap(),
+                std::fs::read_to_string(root.join(HISTORY_DIR).join("user_extra.txt")).unwrap(),
                 "extra user file"
             );
             assert!(undo
                 .preserved_dirs
                 .iter()
                 .any(|dir| dir == ".diffspan-organizer"));
-            assert!(undo
-                .preserved_dirs
-                .iter()
-                .any(|dir| dir == HISTORY_DIR));
+            assert!(undo.preserved_dirs.iter().any(|dir| dir == HISTORY_DIR));
         }
     }
 
     #[test]
     fn p3_3_honest_completion_and_remaining_scope() {
-        fn organize(
-            root: &TempDir,
-            apply_changes: bool,
-        ) -> Result<OrganizeReport, String> {
+        fn organize(root: &TempDir, apply_changes: bool) -> Result<OrganizeReport, String> {
             crate::git_style_organizer::organize_workspace(
                 root.path(),
                 &OrganizerOptions {
@@ -3448,19 +3428,16 @@ mod tests {
         let undo_applied = organize(&undo_root, true).unwrap();
         assert!(undo_applied.applied);
         std::fs::write(undo_root.join(INDEX_FILE), "edited index").unwrap();
-        let undo = crate::git_style_organizer::undo_organize(&undo_root.join(
-            undo_applied.undo_log_path.as_deref().unwrap(),
-        ))
+        let undo = crate::git_style_organizer::undo_organize(
+            &undo_root.join(undo_applied.undo_log_path.as_deref().unwrap()),
+        )
         .unwrap();
         assert!(!undo.completed);
         assert!(undo
             .preserved_auxiliary_files
             .iter()
             .any(|path| path == INDEX_FILE));
-        assert!(undo
-            .restored_paths
-            .iter()
-            .any(|path| path == "note_v1.md"));
+        assert!(undo.restored_paths.iter().any(|path| path == "note_v1.md"));
     }
 
     #[test]
@@ -3529,11 +3506,7 @@ mod tests {
 
         let git_root = TempDir::new("rework1-git-fresh");
         std::fs::create_dir_all(git_root.join(".git")).unwrap();
-        std::fs::write(
-            git_root.join(".git").join("HEAD"),
-            "ref: refs/heads/main\n",
-        )
-        .unwrap();
+        std::fs::write(git_root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(git_root.join("main.rs"), "fn main() {}\n").unwrap();
         let git_report = organize(&git_root, true).unwrap();
         assert!(!git_report.applied);
@@ -3569,60 +3542,4 @@ mod tests {
         assert!(!existing_report.auxiliary_files_written);
         assert!(existing_report.written_auxiliary_paths.is_empty());
     }
-}
-
-fn collect_plan_scope(
-    workspace_root: &Path,
-    plans: &[DraftGroupPlan],
-    total_planned_moves: usize,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut unresolved_conflicts: Vec<String> = Vec::new();
-    let mut skipped_paths: Vec<String> = Vec::new();
-    let mut preserved_existing_files: Vec<String> = Vec::new();
-
-    for plan in plans {
-        if plan.summary.merge3_conflicts > 0 || plan.summary.parallel_branches_detected {
-            let mut had_non_main_branch = false;
-            for version in &plan.summary.versions {
-                if version.branch_id != "main" {
-                    push_unique(&mut unresolved_conflicts, &version.rel_path);
-                    had_non_main_branch = true;
-                }
-            }
-            if !had_non_main_branch {
-                push_unique(&mut unresolved_conflicts, &plan.summary.head_rel_path);
-            }
-        }
-        for version in &plan.summary.versions {
-            if !version.is_head
-                && !plan
-                    .moves
-                    .iter()
-                    .any(|mv| mv.from_rel_path == version.rel_path)
-            {
-                push_unique(&mut skipped_paths, &version.rel_path);
-            }
-        }
-        if !plan.moves.is_empty()
-            && fs::symlink_metadata(workspace_root.join(&plan.summary.history_doc_rel_path))
-                .is_ok()
-        {
-            push_unique(
-                &mut preserved_existing_files,
-                &plan.summary.history_doc_rel_path,
-            );
-            push_unique(&mut skipped_paths, &plan.summary.history_doc_rel_path);
-        }
-    }
-    if total_planned_moves > 0
-        && fs::symlink_metadata(workspace_root.join(INDEX_FILE)).is_ok()
-    {
-        push_unique(&mut preserved_existing_files, INDEX_FILE);
-        push_unique(&mut skipped_paths, INDEX_FILE);
-    }
-    (
-        unresolved_conflicts,
-        skipped_paths,
-        preserved_existing_files,
-    )
 }

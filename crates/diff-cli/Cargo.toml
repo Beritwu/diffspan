@@ -1,6 +1,6 @@
 [package]
 name = "diff-cli"
-description = "Lightweight JSON/JSONL protocol CLI for the DiffSpan SDK"
+description = "DiffSpan command-line front ends: JSON protocol CLI, quick compare, MCP, and vault"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

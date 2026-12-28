@@ -258,8 +258,7 @@ fn compare_text_impl(
     let left_decoded = decode_text_bytes(Side::Left, left)?;
     let right_decoded = decode_text_bytes(Side::Right, right)?;
 
-    let (left_text, left_lines, left_decoded_lines) =
-        prepare_side(Side::Left, left, &left_decoded);
+    let (left_text, left_lines, left_decoded_lines) = prepare_side(Side::Left, left, &left_decoded);
     let (right_text, right_lines, right_decoded_lines) =
         prepare_side(Side::Right, right, &right_decoded);
 
@@ -405,21 +404,16 @@ fn decode_text_bytes(side: Side, bytes: &[u8]) -> Result<DecodedSide<'_>, TextFa
     if let Some((encoding, bom_len)) = utf16_bom {
         let is_be = encoding == encoding_rs::UTF_16BE;
         let payload = &bytes[bom_len..];
-        let decoded =
-            match encoding.decode_without_bom_handling_and_without_replacement(payload) {
-                Some(decoded) => decoded,
-                None => {
-                    return Err(TextFailure::DecodeError {
-                        side,
-                        span: ByteSpan::new(0, bytes.len() as u64),
-                        message: format!(
-                            "{} input is not valid {}",
-                            side.as_str(),
-                            encoding.name()
-                        ),
-                    });
-                }
-            };
+        let decoded = match encoding.decode_without_bom_handling_and_without_replacement(payload) {
+            Some(decoded) => decoded,
+            None => {
+                return Err(TextFailure::DecodeError {
+                    side,
+                    span: ByteSpan::new(0, bytes.len() as u64),
+                    message: format!("{} input is not valid {}", side.as_str(), encoding.name()),
+                });
+            }
+        };
         let raw_lines = split_utf16_raw_lines(bytes, bom_len, is_be);
         return Ok(DecodedSide::Transcoded {
             text: decoded.into_owned(),
@@ -466,10 +460,10 @@ fn decode_text_bytes(side: Side, bytes: &[u8]) -> Result<DecodedSide<'_>, TextFa
 fn is_plausible_gb18030_text(text: &str) -> bool {
     let mut has_allowed_non_ascii = false;
     for ch in text.chars() {
-        if ch <= '\u{001F}' || ('\u{007F}'..='\u{009F}').contains(&ch) {
-            if !matches!(ch, '\t' | '\r' | '\n' | '\u{000C}') {
-                return false;
-            }
+        if (ch <= '\u{001F}' || ('\u{007F}'..='\u{009F}').contains(&ch))
+            && !matches!(ch, '\t' | '\r' | '\n' | '\u{000C}')
+        {
+            return false;
         }
         if ch == '\u{FFFD}'
             || ('\u{E000}'..='\u{F8FF}').contains(&ch)
@@ -695,8 +689,7 @@ fn validate_fast_path(
     match &decoded {
         DecodedSide::Utf8(_) => {}
         DecodedSide::Transcoded { .. } => {
-            let (_text, aligned_raw, decoded_lines) =
-                prepare_side(Side::Left, bytes, &decoded);
+            let (_text, aligned_raw, decoded_lines) = prepare_side(Side::Left, bytes, &decoded);
             check_decode_budget(
                 Side::Left,
                 &aligned_raw,
@@ -790,6 +783,7 @@ struct NormalizedSide {
 }
 
 /// Normalize every line of one side and build its mapping.
+#[allow(clippy::too_many_arguments)]
 fn normalize_side(
     side: Side,
     text: &str,
@@ -1573,7 +1567,10 @@ mod tests {
         )
         .expect("valid UTF-16LE");
         assert!(res.equivalent);
-        assert!(res.changes.iter().all(|c| c.importance == Importance::Minor));
+        assert!(res
+            .changes
+            .iter()
+            .all(|c| c.importance == Importance::Minor));
         assert_change_spans_within(&res.changes, utf16.len(), utf8.len());
         assert_mapping_spans_within(&res.left_mapping, utf16.len());
         assert_mapping_spans_within(&res.right_mapping, utf8.len());
@@ -1624,7 +1621,10 @@ mod tests {
         )
         .expect("valid UTF-16BE");
         assert!(res.equivalent);
-        assert!(res.changes.iter().all(|c| c.importance == Importance::Minor));
+        assert!(res
+            .changes
+            .iter()
+            .all(|c| c.importance == Importance::Minor));
         assert_change_spans_within(&res.changes, utf16.len(), utf8.len());
         assert_mapping_spans_within(&res.left_mapping, utf16.len());
         assert_mapping_spans_within(&res.right_mapping, utf8.len());
@@ -1646,7 +1646,10 @@ mod tests {
         )
         .expect("valid GB18030");
         assert!(res.equivalent);
-        assert!(res.changes.iter().all(|c| c.importance == Importance::Minor));
+        assert!(res
+            .changes
+            .iter()
+            .all(|c| c.importance == Importance::Minor));
         assert_change_spans_within(&res.changes, gbk.len(), utf8.len());
         assert_mapping_spans_within(&res.left_mapping, gbk.len());
         assert_mapping_spans_within(&res.right_mapping, utf8.len());
@@ -1697,27 +1700,16 @@ mod tests {
         let le = utf16le_bom("");
         let be = utf16be_bom("");
         for bom in [&le, &be] {
-            let res = compare_text(
-                bom,
-                b"",
-                &TextRules::default(),
-                &Limits::default(),
-                &flag,
-            )
-            .expect("valid BOM-only UTF-16");
+            let res = compare_text(bom, b"", &TextRules::default(), &Limits::default(), &flag)
+                .expect("valid BOM-only UTF-16");
             assert!(res.equivalent);
             assert!(res.changes.is_empty());
             assert!(res.left_mapping.is_empty());
             assert!(res.right_mapping.is_empty());
         }
-        let fast = compare_text_for_engine(
-            &le,
-            &le,
-            &TextRules::default(),
-            &Limits::default(),
-            &flag,
-        )
-        .expect("valid BOM-only UTF-16");
+        let fast =
+            compare_text_for_engine(&le, &le, &TextRules::default(), &Limits::default(), &flag)
+                .expect("valid BOM-only UTF-16");
         assert!(fast.equivalent);
         assert!(fast.changes.is_empty());
     }
@@ -1736,7 +1728,10 @@ mod tests {
         )
         .expect("GB18030 E4 B8 followed by ASCII must decode cleanly");
         assert!(res.equivalent);
-        assert!(res.changes.iter().all(|c| c.importance == Importance::Minor));
+        assert!(res
+            .changes
+            .iter()
+            .all(|c| c.importance == Importance::Minor));
         assert_mapping_spans_within(&res.left_mapping, gbk.len());
         assert_mapping_spans_within(&res.right_mapping, expected.len());
         assert_change_spans_within(&res.changes, gbk.len(), expected.len());
@@ -1816,14 +1811,9 @@ mod tests {
 
         let (gbk_long, _, _) = encoding_rs::GB18030.encode("第一行非常长的内容\n");
         let gbk_long = gbk_long.into_owned();
-        let err = compare_text_for_engine(
-            &gbk_long,
-            &gbk_long,
-            &TextRules::default(),
-            &tight,
-            &flag,
-        )
-        .expect_err("GB18030 line must exceed decode_item_bytes");
+        let err =
+            compare_text_for_engine(&gbk_long, &gbk_long, &TextRules::default(), &tight, &flag)
+                .expect_err("GB18030 line must exceed decode_item_bytes");
         assert!(matches!(
             err,
             TextFailure::LimitExceeded {
@@ -1862,10 +1852,7 @@ mod tests {
         }
         impl Cancel for PollCancel {
             fn is_cancelled(&self) -> bool {
-                self.polls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1
-                    >= 4
+                self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= 4
             }
         }
         let poll_cancel = PollCancel {
@@ -1881,11 +1868,6 @@ mod tests {
         )
         .expect_err("cancellation must be polled mid-loop");
         assert!(matches!(err, TextFailure::Cancelled));
-        assert!(
-            poll_cancel
-                .polls
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= 4
-        );
+        assert!(poll_cancel.polls.load(std::sync::atomic::Ordering::SeqCst) >= 4);
     }
 }

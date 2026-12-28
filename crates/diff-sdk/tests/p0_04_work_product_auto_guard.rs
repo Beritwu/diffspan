@@ -551,9 +551,9 @@ impl Drop for TempDirGuard {
 fn p4a_1_all_new_work_product_and_standalone_media_suffixes_protected() {
     let directories = ["target/debug", "build", "dist", "tmp", "cache"];
     let source_suffixes = [
-        ".pdf", ".doc", ".xls", ".ppt", ".ods", ".odt", ".odp", ".rtf", ".csv", ".tsv",
-        ".json", ".toml", ".yaml", ".yml", ".js", ".jsx", ".tsx", ".ts", ".go", ".java", ".c",
-        ".cpp", ".h", ".hpp", ".dwg", ".dxf", ".txt", ".sql",
+        ".pdf", ".doc", ".xls", ".ppt", ".ods", ".odt", ".odp", ".rtf", ".csv", ".tsv", ".json",
+        ".toml", ".yaml", ".yml", ".js", ".jsx", ".tsx", ".ts", ".go", ".java", ".c", ".cpp", ".h",
+        ".hpp", ".dwg", ".dxf", ".txt", ".sql",
     ];
 
     let source_paths: Vec<String> = source_suffixes
@@ -668,22 +668,13 @@ fn p4a_1_three_category_source_semantics_distinguishes_tool_cache_work_product_a
             "target/debug/report.pdf",
             ArtifactClassification::ExtractedSourceCopy,
         ),
-        (
-            "build/app.rs",
-            ArtifactClassification::ExtractedSourceCopy,
-        ),
+        ("build/app.rs", ArtifactClassification::ExtractedSourceCopy),
         (
             "dist/spec.json",
             ArtifactClassification::ExtractedSourceCopy,
         ),
-        (
-            "tmp/draft.dwg",
-            ArtifactClassification::ExtractedSourceCopy,
-        ),
-        (
-            "cache/logo.png",
-            ArtifactClassification::GeneratedMedia,
-        ),
+        ("tmp/draft.dwg", ArtifactClassification::ExtractedSourceCopy),
+        ("cache/logo.png", ArtifactClassification::GeneratedMedia),
         (
             "target/debug/clip.mp4",
             ArtifactClassification::GeneratedMedia,
@@ -692,14 +683,8 @@ fn p4a_1_three_category_source_semantics_distinguishes_tool_cache_work_product_a
             "build/config.toml",
             ArtifactClassification::ExtractedSourceCopy,
         ),
-        (
-            "dist/app.ts",
-            ArtifactClassification::ExtractedSourceCopy,
-        ),
-        (
-            "tmp/script.py",
-            ArtifactClassification::ExtractedSourceCopy,
-        ),
+        ("dist/app.ts", ArtifactClassification::ExtractedSourceCopy),
+        ("tmp/script.py", ArtifactClassification::ExtractedSourceCopy),
     ];
     for (path, expected_classification) in work_products.iter() {
         let artifact = build_auto_artifact(path, 4096, None);
@@ -762,7 +747,9 @@ fn p4a_1_three_category_source_semantics_distinguishes_tool_cache_work_product_a
     assert!(unknown_preview.suggestions.is_empty());
     for path in unknown_paths {
         assert!(
-            unknown_preview.separately_listed.contains(&path.to_string()),
+            unknown_preview
+                .separately_listed
+                .contains(&path.to_string()),
             "{path} should be listed separately"
         );
     }
@@ -811,11 +798,7 @@ fn p4a_1_hardlink_alias_propagation_protects_shared_inode_in_preview_and_ruleset
 
     // Test 2: an auto-protected work product protects a BuildCache hardlink
     // alias and the alias is never suggested.
-    let primary = build_auto_artifact(
-        "src/main.rs",
-        2048,
-        Some("ino-shared-2".to_string()),
-    );
+    let primary = build_auto_artifact("src/main.rs", 2048, Some("ino-shared-2".to_string()));
     let alias = build_auto_artifact(
         "target/debug/deps/alias.d",
         2048,
@@ -836,11 +819,7 @@ fn p4a_1_hardlink_alias_propagation_protects_shared_inode_in_preview_and_ruleset
         1000,
         Some("ino-direct-3".to_string()),
     );
-    assert!(rules.is_protected(
-        "target/debug/deps/x.d",
-        1000,
-        Some(&artifact_with_inode),
-    ));
+    assert!(rules.is_protected("target/debug/deps/x.d", 1000, Some(&artifact_with_inode),));
 }
 
 #[test]
@@ -928,8 +907,7 @@ fn p4a_1_agent_junk_rules_and_fallback_discovery() {
             fs::create_dir_all(parent).expect("create fixture parent directory");
         }
         let contents = if rel == "Cargo.toml" {
-            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
-                .to_string()
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string()
         } else {
             format!("fixture:{rel}")
         };
@@ -963,7 +941,8 @@ fn p4a_1_agent_junk_rules_and_fallback_discovery() {
     for (path, expected_bytes) in &snapshots {
         let actual = fs::read(path).expect("fixture file should still exist after discovery");
         assert_eq!(
-            &actual, expected_bytes,
+            &actual,
+            expected_bytes,
             "discovery must not modify {}",
             path.display()
         );
@@ -976,9 +955,6 @@ fn p4a_1_agent_junk_rules_and_fallback_discovery() {
         "test-sandbox-9",
         "target",
     ] {
-        assert!(
-            root.join(dir).exists(),
-            "discovery must not delete {dir}"
-        );
+        assert!(root.join(dir).exists(), "discovery must not delete {dir}");
     }
 }

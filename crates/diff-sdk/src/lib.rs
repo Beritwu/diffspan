@@ -1,8 +1,7 @@
-//! Read-only Diff Engine SDK (`diff-sdk/1`).
+//! DiffSpan SDK: comparison protocol plus upper-level workflow modules.
 //!
-//! This crate wraps the accepted `diff-core` comparison kernel (and the
-//! optional `diff-local` directory backend behind the `directory` feature) in
-//! a deterministic, read-only protocol surface:
+//! The compare surface wraps `diff-core` (and the optional `diff-local`
+//! directory backend behind the `directory` feature):
 //!
 //! * [`capabilities`] advertises formats, modes, limits and adapters.
 //! * [`compare`] validates and executes one [`SdkRequest`].
@@ -11,11 +10,17 @@
 //! * [`wire`] provides JSON/JSONL framing helpers, lifecycle events and
 //!   stream reassembly for the CLI.
 //!
-//! Every response has `read_only = true` and `applicable = false`; the SDK
-//! never writes inputs and never exposes write-back. [`CompareOutcome`] gains
-//! its `Directory` variant only when the `directory` feature is enabled; in a
-//! build without that feature, `local_directory` inputs are rejected with
-//! `unsupported_format`.
+//! Every [`compare`] / [`batch`] response has `read_only = true` and
+//! `applicable = false`. [`CompareOutcome`] gains its `Directory` variant
+//! only when the `directory` feature is enabled.
+//!
+//! Separate modules implement workflow and host-integration layers on top of
+//! that engine: draft grouping and composition (`ai_draft_groups`,
+//! `multi_draft_composer`), fail-closed `SubstantiveRewrite` gates, Office
+//! media coverage checks, transactional writeback/undo, desktop organizer
+//! flows, Git-style workspace organization, vault/`.dsvault` helpers, and
+//! optional `multi-device-sync` / `legacy-enterprise` surfaces. Those modules
+//! may write only through explicit, journaled operations.
 
 #![forbid(unsafe_code)]
 // `SdkError` is a stable public wire error type shared across the
@@ -129,12 +134,12 @@ pub mod tree_restore_engine;
 pub mod tree_three_way_merge;
 pub mod wire;
 pub mod work_product_guard;
-/// Writeback transaction types and execution engine.
-pub mod writeback_transaction;
 #[cfg(feature = "directory")]
 pub mod workbench_hub;
 #[cfg(feature = "directory")]
 pub mod workspace_lifecycle;
+/// Writeback transaction types and execution engine.
+pub mod writeback_transaction;
 
 /// Version of this SDK crate (`env!("CARGO_PKG_VERSION")`).
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");

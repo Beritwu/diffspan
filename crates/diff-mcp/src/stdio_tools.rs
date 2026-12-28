@@ -3364,8 +3364,7 @@ impl StdioToolServer {
                 .filter(|i| !removed_indices.contains(i))
                 .collect();
             for &idx in &removed_indices {
-                let Some((cand_path, cand_raw, cand_key, cand_flags)) =
-                    member_office_meta.get(idx)
+                let Some((cand_path, cand_raw, cand_key, cand_flags)) = member_office_meta.get(idx)
                 else {
                     continue;
                 };
@@ -5159,12 +5158,11 @@ fn known_office_or_archive_format(path: &Path, bytes: Option<&[u8]>) -> Option<&
             _ => Some("zip"),
         };
     }
-    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        if diff_sdk::fts5_extract::extract_office_structural_coverage_flags(path, head).doc_kind
+    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+        && diff_sdk::fts5_extract::extract_office_structural_coverage_flags(path, head).doc_kind
             == "doc"
-        {
-            return Some("doc");
-        }
+    {
+        return Some("doc");
     }
     None
 }
@@ -5252,7 +5250,9 @@ fn format_coverage_notes_lines(format_coverage: &BTreeMap<String, Value>) -> Str
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .unwrap_or("Format coverage is partial");
-        out.push_str(&format!("! format coverage notes: {kind} ({limitations})\n"));
+        out.push_str(&format!(
+            "! format coverage notes: {kind} ({limitations})\n"
+        ));
     }
     out
 }
@@ -5497,7 +5497,7 @@ fn detect_file_format(left: &Path, right: &Path) -> &'static str {
             return Some("document");
         }
         if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-            if let Some(bytes) = read_file_bounded(path, MAX_SAMPLE_FILE_BYTES as u64).ok() {
+            if let Ok(bytes) = read_file_bounded(path, MAX_SAMPLE_FILE_BYTES as u64) {
                 if diff_sdk::fts5_extract::extract_office_structural_coverage_flags(path, &bytes)
                     .doc_kind
                     == "doc"
@@ -6686,9 +6686,18 @@ mod tests {
         assert_eq!(detect_file_format(&noext_docx, &noext_docx), "document");
         assert_eq!(detect_file_format(&zip_pkg, &zip_pkg), "archive");
         assert_eq!(detect_file_format(&pptx_pkg, &pptx_pkg), "document");
-        assert_eq!(detect_file_format(Path::new("a.xls"), Path::new("b.xls")), "xlsx");
-        assert_eq!(detect_file_format(Path::new("a.xlsb"), Path::new("b.xlsb")), "xlsx");
-        assert_eq!(detect_file_format(Path::new("a.ods"), Path::new("b.ods")), "xlsx");
+        assert_eq!(
+            detect_file_format(Path::new("a.xls"), Path::new("b.xls")),
+            "xlsx"
+        );
+        assert_eq!(
+            detect_file_format(Path::new("a.xlsb"), Path::new("b.xlsb")),
+            "xlsx"
+        );
+        assert_eq!(
+            detect_file_format(Path::new("a.ods"), Path::new("b.ods")),
+            "xlsx"
+        );
 
         let mut server =
             StdioToolServer::new_high_leverage(root.clone(), 1_048_576, vec![], None).unwrap();
@@ -7402,6 +7411,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let _ = cleanup_temp_dir(&root);
+        cleanup_temp_dir(&root);
     }
 }

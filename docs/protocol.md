@@ -12,8 +12,9 @@
   不包含第二套比较算法或业务判定。
 - `diff-cli` 只做参数/标准输入输出编解码并调用 `diff-sdk`；不依赖
   `diff-core`/`diff-local`，不维护判定逻辑。
-- 所有操作只读。`CompareResponse.read_only` 恒为 `true`（SDK 不写入），
-  `CompareResponse.applicable` 恒为 `false`（不提供写回）。目录报告内部的
+- 比较协议只读。`CompareResponse.read_only` 恒为 `true`，
+  `CompareResponse.applicable` 恒为 `false`。SDK 中的整理、写回与 vault
+  模块走独立入口，不改变比较响应契约。目录报告内部的
   `DirectoryReport.read_only` 是输入未修改/摘要证明，和 SDK 操作只读含义不同，
   且 `content_hash_skipped` 时可为 `false`。
 - 失败或未知层不得被提升为 `same`/`equivalent`；结果保留 `validate()` 可验证的

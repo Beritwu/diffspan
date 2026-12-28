@@ -273,9 +273,9 @@ const EXPERIMENT_FILE_NAMES: &[&str] = &["metrics.json", "eval_results.json", "b
 
 const SOURCE_ASSET_SUFFIXES: &[&str] = &[
     ".psd", ".ai", ".fig", ".sketch", ".blend", ".xcf", ".raw", ".dng", ".prproj", ".aep", ".docx",
-    ".xlsx", ".pptx", ".ipynb", ".rs", ".py", ".ts", ".md", ".pdf", ".doc", ".xls", ".ppt",
-    ".ods", ".odt", ".odp", ".rtf", ".csv", ".tsv", ".json", ".toml", ".yaml", ".yml", ".js",
-    ".jsx", ".tsx", ".go", ".java", ".c", ".cpp", ".h", ".hpp", ".dwg", ".dxf", ".txt", ".sql",
+    ".xlsx", ".pptx", ".ipynb", ".rs", ".py", ".ts", ".md", ".pdf", ".doc", ".xls", ".ppt", ".ods",
+    ".odt", ".odp", ".rtf", ".csv", ".tsv", ".json", ".toml", ".yaml", ".yml", ".js", ".jsx",
+    ".tsx", ".go", ".java", ".c", ".cpp", ".h", ".hpp", ".dwg", ".dxf", ".txt", ".sql",
 ];
 
 const MEDIA_DIR_SEGMENTS: &[&str] = &["renders", "exports", "generated", "outputs"];
@@ -512,7 +512,10 @@ pub fn is_agent_junk_dir_pair(first: &str, second: &str) -> bool {
 /// Return the full list of static Agent/engineering junk directory names as
 /// owned strings for configuration or matching APIs.
 pub fn default_agent_junk_dir_names() -> Vec<String> {
-    AGENT_JUNK_DIR_NAMES.iter().map(|s| (*s).to_string()).collect()
+    AGENT_JUNK_DIR_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Return the first dynamic sandbox/staging/unpacked/extract parent segment or
@@ -938,19 +941,13 @@ pub struct DirectoryCleanupReverify {
 ///
 /// Returns `None` when the platform cannot verify the allocation.
 #[cfg(feature = "directory")]
-fn probe_file_allocated_bytes(
-    path: &std::path::Path,
-    meta: &std::fs::Metadata,
-) -> Option<u64> {
+fn probe_file_allocated_bytes(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<u64> {
     Some(diff_local::space_dups::probe_allocated_and_sparse(path, meta).0)
 }
 
 /// Probe the allocated byte size for a file using Unix block accounting.
 #[cfg(all(not(feature = "directory"), unix))]
-fn probe_file_allocated_bytes(
-    path: &std::path::Path,
-    meta: &std::fs::Metadata,
-) -> Option<u64> {
+fn probe_file_allocated_bytes(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<u64> {
     let _ = path;
     use std::os::unix::fs::MetadataExt;
     Some(meta.blocks().saturating_mul(512))
@@ -958,10 +955,7 @@ fn probe_file_allocated_bytes(
 
 /// Probe the allocated byte size for a file; non-Unix fallback is unverified.
 #[cfg(all(not(feature = "directory"), not(unix)))]
-fn probe_file_allocated_bytes(
-    path: &std::path::Path,
-    meta: &std::fs::Metadata,
-) -> Option<u64> {
+fn probe_file_allocated_bytes(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<u64> {
     let _ = (path, meta);
     None
 }
@@ -1200,8 +1194,8 @@ pub fn audit_candidate_directory_cleanup(
     let mut visited: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
     let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(resolved_candidate.clone(), 0)];
-    let root_key = std::fs::canonicalize(&resolved_candidate)
-        .unwrap_or_else(|_| resolved_candidate.clone());
+    let root_key =
+        std::fs::canonicalize(&resolved_candidate).unwrap_or_else(|_| resolved_candidate.clone());
     visited.insert(root_key);
 
     let now_unix = std::time::SystemTime::now()
@@ -1230,8 +1224,9 @@ pub fn audit_candidate_directory_cleanup(
                 Ok(entry) => entries.push(entry),
                 Err(err) => {
                     traversal_complete = false;
-                    skip_reasons
-                        .push(format!("{current_rel}: unable to read directory entry ({err})"));
+                    skip_reasons.push(format!(
+                        "{current_rel}: unable to read directory entry ({err})"
+                    ));
                 }
             }
         }
@@ -1266,8 +1261,7 @@ pub fn audit_candidate_directory_cleanup(
                     skip_reasons.push(format!("scan depth limit exceeded: {rel_path}"));
                     continue;
                 }
-                let key = std::fs::canonicalize(&entry_path)
-                    .unwrap_or_else(|_| entry_path.clone());
+                let key = std::fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
                 if visited.insert(key) {
                     stack.push((entry_path, depth + 1));
                 } else {
@@ -1298,11 +1292,8 @@ pub fn audit_candidate_directory_cleanup(
                 fingerprint_entries.push((rel_path.clone(), logical_len, mtime_nanos));
 
                 let (classification, attribution) = classify_path_automatically(&rel_path);
-                let artifact = build_auto_artifact(
-                    &rel_path,
-                    logical_len,
-                    probe_file_inode_key(&entry_path),
-                );
+                let artifact =
+                    build_auto_artifact(&rel_path, logical_len, probe_file_inode_key(&entry_path));
                 let keep_protected = keep_rules.is_protected(&rel_path, now_unix, Some(&artifact));
                 let attributed = attribution == AttributionStatus::Attributed;
 
@@ -1374,7 +1365,8 @@ pub fn reverify_directory_before_cleanup(
     keep_rules: &KeepRuleSet,
     prior_audit: &DirectoryCleanupAudit,
 ) -> DirectoryCleanupReverify {
-    let current_audit = audit_candidate_directory_cleanup(workspace_root, candidate_dir, keep_rules);
+    let current_audit =
+        audit_candidate_directory_cleanup(workspace_root, candidate_dir, keep_rules);
     let drifted = current_audit.snapshot_fingerprint != prior_audit.snapshot_fingerprint
         || current_audit.total_files != prior_audit.total_files
         || current_audit.total_logical_bytes != prior_audit.total_logical_bytes;
@@ -1438,9 +1430,7 @@ pub fn discover_build_cache_projects(
                 .map(|dir| (*dir).to_string())
                 .collect();
             for dir in &artifact_dirs {
-                covered.insert(normalize_discovery_path(
-                    &project.path.join(dir.as_str()),
-                ));
+                covered.insert(normalize_discovery_path(&project.path.join(dir.as_str())));
             }
             DiscoveredProjectCacheDir {
                 project_name: project.name().into_owned(),
@@ -2020,14 +2010,12 @@ impl KeepRuleSet {
             return true;
         }
 
-        let inode_key = artifact
-            .and_then(|a| a.inode_key.as_deref())
-            .or_else(|| {
-                all_artifacts
-                    .iter()
-                    .find(|a| a.path == path)
-                    .and_then(|a| a.inode_key.as_deref())
-            });
+        let inode_key = artifact.and_then(|a| a.inode_key.as_deref()).or_else(|| {
+            all_artifacts
+                .iter()
+                .find(|a| a.path == path)
+                .and_then(|a| a.inode_key.as_deref())
+        });
 
         if let Some(key) = inode_key {
             return all_artifacts.iter().any(|other| {
@@ -2145,8 +2133,7 @@ pub fn build_cleanup_preview(
     // protected together.
     let mut protected_inodes: BTreeSet<&str> = BTreeSet::new();
     for artifact in artifacts {
-        if artifact.classification.is_always_listed_separately()
-            || is_directly_protected(artifact)
+        if artifact.classification.is_always_listed_separately() || is_directly_protected(artifact)
         {
             if let Some(key) = artifact.inode_key.as_deref() {
                 protected_inodes.insert(key);
@@ -2837,23 +2824,15 @@ mod tests {
         let preview = audit_candidate_directory_cleanup(&workspace, candidate, &KeepRuleSet::new());
         assert!(preview.safe_to_auto_delete);
 
-        let clean_reverify = reverify_directory_before_cleanup(
-            &workspace,
-            candidate,
-            &KeepRuleSet::new(),
-            &preview,
-        );
+        let clean_reverify =
+            reverify_directory_before_cleanup(&workspace, candidate, &KeepRuleSet::new(), &preview);
         assert!(clean_reverify.allowed);
         assert!(!clean_reverify.drifted);
 
         write_sized_test_file(&workspace, "target/debug/new_work.rs", 32);
         write_sized_test_file(&workspace, "target/debug/report.pdf", 32);
-        let blocked = reverify_directory_before_cleanup(
-            &workspace,
-            candidate,
-            &KeepRuleSet::new(),
-            &preview,
-        );
+        let blocked =
+            reverify_directory_before_cleanup(&workspace, candidate, &KeepRuleSet::new(), &preview);
         assert!(!blocked.allowed);
         assert!(blocked.drifted);
         assert!(
@@ -3125,8 +3104,7 @@ mod tests {
         let workspace = base.join("ws");
         let cache_dir = workspace.join("target").join("debug");
         std::fs::create_dir_all(&cache_dir).expect("create cache dir");
-        std::fs::write(cache_dir.join("artifact.o"), vec![0u8; 64 * 1024])
-            .expect("write artifact");
+        std::fs::write(cache_dir.join("artifact.o"), vec![0u8; 64 * 1024]).expect("write artifact");
 
         let audit = audit_candidate_directory_cleanup(
             &workspace,

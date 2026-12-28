@@ -394,8 +394,7 @@ fn isolated_merge_supports_interrupt_resume_external_preservation_and_undo() {
     // Restore edit.txt to its committed bytes: a second detailed undo now
     // cleanly restores the previous content and completes.
     std::fs::write(target_dir.join("edit.txt"), b"edit-left\n").unwrap();
-    let full_undo =
-        undo_merge_plan_detailed(&plan, &target_dir, &journal).expect("full undo");
+    let full_undo = undo_merge_plan_detailed(&plan, &target_dir, &journal).expect("full undo");
     assert!(
         full_undo.completed,
         "undo completes once the modified item matches committed bytes"

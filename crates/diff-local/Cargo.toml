@@ -1,6 +1,6 @@
 [package]
 name = "diff-local"
-description = "Local directory enumeration and scheduling layer for Diff Engine"
+description = "Core DiffSpan local directory scan, snapshot, and scheduling layer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

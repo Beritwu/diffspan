@@ -1099,8 +1099,7 @@ fn p4a_1_desktop_space_flow_uses_unified_agent_junk_rules_and_guards_work_produc
     let quarantine = temp.join("quarantine");
     fs::create_dir_all(&root).expect("create root");
 
-    let config =
-        DesktopSpaceConfig::new(root.clone(), quarantine.clone(), now_unix_seconds() + 60);
+    let config = DesktopSpaceConfig::new(root.clone(), quarantine.clone(), now_unix_seconds() + 60);
     for name in [
         ".venv",
         "node_modules",

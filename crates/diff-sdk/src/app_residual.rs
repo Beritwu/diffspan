@@ -9,6 +9,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use crate::cleanup_quarantine::{
+    canonical_manifest_digest, observe_entries, plan_cleanup_preflight, BlockerCode,
+    BudgetSnapshot, CleanupAuthorization, CleanupBudget, CleanupItemRequest, CleanupPreflightPlan,
+    CleanupRequest, Observation, ObservedEntry, PurgePlan, PurgeReceipt, QuarantineSandboxExecutor,
+    ReadOnlyOverrides, RestoreOutcome, RunReport, BUDGET_FILE_NAME, CLEANUP_QUARANTINE_SCHEMA,
+    JOURNAL_DIR_NAME, JOURNAL_FILE_NAME,
+};
+use crate::work_product_guard::reverify_directory_before_cleanup;
 use crate::work_product_guard::{
     audit_candidate_directory_cleanup, DirectoryCleanupAudit, KeepRuleSet,
 };
@@ -16,14 +24,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use crate::cleanup_quarantine::{
-    canonical_manifest_digest, observe_entries, plan_cleanup_preflight, BlockerCode, BudgetSnapshot,
-    CleanupAuthorization, CleanupBudget, CleanupItemRequest, CleanupPreflightPlan, CleanupRequest,
-    Observation, ObservedEntry, PurgePlan, PurgeReceipt, QuarantineSandboxExecutor,
-    ReadOnlyOverrides, RestoreOutcome, RunReport, BUDGET_FILE_NAME, CLEANUP_QUARANTINE_SCHEMA,
-    JOURNAL_DIR_NAME, JOURNAL_FILE_NAME,
-};
-use crate::work_product_guard::reverify_directory_before_cleanup;
 
 /// Maximum directory depth used by the lightweight sensitive-file scan.
 ///
@@ -258,7 +258,7 @@ pub fn normalize_app_tokens(raw: &str) -> Vec<String> {
     let base = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .trim();
@@ -278,13 +278,18 @@ pub fn normalize_app_tokens(raw: &str) -> Vec<String> {
             break;
         }
     }
-    lower = lower.trim_matches(|c| c == '.' || c == ' ' || c == '-' || c == '_').to_string();
+    lower = lower
+        .trim_matches(|c| c == '.' || c == ' ' || c == '-' || c == '_')
+        .to_string();
     if lower.is_empty() {
         return Vec::new();
     }
 
     let mut out = BTreeSet::new();
-    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     if compact.len() >= 2 && !is_generic_name(&compact) {
         out.insert(compact);
     }
@@ -310,7 +315,7 @@ fn clean_app_raw_name(raw: &str) -> Option<String> {
     let base = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .trim();
@@ -416,7 +421,10 @@ fn sorted_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.flatten() {
-            out.push((entry.file_name().to_string_lossy().to_string(), entry.path()));
+            out.push((
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            ));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -805,10 +813,9 @@ fn parse_info_plist_values(xml: &str) -> Vec<String> {
                     if matches!(
                         last_key.as_str(),
                         "CFBundleIdentifier" | "CFBundleName" | "CFBundleDisplayName"
-                    ) {
-                        if !value.is_empty() {
-                            values.push(value);
-                        }
+                    ) && !value.is_empty()
+                    {
+                        values.push(value);
                     }
                     buf.clear();
                 }
@@ -826,24 +833,21 @@ fn discover_macos(layout: &PlatformLayout, builder: &mut InventoryBuilder) {
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         for (name, path) in sorted_entries(root) {
-            match fs_kind(&path) {
-                Some(FsKind::Dir) => {
-                    let lower = name.to_ascii_lowercase();
-                    if lower.ends_with(".app") {
-                        add_macos_app(&path, &name, builder);
-                    } else if root_name == "utilities" {
-                        continue;
-                    } else if lower == "utilities" {
-                        for (sub_name, sub_path) in sorted_entries(&path) {
-                            if sub_name.to_ascii_lowercase().ends_with(".app")
-                                && fs_kind(&sub_path) == Some(FsKind::Dir)
-                            {
-                                add_macos_app(&sub_path, &sub_name, builder);
-                            }
+            if let Some(FsKind::Dir) = fs_kind(&path) {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".app") {
+                    add_macos_app(&path, &name, builder);
+                } else if root_name == "utilities" {
+                    continue;
+                } else if lower == "utilities" {
+                    for (sub_name, sub_path) in sorted_entries(&path) {
+                        if sub_name.to_ascii_lowercase().ends_with(".app")
+                            && fs_kind(&sub_path) == Some(FsKind::Dir)
+                        {
+                            add_macos_app(&sub_path, &sub_name, builder);
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -887,9 +891,12 @@ fn add_macos_app(app_path: &Path, dir_name: &str, builder: &mut InventoryBuilder
 
 fn exec_basename(exec: &str) -> Option<String> {
     let mut parts = exec.split_whitespace().peekable();
-    let mut first = parts.next()?.trim_matches(|c| c == '"' || c == '\'').to_string();
+    let mut first = parts
+        .next()?
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_string();
     if first == "env" || first.ends_with("/env") {
-        while let Some(next) = parts.next() {
+        for next in parts {
             if next.contains('=') {
                 continue;
             }
@@ -897,11 +904,7 @@ fn exec_basename(exec: &str) -> Option<String> {
             break;
         }
     }
-    let base = first
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = first.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if base.is_empty() {
         None
     } else {
@@ -946,7 +949,10 @@ fn parse_desktop_entry(text: &str) -> Vec<String> {
 
 fn discover_linux(layout: &PlatformLayout, builder: &mut InventoryBuilder) {
     for root in &layout.installed_app_roots {
-        let root_lower = root.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        let root_lower = root
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
         let root_name = root
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -987,10 +993,10 @@ fn discover_linux(layout: &PlatformLayout, builder: &mut InventoryBuilder) {
                         }
                     }
                 }
-                Some(FsKind::Dir) => {
-                    if !is_application_dir && (is_app_container || !name.starts_with('.')) {
-                        builder.add_name(&name);
-                    }
+                Some(FsKind::Dir)
+                    if !is_application_dir && (is_app_container || !name.starts_with('.')) =>
+                {
+                    builder.add_name(&name);
                 }
                 _ => {}
             }
@@ -1028,7 +1034,8 @@ fn home_from_env() -> PathBuf {
 pub fn probe_host_platform_layout_readonly() -> PlatformLayout {
     let home = home_from_env();
     if cfg!(target_os = "windows") {
-        let appdata = env_abs_path("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        let appdata =
+            env_abs_path("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
         let localappdata =
             env_abs_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
         let locallow = home.join("AppData").join("LocalLow");
@@ -1037,7 +1044,12 @@ pub fn probe_host_platform_layout_readonly() -> PlatformLayout {
             .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
 
         let mut app_data_roots = Vec::new();
-        for p in [appdata.clone(), localappdata.clone(), locallow, programdata.clone()] {
+        for p in [
+            appdata.clone(),
+            localappdata.clone(),
+            locallow,
+            programdata.clone(),
+        ] {
             push_dir_if_exists(&mut app_data_roots, p);
         }
 
@@ -1107,8 +1119,8 @@ pub fn probe_host_platform_layout_readonly() -> PlatformLayout {
             active_running_apps: Vec::new(),
         }
     } else {
-        let xdg_data = env_abs_path("XDG_DATA_HOME")
-            .unwrap_or_else(|| home.join(".local").join("share"));
+        let xdg_data =
+            env_abs_path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
         let xdg_config = env_abs_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         let xdg_cache = env_abs_path("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
         let mut app_data_roots = Vec::new();
@@ -1120,7 +1132,10 @@ pub fn probe_host_platform_layout_readonly() -> PlatformLayout {
         push_dir_if_exists(&mut temp_roots, PathBuf::from("/tmp"));
         push_dir_if_exists(&mut temp_roots, PathBuf::from("/var/tmp"));
         let mut installed_app_roots = Vec::new();
-        push_dir_if_exists(&mut installed_app_roots, PathBuf::from("/usr/share/applications"));
+        push_dir_if_exists(
+            &mut installed_app_roots,
+            PathBuf::from("/usr/share/applications"),
+        );
         push_dir_if_exists(
             &mut installed_app_roots,
             home.join(".local").join("share").join("applications"),
@@ -1128,7 +1143,10 @@ pub fn probe_host_platform_layout_readonly() -> PlatformLayout {
         push_dir_if_exists(&mut installed_app_roots, PathBuf::from("/opt"));
         push_dir_if_exists(
             &mut installed_app_roots,
-            home.join(".local").join("share").join("flatpak").join("app"),
+            home.join(".local")
+                .join("share")
+                .join("flatpak")
+                .join("app"),
         );
         push_dir_if_exists(
             &mut installed_app_roots,
@@ -1179,8 +1197,8 @@ fn root_placeholder(layout: &PlatformLayout, root: &Path, category: &str) -> Opt
     let norm = normalize_path_string(root).to_ascii_lowercase();
     let last = norm.rsplit('/').next().unwrap_or("");
     let home_norm = normalize_path_string(&layout.home_dir).to_ascii_lowercase();
-    let under_home = norm.starts_with(&format!("{}/", home_norm.trim_end_matches('/')))
-        || norm == home_norm;
+    let under_home =
+        norm.starts_with(&format!("{}/", home_norm.trim_end_matches('/'))) || norm == home_norm;
     match category {
         "home" => return Some("<HOME>"),
         "sandbox" => return Some("<SANDBOX>"),
@@ -1190,9 +1208,9 @@ fn root_placeholder(layout: &PlatformLayout, root: &Path, category: &str) -> Opt
         TargetPlatform::Windows => match category {
             "installed" => {
                 let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-                if comps.iter().any(|c| *c == "program files (x86)") {
+                if comps.contains(&"program files (x86)") {
                     Some("<PROGRAM_FILES_X86>")
-                } else if comps.iter().any(|c| *c == "program files") {
+                } else if comps.contains(&"program files") {
                     Some("<PROGRAM_FILES>")
                 } else if norm.contains("/scoop/apps")
                     || comps.windows(2).any(|w| w[0] == "scoop" && w[1] == "apps")
@@ -1245,8 +1263,6 @@ fn root_placeholder(layout: &PlatformLayout, root: &Path, category: &str) -> Opt
             "app_data" | "cache" => {
                 if under_home {
                     None
-                } else if category == "cache" {
-                    Some("<SANDBOX>")
                 } else {
                     Some("<SANDBOX>")
                 }
@@ -1256,8 +1272,7 @@ fn root_placeholder(layout: &PlatformLayout, root: &Path, category: &str) -> Opt
         },
         TargetPlatform::Linux => match category {
             "installed" => {
-                if norm == "/usr/share/applications" || norm.ends_with("/usr/share/applications")
-                {
+                if norm == "/usr/share/applications" || norm.ends_with("/usr/share/applications") {
                     Some("<SYSTEM_APPLICATIONS>")
                 } else if under_home && last == "applications" {
                     Some("<USER_APPLICATIONS>")
@@ -1309,7 +1324,7 @@ fn root_mappings(layout: &PlatformLayout) -> Vec<(String, &'static str)> {
     }
     add(&layout.home_dir, "home");
     add(&layout.container_root, "sandbox");
-    mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    mappings.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     mappings
 }
 
@@ -1638,10 +1653,44 @@ fn is_registered_safe_cache_file(file_name: &str) -> bool {
         return false;
     }
     const EXTENSIONS: &[&str] = &[
-        "cache", "tmp", "temp", "log", "dmp", "mdmp", "etl", "idx", "pak", "dat", "bin",
-        "blob", "ldb", "sst", "v8", "jsc", "pyc", "pyo", "part", "crdownload", "lck",
-        "pid", "gz", "br", "zst", "lz4", "map", "tlog", "pch", "ilk", "pdb", "obj", "o",
-        "d", "rmeta", "rlib", "chk", "old",
+        "cache",
+        "tmp",
+        "temp",
+        "log",
+        "dmp",
+        "mdmp",
+        "etl",
+        "idx",
+        "pak",
+        "dat",
+        "bin",
+        "blob",
+        "ldb",
+        "sst",
+        "v8",
+        "jsc",
+        "pyc",
+        "pyo",
+        "part",
+        "crdownload",
+        "lck",
+        "pid",
+        "gz",
+        "br",
+        "zst",
+        "lz4",
+        "map",
+        "tlog",
+        "pch",
+        "ilk",
+        "pdb",
+        "obj",
+        "o",
+        "d",
+        "rmeta",
+        "rlib",
+        "chk",
+        "old",
     ];
     if let Some((_, ext)) = lower.rsplit_once('.') {
         if EXTENSIONS.contains(&ext) {
@@ -1848,7 +1897,11 @@ fn declared_roots(layout: &PlatformLayout) -> Vec<PathBuf> {
     roots
 }
 
-fn longest_containing_root(path: &Path, roots: &[PathBuf], platform: TargetPlatform) -> Option<PathBuf> {
+fn longest_containing_root(
+    path: &Path,
+    roots: &[PathBuf],
+    platform: TargetPlatform,
+) -> Option<PathBuf> {
     let mut best: Option<(usize, PathBuf)> = None;
     for root in roots {
         if path_under_root(path, root, platform) {
@@ -1936,9 +1989,7 @@ fn synthetic_link_audit(platform: TargetPlatform, rel: &str) -> DirectoryCleanup
         safe_to_auto_delete: false,
         locked_mixed_directory: false,
         preselected: false,
-        skip_reasons: vec![
-            "candidate path is a symlink or reparse point; not followed".to_string(),
-        ],
+        skip_reasons: vec!["candidate path is a symlink or reparse point; not followed".to_string()],
         snapshot_fingerprint: rev,
     }
 }
@@ -1961,7 +2012,8 @@ fn choose_audit_workspace(path: &Path, layout: &PlatformLayout) -> PathBuf {
 
 fn candidate_display_and_rel(path: &Path, layout: &PlatformLayout) -> (String, String) {
     let display = redact_host_path(path, layout);
-    let rel = if let Some(rel) = relative_under_root(path, &layout.container_root, layout.platform) {
+    let rel = if let Some(rel) = relative_under_root(path, &layout.container_root, layout.platform)
+    {
         if rel.is_empty() {
             display.clone()
         } else {
@@ -1973,7 +2025,11 @@ fn candidate_display_and_rel(path: &Path, layout: &PlatformLayout) -> (String, S
     (display, rel)
 }
 
-fn insert_target(map: &mut BTreeMap<String, ScanTarget>, target: ScanTarget, platform: TargetPlatform) {
+fn insert_target(
+    map: &mut BTreeMap<String, ScanTarget>,
+    target: ScanTarget,
+    platform: TargetPlatform,
+) {
     let key = path_key(&target.path, platform);
     match map.get(&key) {
         Some(existing) if existing.priority() >= target.priority() => {}
@@ -1984,12 +2040,15 @@ fn insert_target(map: &mut BTreeMap<String, ScanTarget>, target: ScanTarget, pla
 }
 
 fn is_declared_root_path(path: &Path, roots: &[PathBuf], platform: TargetPlatform) -> bool {
-    roots.iter().any(|root| {
-        path_key(root, platform) == path_key(path, platform)
-    })
+    roots
+        .iter()
+        .any(|root| path_key(root, platform) == path_key(path, platform))
 }
 
-fn enumerate_targets(config: &ResidualScanConfig, inventory: &InstalledAppInventory) -> Vec<ScanTarget> {
+fn enumerate_targets(
+    config: &ResidualScanConfig,
+    inventory: &InstalledAppInventory,
+) -> Vec<ScanTarget> {
     let layout = &config.layout;
     let platform = layout.platform;
     let mut map: BTreeMap<String, ScanTarget> = BTreeMap::new();
@@ -2152,13 +2211,10 @@ fn enumerate_targets(config: &ResidualScanConfig, inventory: &InstalledAppInvent
     }
 
     let mut targets: Vec<ScanTarget> = map.into_values().collect();
-    targets.sort_by(|a, b| path_key(&a.path, platform).cmp(&path_key(&b.path, platform)));
+    targets.sort_by_key(|a| path_key(&a.path, platform));
     targets
 }
-fn classify_extra_path(
-    path: &Path,
-    layout: &PlatformLayout,
-) -> Result<ScanTarget, &'static str> {
+fn classify_extra_path(path: &Path, layout: &PlatformLayout) -> Result<ScanTarget, &'static str> {
     let platform = layout.platform;
     if has_parent_dir(path) {
         return Err("candidate path contains parent-directory traversal");
@@ -2299,20 +2355,12 @@ fn evaluate_target(
         } else {
             "hard_protected_path"
         };
-        let reason = redact_text(
-            &format!("hard_protected_directory: {}", reason_tag),
-            layout,
-        );
+        let reason = redact_text(&format!("hard_protected_directory: {}", reason_tag), layout);
         let rev = diff_core::ContentRevision::of_bytes(
             format!("hard_protected:{}:{}", platform.as_str(), rel_path).as_bytes(),
         );
         let snapshot_fingerprint = diff_core::ContentRevision::of_bytes(
-            format!(
-                "hard_protected_audit:{}:{}",
-                platform.as_str(),
-                rel_path
-            )
-            .as_bytes(),
+            format!("hard_protected_audit:{}:{}", platform.as_str(), rel_path).as_bytes(),
         );
         let audit = DirectoryCleanupAudit {
             candidate_rel_path: rel_path.clone(),
@@ -2352,10 +2400,7 @@ fn evaluate_target(
             || inventory.is_active_running(&target.app_name))
     {
         let app_hint = redact_text(&target.app_name, layout);
-        let reason = redact_text(
-            &format!("active_app_protected: {}", app_hint),
-            layout,
-        );
+        let reason = redact_text(&format!("active_app_protected: {}", app_hint), layout);
         let rev = diff_core::ContentRevision::of_bytes(
             format!("active_app:{}:{}", platform.as_str(), rel_path).as_bytes(),
         );
@@ -2395,11 +2440,8 @@ fn evaluate_target(
     }
 
     let audit_workspace = choose_audit_workspace(&target.path, layout);
-    let mut audit = audit_candidate_directory_cleanup(
-        &audit_workspace,
-        &target.path,
-        &config.keep_rules,
-    );
+    let mut audit =
+        audit_candidate_directory_cleanup(&audit_workspace, &target.path, &config.keep_rules);
     audit.candidate_rel_path = rel_path.clone();
     audit.skip_reasons = audit
         .skip_reasons
@@ -2418,7 +2460,10 @@ fn evaluate_target(
     }
     if unrecognized_count > 0 {
         locked = true;
-        reasons.push(format!("unrecognized_non_cache_files: {}", unrecognized_count));
+        reasons.push(format!(
+            "unrecognized_non_cache_files: {}",
+            unrecognized_count
+        ));
     }
     if audit.protected_file_count > 0 {
         locked = true;
@@ -2451,15 +2496,11 @@ fn evaluate_target(
         && unrecognized_count == 0;
 
     let app_hint = redact_text(&target.app_name, layout);
-    let orphan_hint_default = !inventory.matches_app(&target.app_name)
-        && !inventory.is_active_running(&target.app_name);
+    let orphan_hint_default =
+        !inventory.matches_app(&target.app_name) && !inventory.is_active_running(&target.app_name);
 
     let (risk_tier, preselected, orphan_hint) = if locked {
-        (
-            ResidualRiskTier::SystemOrPersonalProtected,
-            false,
-            false,
-        )
+        (ResidualRiskTier::SystemOrPersonalProtected, false, false)
     } else {
         match target.category {
             RootCategory::AppDataInternalCache => {
@@ -2486,33 +2527,19 @@ fn evaluate_target(
                         "generic directory name is not treated as an orphan application"
                             .to_string(),
                     );
-                    (
-                        ResidualRiskTier::SystemOrPersonalProtected,
-                        false,
-                        false,
-                    )
+                    (ResidualRiskTier::SystemOrPersonalProtected, false, false)
                 } else if installed || active {
                     (ResidualRiskTier::ActiveAppData, false, false)
                 } else {
-                    (
-                        ResidualRiskTier::OrphanAppResidual,
-                        false,
-                        true,
-                    )
+                    (ResidualRiskTier::OrphanAppResidual, false, true)
                 }
             }
-            RootCategory::ProtectedHome => (
-                ResidualRiskTier::SystemOrPersonalProtected,
-                false,
-                false,
-            ),
+            RootCategory::ProtectedHome => {
+                (ResidualRiskTier::SystemOrPersonalProtected, false, false)
+            }
             RootCategory::Extra => {
                 if is_generic_name(&target.app_name) {
-                    (
-                        ResidualRiskTier::SystemOrPersonalProtected,
-                        false,
-                        false,
-                    )
+                    (ResidualRiskTier::SystemOrPersonalProtected, false, false)
                 } else if is_safe_cache_subdir_name(&target.app_name) {
                     (
                         ResidualRiskTier::SafeAppCache,
@@ -2520,11 +2547,7 @@ fn evaluate_target(
                         orphan_hint_default,
                     )
                 } else {
-                    (
-                        ResidualRiskTier::OrphanAppResidual,
-                        false,
-                        true,
-                    )
+                    (ResidualRiskTier::OrphanAppResidual, false, true)
                 }
             }
         }
@@ -2654,9 +2677,7 @@ pub fn scan_app_residuals_readonly(
             candidate.container_rel_path, candidate.display_path
         );
         match dedup.get(&key) {
-            Some(existing)
-                if tier_rank(existing.risk_tier) > tier_rank(candidate.risk_tier) =>
-            {
+            Some(existing) if tier_rank(existing.risk_tier) > tier_rank(candidate.risk_tier) => {
                 // Keep existing stronger classification.
             }
             _ => {
@@ -2689,15 +2710,14 @@ pub fn scan_app_residuals_readonly(
     for candidate in &candidates {
         match candidate.risk_tier {
             ResidualRiskTier::SafeAppCache => {
-                safe_cache_bytes = safe_cache_bytes
-                    .saturating_add(candidate.audit.total_logical_bytes);
+                safe_cache_bytes =
+                    safe_cache_bytes.saturating_add(candidate.audit.total_logical_bytes);
             }
             ResidualRiskTier::OrphanAppResidual => {
-                orphan_residual_bytes = orphan_residual_bytes
-                    .saturating_add(candidate.audit.total_logical_bytes);
+                orphan_residual_bytes =
+                    orphan_residual_bytes.saturating_add(candidate.audit.total_logical_bytes);
             }
-            ResidualRiskTier::ActiveAppData
-            | ResidualRiskTier::SystemOrPersonalProtected => {
+            ResidualRiskTier::ActiveAppData | ResidualRiskTier::SystemOrPersonalProtected => {
                 protected_or_active_count += 1;
             }
         }
@@ -2841,9 +2861,10 @@ pub struct ResidualQuarantineReceipt {
 
 /// Returns true when any audit skip reason is not the ignorable unknown-source-file reason.
 fn has_non_unknown_skip_reason(audit: &DirectoryCleanupAudit) -> bool {
-    audit.skip_reasons.iter().any(|reason| {
-        !reason.ends_with(": unknown source file (untracked_project_file)")
-    })
+    audit
+        .skip_reasons
+        .iter()
+        .any(|reason| !reason.ends_with(": unknown source file (untracked_project_file)"))
 }
 
 /// Returns true when an audit snapshot must block cleanup.
@@ -3272,7 +3293,10 @@ fn normalize_selected_rel_path(raw: &str) -> Result<String, String> {
             return Err(format!("selected_rel_path escapes workspace: {}", raw));
         }
         if part.contains(':') {
-            return Err(format!("selected_rel_path contains invalid component: {}", raw));
+            return Err(format!(
+                "selected_rel_path contains invalid component: {}",
+                raw
+            ));
         }
         parts.push(part);
     }
@@ -3298,11 +3322,7 @@ fn candidate_matches(candidate: &AppResidualCandidate, norm_rel: &str) -> bool {
 
 /// Redacts a session path so no host absolute path is returned.
 #[cfg(feature = "directory")]
-fn redact_session_path(
-    path: &Path,
-    layout: &PlatformLayout,
-    staging_root: &Path,
-) -> String {
+fn redact_session_path(path: &Path, layout: &PlatformLayout, staging_root: &Path) -> String {
     let norm = normalize_path_string(path);
     let ci = layout.platform == TargetPlatform::Windows;
     let staging_norm = normalize_path_string(staging_root);
@@ -3382,7 +3402,7 @@ fn sanitize_session_error(
     push_path(&std::env::temp_dir(), "<TEMP>");
     push_path(&home_from_env(), "<HOME>");
 
-    replacements.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    replacements.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     for (needle, placeholder) in &replacements {
         if !needle.is_empty() {
             text = replace_ascii_case_insensitive(&text, needle, placeholder);
@@ -3392,6 +3412,7 @@ fn sanitize_session_error(
 }
 
 /// Computes the deterministic confirmation token for a quarantine plan.
+#[allow(clippy::too_many_arguments)]
 fn compute_plan_confirmation_token(
     schema_version: &str,
     platform: TargetPlatform,
@@ -3448,17 +3469,26 @@ fn validate_candidate_directory(
     let metadata = fs::symlink_metadata(candidate_abs)
         .map_err(|_| format!("candidate_missing: {}", norm_rel))?;
     if is_link_or_reparse(&metadata) || !metadata.is_dir() {
-        return Err(format!("protected_path: not a real directory: {}", norm_rel));
+        return Err(format!(
+            "protected_path: not a real directory: {}",
+            norm_rel
+        ));
     }
     if symlink_component_below(&layout.container_root, candidate_abs, layout.platform) {
-        return Err(format!("protected_path: symlink component below container: {}", norm_rel));
+        return Err(format!(
+            "protected_path: symlink component below container: {}",
+            norm_rel
+        ));
     }
     let root_canon = fs::canonicalize(&layout.container_root)
         .map_err(|_| "candidate containment verification failed".to_string())?;
     let candidate_canon = fs::canonicalize(candidate_abs)
         .map_err(|_| format!("candidate_containment_failed: {}", norm_rel))?;
     if candidate_canon == root_canon || !candidate_canon.starts_with(&root_canon) {
-        return Err(format!("protected_path: candidate escapes container: {}", norm_rel));
+        return Err(format!(
+            "protected_path: candidate escapes container: {}",
+            norm_rel
+        ));
     }
     if is_hard_protected_path(layout.platform, candidate_abs) {
         return Err(format!("protected_path: hard protected path: {}", norm_rel));
@@ -3514,7 +3544,10 @@ impl AppResidualCleanupSession {
     }
 
     /// Returns the budget snapshot to use for executor operations, enforcing live checks first.
-    fn resolve_executor_budget_snapshot(&self, required_bytes: u64) -> Result<BudgetSnapshot, String> {
+    fn resolve_executor_budget_snapshot(
+        &self,
+        required_bytes: u64,
+    ) -> Result<BudgetSnapshot, String> {
         let (_budget, live_snapshot, _) = probe_cleanup_budget_and_volume(
             &self.layout.container_root,
             &self.staging_root,
@@ -3629,11 +3662,8 @@ impl AppResidualCleanupSession {
             let candidate_abs = self.layout.container_root.join(&norm);
             validate_candidate_directory(&self.layout, &candidate_abs, &norm)?;
 
-            let live = self.evaluate_live_candidate_for_session(
-                &candidate_abs,
-                &norm,
-                &live_inventory,
-            )?;
+            let live =
+                self.evaluate_live_candidate_for_session(&candidate_abs, &norm, &live_inventory)?;
             match live.risk_tier {
                 ResidualRiskTier::ActiveAppData => {
                     return Err(format!("active_app_protected: {}", norm));
@@ -3787,8 +3817,10 @@ impl AppResidualCleanupSession {
             return Err("preflight_empty: no executable cleanup items".to_string());
         }
 
-        let selected_rel_paths: Vec<String> =
-            selected_pairs.iter().map(|(norm, _)| norm.clone()).collect();
+        let selected_rel_paths: Vec<String> = selected_pairs
+            .iter()
+            .map(|(norm, _)| norm.clone())
+            .collect();
         let candidate_audits: Vec<AppResidualCandidate> = selected_pairs
             .iter()
             .map(|(_, candidate)| candidate.clone())
@@ -3846,8 +3878,8 @@ impl AppResidualCleanupSession {
                 && !is_generic_name(&target.app_name)
                 && (live_inventory.matches_app(&target.app_name)
                     || live_inventory.is_active_running(&target.app_name));
-            let active_cache = target.category == RootCategory::AppDataInternalCache
-                && target.parent_running;
+            let active_cache =
+                target.category == RootCategory::AppDataInternalCache && target.parent_running;
             if active_app || active_cache {
                 return Err(format!("active_app_protected: {}", norm));
             }
@@ -3865,17 +3897,11 @@ impl AppResidualCleanupSession {
             }
 
             // Step C: full server-side live re-evaluation of the candidate.
-            let live = self.evaluate_live_candidate_for_session(
-                &candidate_abs,
-                &norm,
-                &live_inventory,
-            )?;
+            let live =
+                self.evaluate_live_candidate_for_session(&candidate_abs, &norm, &live_inventory)?;
             if matches!(live.risk_tier, ResidualRiskTier::ActiveAppData) {
                 return Err(format!("active_app_protected: {}", norm));
-            } else if matches!(
-                live.risk_tier,
-                ResidualRiskTier::SystemOrPersonalProtected
-            ) {
+            } else if matches!(live.risk_tier, ResidualRiskTier::SystemOrPersonalProtected) {
                 if live.audit.locked_mixed_directory
                     || live.audit.protected_file_count > 0
                     || live.sensitive_data_count > 0
@@ -4023,9 +4049,9 @@ impl AppResidualCleanupSession {
             let mut outcomes = Vec::new();
             let mut quarantined_bytes = 0u64;
             for item in &plan.preflight.execution_order {
-                let outcome = executor
-                    .quarantine_item(&item.rel_path)
-                    .map_err(|error| self.sanitize_error(format!("quarantine_failed: {}", error)))?;
+                let outcome = executor.quarantine_item(&item.rel_path).map_err(|error| {
+                    self.sanitize_error(format!("quarantine_failed: {}", error))
+                })?;
                 quarantined_bytes = quarantined_bytes.saturating_add(outcome.quarantined_bytes);
                 outcomes.push(outcome);
             }
@@ -4096,11 +4122,7 @@ impl AppResidualCleanupSession {
                 } else {
                     self.layout.container_root.join(alternate)
                 };
-                validate_alternate_restore_path(
-                    &self.layout,
-                    &self.staging_root,
-                    &resolved_alt,
-                )?;
+                validate_alternate_restore_path(&self.layout, &self.staging_root, &resolved_alt)?;
                 Some(resolved_alt)
             }
             None => None,
@@ -4186,7 +4208,9 @@ impl AppResidualCleanupSession {
             let ledger_file_exists = match fs::symlink_metadata(&ledger_path) {
                 Ok(metadata) => {
                     if is_link_or_reparse(&metadata) || metadata.is_dir() {
-                        return Err("savings_ledger_corrupt: ledger path is not a regular file".to_string());
+                        return Err(
+                            "savings_ledger_corrupt: ledger path is not a regular file".to_string()
+                        );
                     }
                     metadata.is_file()
                 }
@@ -4199,19 +4223,25 @@ impl AppResidualCleanupSession {
                 if !parent.as_os_str().is_empty() {
                     match fs::metadata(parent) {
                         Ok(metadata) if !metadata.is_dir() => {
-                            return Err("savings_ledger_corrupt: ledger parent is not a directory".to_string());
+                            return Err("savings_ledger_corrupt: ledger parent is not a directory"
+                                .to_string());
                         }
                         Ok(_) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
-                            return Err(self.sanitize_error(format!("savings_ledger_corrupt: {}", error)));
+                            return Err(
+                                self.sanitize_error(format!("savings_ledger_corrupt: {}", error))
+                            );
                         }
                     }
                 }
             }
             if ledger_file_exists {
-                let loaded = crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_path)
-                    .map_err(|error| self.sanitize_error(format!("savings_ledger_corrupt: {}", error)))?;
+                let loaded =
+                    crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_path)
+                        .map_err(|error| {
+                            self.sanitize_error(format!("savings_ledger_corrupt: {}", error))
+                        })?;
                 let _ = loaded;
             }
         }
@@ -4223,7 +4253,11 @@ impl AppResidualCleanupSession {
             ReadOnlyOverrides::default(),
         )
         .map_err(|error| self.sanitize_error(format!("quarantine_open_failed: {}", error)))?;
-        let requested_rels: Vec<String> = plan.items.iter().map(|item| item.rel_path.clone()).collect();
+        let requested_rels: Vec<String> = plan
+            .items
+            .iter()
+            .map(|item| item.rel_path.clone())
+            .collect();
         let expected_plan = executor
             .prepare_purge(Some(&requested_rels))
             .map_err(|error| self.sanitize_error(format!("plan_mismatch: {}", error)))?;
@@ -4320,6 +4354,7 @@ impl AppResidualCleanupSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -4428,7 +4463,10 @@ mod tests {
 
         // Installed ActiveApp with one executable.
         mkdir(&program_files.join("ActiveApp"));
-        write_file(&program_files.join("ActiveApp").join("ActiveApp.exe"), b"MZ");
+        write_file(
+            &program_files.join("ActiveApp").join("ActiveApp.exe"),
+            b"MZ",
+        );
 
         mkdir(&appdata.join("ActiveApp"));
         write_file(&appdata.join("ActiveApp").join("state.dat"), b"state");
@@ -4455,7 +4493,10 @@ mod tests {
         );
 
         mkdir(&appdata.join("OldAppWithVault"));
-        write_file(&appdata.join("OldAppWithVault").join("vault.kdbx"), b"vault");
+        write_file(
+            &appdata.join("OldAppWithVault").join("vault.kdbx"),
+            b"vault",
+        );
         write_file(&appdata.join("OldAppWithVault").join("key.pem"), b"key");
 
         mkdir(&appdata.join("Microsoft"));
@@ -4563,7 +4604,10 @@ mod tests {
         );
 
         mkdir(&caches.join("com.acme.focus"));
-        write_file(&caches.join("com.acme.focus").join("cache_001.cache"), b"cache");
+        write_file(
+            &caches.join("com.acme.focus").join("cache_001.cache"),
+            b"cache",
+        );
 
         mkdir(&app_support.join("com.acme.cdata"));
         write_file(
@@ -4576,11 +4620,17 @@ mod tests {
 
         mkdir(&home.join("Library").join("Keychains"));
         write_file(
-            &home.join("Library").join("Keychains").join("login.keychain-db"),
+            &home
+                .join("Library")
+                .join("Keychains")
+                .join("login.keychain-db"),
             b"key",
         );
         mkdir(&home.join("Library").join("Safari"));
-        write_file(&home.join("Library").join("Safari").join("history.db"), b"db");
+        write_file(
+            &home.join("Library").join("Safari").join("history.db"),
+            b"db",
+        );
         mkdir(&caches.join("com.apple.CloudKit"));
         write_file(
             &caches.join("com.apple.CloudKit").join("cache_001.cache"),
@@ -4665,7 +4715,10 @@ mod tests {
         write_file(&config_home.join("noteapp").join("state.dat"), b"state");
 
         mkdir(&cache_home.join("noteapp"));
-        write_file(&cache_home.join("noteapp").join("cache_001.cache"), b"cache");
+        write_file(
+            &cache_home.join("noteapp").join("cache_001.cache"),
+            b"cache",
+        );
 
         mkdir(&data_home.join("legacytool"));
         write_file(&data_home.join("legacytool").join("app.log"), b"log");
@@ -4736,11 +4789,11 @@ mod tests {
                 .arg(link)
                 .arg(target)
                 .status();
-            return status.map(|s| s.success()).unwrap_or(false);
+            status.map(|s| s.success()).unwrap_or(false)
         }
         #[cfg(unix)]
         {
-            return std::os::unix::fs::symlink(target, link).is_ok();
+            std::os::unix::fs::symlink(target, link).is_ok()
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -4844,8 +4897,7 @@ mod tests {
         let empty_root = empty_tree.path().to_path_buf();
         let empty_home = empty_root.join("home");
         mkdir(&empty_home);
-        let mut empty_layout =
-            sample_layout(empty_root, empty_home, TargetPlatform::Linux);
+        let mut empty_layout = sample_layout(empty_root, empty_home, TargetPlatform::Linux);
         empty_layout.app_data_roots = Vec::new();
         empty_layout.cache_roots = Vec::new();
         empty_layout.temp_roots = Vec::new();
@@ -4873,7 +4925,9 @@ mod tests {
                 let name = value.to_string_lossy().trim().to_string();
                 if name.chars().count() >= 3 {
                     assert!(
-                        !redacted.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
+                        !redacted
+                            .to_ascii_lowercase()
+                            .contains(&name.to_ascii_lowercase()),
                         "redacted path leaked username from {key}"
                     );
                     assert!(
@@ -4887,646 +4941,636 @@ mod tests {
         }
     }
 
-fn p4b2_scan_report(
-    layout: &PlatformLayout,
-    include_active_and_protected: bool,
-) -> AppResidualScanReport {
-    let config = ResidualScanConfig {
-        layout: layout.clone(),
-        keep_rules: KeepRuleSet::default(),
-        include_active_and_protected,
-        extra_candidate_dirs: Vec::new(),
-    };
-    scan_app_residuals_readonly(&config).expect("scan should succeed")
-}
-
-fn p4b2_candidate_containing<'a>(
-    report: &'a AppResidualScanReport,
-    needle: &str,
-) -> &'a AppResidualCandidate {
-    report
-        .candidates
-        .iter()
-        .find(|candidate| candidate.container_rel_path.contains(needle))
-        .unwrap_or_else(|| {
-            let paths: Vec<String> = report
-                .candidates
-                .iter()
-                .map(|candidate| candidate.container_rel_path.clone())
-                .collect();
-            panic!("candidate containing {needle} not found; candidates={paths:?}")
-        })
-}
-
-fn p4b2_add_cache_root(layout: &mut PlatformLayout, root_label: &str) -> PathBuf {
-    let root = layout.container_root.join(root_label);
-    mkdir(&root);
-    layout.cache_roots.push(root.clone());
-    root
-}
-
-fn p4b2_add_app_data_root(layout: &mut PlatformLayout, root_label: &str) -> PathBuf {
-    let root = layout.container_root.join(root_label);
-    mkdir(&root);
-    layout.app_data_roots.push(root.clone());
-    root
-}
-
-fn p4b2_base_layout(tree: &TempTree) -> (PlatformLayout, PathBuf) {
-    let container = tree.path().join("container");
-    let home = container.join("home");
-    mkdir(&container);
-    mkdir(&home);
-    let layout = sample_layout(container.clone(), home, TargetPlatform::Linux);
-    (layout, container)
-}
-
-#[test]
-fn p4b_2_quarantine_restore_purge_and_ledger_full_lifecycle() {
-    let tree = TempTree::new("p4b2_lifecycle");
-    let (mut layout, container) = p4b2_base_layout(&tree);
-    let root = p4b2_add_cache_root(&mut layout, "p4b2_lifecycle_root");
-    let residual = root.join("P4b2ResidualApp");
-    mkdir(&residual);
-    mkdir(&residual.join("nested"));
-    let payload = vec![0x41u8; 4096];
-    let inner = vec![0x42u8; 2048];
-    write_file(&residual.join("payload.dat"), &payload);
-    write_file(&residual.join("nested").join("inner.log"), &inner);
-    let expected_bytes = (payload.len() + inner.len()) as u64;
-
-    let staging = tree.path().join("p4b2_lifecycle_staging");
-    let session = AppResidualCleanupSession::new(
-        layout.clone(),
-        staging.clone(),
-        KeepRuleSet::default(),
-        None,
-    );
-    let report = p4b2_scan_report(&layout, false);
-    let candidate = p4b2_candidate_containing(&report, "p4b2_lifecycle_root");
-    let rel = candidate.container_rel_path.clone();
-    assert_eq!(candidate.audit.total_logical_bytes, expected_bytes);
-
-    let plan = session
-        .prepare_quarantine(&report, std::slice::from_ref(&rel))
-        .expect("prepare quarantine");
-    assert!(!plan.confirmation_token.is_empty());
-    assert_eq!(plan.selected_rel_paths, vec![rel.clone()]);
-    assert!(!staging.exists(), "prepare_quarantine must not touch disk");
-    assert_eq!(fs::read(residual.join("payload.dat")).unwrap(), payload);
-    assert_eq!(
-        fs::read(residual.join("nested").join("inner.log")).unwrap(),
-        inner
-    );
-
-    let receipt = session
-        .confirm_quarantine(&plan, &plan.confirmation_token, true)
-        .expect("confirm quarantine");
-    assert_eq!(receipt.reclaimed_bytes, 0);
-    assert_eq!(receipt.quarantined_bytes, expected_bytes);
-    assert_eq!(receipt.execution.reclaimed_bytes, 0);
-    assert!(!residual.exists(), "quarantined directory should be gone");
-    assert_eq!(receipt.execution.quarantined.len(), 1);
-    let staged_dir = staging.join(&receipt.execution.quarantined[0].staging_rel);
-    assert!(staged_dir.is_dir(), "staged dir missing at {staged_dir:?}");
-    assert!(staged_dir.join("payload.dat").is_file());
-    assert!(staged_dir.join("nested").join("inner.log").is_file());
-
-    let json = serde_json::to_string(&receipt).expect("receipt json");
-    assert!(!json.contains(&normalize_path_string(&container)));
-    assert!(!json.contains(&normalize_path_string(&staging)));
-    assert!(!json.contains(&normalize_path_string(tree.path())));
-    assert!(!json.contains(&container.to_string_lossy().to_string()));
-    assert!(!json.contains(&staging.to_string_lossy().to_string()));
-    assert!(!json.contains(&normalize_path_string(&layout.home_dir)));
-
-    let restored = session
-        .restore_quarantined(&rel, None)
-        .expect("restore quarantined item");
-    assert!(restored.verified);
-    assert_eq!(fs::read(residual.join("payload.dat")).unwrap(), payload);
-    assert_eq!(
-        fs::read(residual.join("nested").join("inner.log")).unwrap(),
-        inner
-    );
-
-    let report_again = p4b2_scan_report(&layout, false);
-    let candidate_again = p4b2_candidate_containing(&report_again, "p4b2_lifecycle_root");
-    let rel_again = candidate_again.container_rel_path.clone();
-    let plan_again = session
-        .prepare_quarantine(&report_again, std::slice::from_ref(&rel_again))
-        .expect("prepare quarantine again");
-    let receipt_again = session
-        .confirm_quarantine(&plan_again, &plan_again.confirmation_token, true)
-        .expect("confirm quarantine again");
-    assert_eq!(receipt_again.quarantined_bytes, expected_bytes);
-    let staged_again = staging.join(&receipt_again.execution.quarantined[0].staging_rel);
-    assert!(staged_again.exists());
-
-    let purge_plan = session.prepare_purge(None).expect("prepare purge");
-    assert!(!purge_plan.items.is_empty());
-    let purge_receipt = session
-        .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
-        .expect("confirm purge");
-    assert!(!staged_again.exists(), "purged staged dir should be removed");
-    assert_eq!(
-        purge_receipt.space_release_metrics.deleted_logical_bytes,
-        expected_bytes
-    );
-
-    #[cfg(feature = "directory")]
-    {
-        let ledger_path = session.resolved_ledger_path();
-        assert!(ledger_path.is_file(), "savings ledger should be persisted");
-        let summary = purge_receipt
-            .ledger_summary
-            .as_ref()
-            .expect("ledger summary should be populated");
-        assert_eq!(summary.purged_events, 1);
-        assert_eq!(
-            summary.actually_freed_bytes,
-            purge_receipt.space_release_metrics.freed_allocated_bytes
-        );
-        let loaded = crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_path)
-            .expect("load ledger");
-        let loaded_summary = loaded.summary();
-        assert_eq!(loaded_summary.purged_events, 1);
-        assert_eq!(
-            loaded_summary.actually_freed_bytes,
-            summary.actually_freed_bytes
-        );
-    }
-}
-
-#[test]
-fn p4b_2_negative_blocks_active_protected_mixed_toctou_drift_and_bad_token() {
-    let tree = TempTree::new("p4b2_negative");
-    let (mut layout, _container) = p4b2_base_layout(&tree);
-    layout.active_running_apps = vec!["ActiveApp".to_string()];
-
-    let active_root = p4b2_add_app_data_root(&mut layout, "p4b2_active_root");
-    let active_dir = active_root.join("ActiveApp");
-    mkdir(&active_dir);
-    mkdir(&active_dir.join("GPUCache"));
-    write_file(
-        &active_dir.join("GPUCache").join("active.dat"),
-        b"active-cache",
-    );
-    write_file(&active_dir.join("state.dat"), b"active-state");
-
-    let protected_root = p4b2_add_app_data_root(&mut layout, "p4b2_protected_root");
-    let protected_dir = protected_root.join("MixedWorkProduct");
-    mkdir(&protected_dir);
-    write_file(&protected_dir.join("report.pdf"), b"%PDF-1.4 protected");
-    write_file(&protected_dir.join("notes.txt"), b"notes");
-
-    let valid_root = p4b2_add_cache_root(&mut layout, "p4b2_valid_one_root");
-    let valid_dir = valid_root.join("ValidOne");
-    mkdir(&valid_dir);
-    write_file(&valid_dir.join("payload.dat"), b"valid-one-original");
-
-    let valid_two_root = p4b2_add_cache_root(&mut layout, "p4b2_valid_two_root");
-    let valid_two_dir = valid_two_root.join("ValidTwo");
-    mkdir(&valid_two_dir);
-    write_file(&valid_two_dir.join("payload.dat"), b"valid-two-original");
-
-    let staging = tree.path().join("p4b2_negative_staging");
-    let session = AppResidualCleanupSession::new(
-        layout.clone(),
-        staging.clone(),
-        KeepRuleSet::default(),
-        None,
-    );
-    let report = p4b2_scan_report(&layout, true);
-    let active_rel = p4b2_candidate_containing(&report, "p4b2_active_root")
-        .container_rel_path
-        .clone();
-    let protected_rel = p4b2_candidate_containing(&report, "p4b2_protected_root")
-        .container_rel_path
-        .clone();
-    let valid_rel = p4b2_candidate_containing(&report, "p4b2_valid_one_root")
-        .container_rel_path
-        .clone();
-
-    let err = session
-        .prepare_quarantine(&report, std::slice::from_ref(&active_rel))
-        .expect_err("active app must be blocked");
-    assert!(err.contains("active_app_protected"), "err={err}");
-    assert_eq!(
-        fs::read(active_dir.join("GPUCache").join("active.dat")).unwrap(),
-        b"active-cache"
-    );
-    assert_eq!(
-        fs::read(active_dir.join("state.dat")).unwrap(),
-        b"active-state"
-    );
-
-    let err = session
-        .prepare_quarantine(&report, std::slice::from_ref(&protected_rel))
-        .expect_err("protected mixed dir must be blocked");
-    assert!(err.contains("protected_path"), "err={err}");
-    assert!(err.contains("mixed_directory_locked"), "err={err}");
-    assert_eq!(
-        fs::read(protected_dir.join("report.pdf")).unwrap(),
-        b"%PDF-1.4 protected"
-    );
-    assert_eq!(fs::read(protected_dir.join("notes.txt")).unwrap(), b"notes");
-
-    let plan = session
-        .prepare_quarantine(&report, std::slice::from_ref(&valid_rel))
-        .expect("valid candidate should prepare");
-    assert!(!staging.exists());
-
-    let err = session
-        .confirm_quarantine(&plan, "wrong-token", true)
-        .expect_err("wrong token must fail");
-    assert!(err.contains("confirmation_token"), "err={err}");
-    assert!(!staging.exists());
-    assert_eq!(
-        fs::read(valid_dir.join("payload.dat")).unwrap(),
-        b"valid-one-original"
-    );
-
-    let err = session
-        .confirm_quarantine(&plan, &plan.confirmation_token, false)
-        .expect_err("explicit confirmation is required");
-    assert!(err.contains("explicit_confirmation"), "err={err}");
-    assert!(!staging.exists());
-    assert_eq!(
-        fs::read(valid_dir.join("payload.dat")).unwrap(),
-        b"valid-one-original"
-    );
-
-    write_file(&valid_dir.join("report.pdf"), b"%PDF-1.4 late drift");
-    let err = session
-        .confirm_quarantine(&plan, &plan.confirmation_token, true)
-        .expect_err("toctou drift must fail");
-    assert!(err.contains("toctou_drift"), "err={err}");
-    assert!(!staging.exists());
-    assert_eq!(
-        fs::read(valid_dir.join("payload.dat")).unwrap(),
-        b"valid-one-original"
-    );
-    assert_eq!(
-        fs::read(valid_dir.join("report.pdf")).unwrap(),
-        b"%PDF-1.4 late drift"
-    );
-
-    let report_b = p4b2_scan_report(&layout, true);
-    let valid_b_rel = p4b2_candidate_containing(&report_b, "p4b2_valid_two_root")
-        .container_rel_path
-        .clone();
-    let plan_b = session
-        .prepare_quarantine(&report_b, std::slice::from_ref(&valid_b_rel))
-        .expect("prepare second valid candidate");
-    let receipt_b = session
-        .confirm_quarantine(&plan_b, &plan_b.confirmation_token, true)
-        .expect("confirm second valid candidate");
-    let staged_b = staging.join(&receipt_b.execution.quarantined[0].staging_rel);
-    assert!(staged_b.is_dir());
-    let purge_plan = session.prepare_purge(None).expect("prepare purge");
-    assert!(!purge_plan.items.is_empty());
-
-    let err = session
-        .confirm_purge(&purge_plan, "wrong-token", true)
-        .expect_err("wrong purge token must fail");
-    assert!(err.contains("confirmation_token"), "err={err}");
-    assert!(staged_b.exists());
-    assert_eq!(
-        fs::read(staged_b.join("payload.dat")).unwrap(),
-        b"valid-two-original"
-    );
-
-    let err = session
-        .confirm_purge(&purge_plan, &purge_plan.confirmation_token, false)
-        .expect_err("explicit purge confirmation is required");
-    assert!(err.contains("explicit_confirmation"), "err={err}");
-    assert!(staged_b.exists());
-    assert_eq!(
-        fs::read(staged_b.join("payload.dat")).unwrap(),
-        b"valid-two-original"
-    );
-}
-
-#[test]
-fn p4b_2_purge_hardlink_does_not_fabricate_freed_allocated_bytes() {
-    let tree = TempTree::new("p4b2_hardlink");
-    let (mut layout, _container) = p4b2_base_layout(&tree);
-    let root = p4b2_add_cache_root(&mut layout, "p4b2_hardlink_root");
-    let residual = root.join("HardlinkResidual");
-    mkdir(&residual);
-    let retained = tree.path().join("retained-hardlink.bin");
-    let contents = vec![0x5Au8; 8192];
-    write_file(&retained, &contents);
-    fs::hard_link(&retained, residual.join("linked.bin")).expect("hard_link should succeed");
-    let file_len = contents.len() as u64;
-
-    let staging = tree.path().join("p4b2_hardlink_staging");
-    let session = AppResidualCleanupSession::new(
-        layout.clone(),
-        staging.clone(),
-        KeepRuleSet::default(),
-        None,
-    );
-    let report = p4b2_scan_report(&layout, false);
-    let rel = p4b2_candidate_containing(&report, "p4b2_hardlink_root")
-        .container_rel_path
-        .clone();
-    let plan = session
-        .prepare_quarantine(&report, std::slice::from_ref(&rel))
-        .expect("prepare quarantine");
-    let quarantine_receipt = session
-        .confirm_quarantine(&plan, &plan.confirmation_token, true)
-        .expect("confirm quarantine");
-    assert_eq!(quarantine_receipt.quarantined_bytes, file_len);
-
-    let purge_plan = session.prepare_purge(None).expect("prepare purge");
-    let receipt = session
-        .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
-        .expect("confirm purge");
-    assert_eq!(receipt.space_release_metrics.deleted_logical_bytes, file_len);
-    assert_eq!(receipt.space_release_metrics.freed_allocated_bytes, 0);
-    assert_eq!(fs::read(&retained).unwrap(), contents);
-
-    #[cfg(feature = "directory")]
-    {
-        let summary = receipt
-            .ledger_summary
-            .as_ref()
-            .expect("ledger summary should be populated");
-        assert_eq!(summary.actually_freed_bytes, 0);
+    fn p4b2_scan_report(
+        layout: &PlatformLayout,
+        include_active_and_protected: bool,
+    ) -> AppResidualScanReport {
+        let config = ResidualScanConfig {
+            layout: layout.clone(),
+            keep_rules: KeepRuleSet::default(),
+            include_active_and_protected,
+            extra_candidate_dirs: Vec::new(),
+        };
+        scan_app_residuals_readonly(&config).expect("scan should succeed")
     }
 
-    #[cfg(all(not(feature = "directory"), not(unix)))]
-    {
-        assert!(!receipt.space_release_metrics.allocated_bytes_verified);
-        assert_eq!(receipt.space_release_metrics.freed_allocated_bytes, 0);
+    fn p4b2_candidate_containing<'a>(
+        report: &'a AppResidualScanReport,
+        needle: &str,
+    ) -> &'a AppResidualCandidate {
+        report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.container_rel_path.contains(needle))
+            .unwrap_or_else(|| {
+                let paths: Vec<String> = report
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.container_rel_path.clone())
+                    .collect();
+                panic!("candidate containing {needle} not found; candidates={paths:?}")
+            })
     }
-}
 
-#[test]
-fn p4b_2_purge_replay_rejected_and_ledger_idempotent() {
-    let tree = TempTree::new("p4b2_replay");
-    let (mut layout, _container) = p4b2_base_layout(&tree);
-    let root = p4b2_add_cache_root(&mut layout, "p4b2_replay_one_root");
-    let residual = root.join("ReplayOne");
-    mkdir(&residual);
-    let payload = vec![0x33u8; 4096];
-    write_file(&residual.join("payload.dat"), &payload);
-    let expected_bytes = payload.len() as u64;
+    fn p4b2_add_cache_root(layout: &mut PlatformLayout, root_label: &str) -> PathBuf {
+        let root = layout.container_root.join(root_label);
+        mkdir(&root);
+        layout.cache_roots.push(root.clone());
+        root
+    }
 
-    let staging = tree.path().join("p4b2_replay_staging");
-    let session = AppResidualCleanupSession::new(
-        layout.clone(),
-        staging.clone(),
-        KeepRuleSet::default(),
-        None,
-    );
-    let report = p4b2_scan_report(&layout, false);
-    let rel = p4b2_candidate_containing(&report, "p4b2_replay_one_root")
-        .container_rel_path
-        .clone();
-    let plan = session
-        .prepare_quarantine(&report, std::slice::from_ref(&rel))
-        .expect("prepare quarantine");
-    let receipt = session
-        .confirm_quarantine(&plan, &plan.confirmation_token, true)
-        .expect("confirm quarantine");
-    let staged = staging.join(&receipt.execution.quarantined[0].staging_rel);
-    assert!(staged.is_dir());
+    fn p4b2_add_app_data_root(layout: &mut PlatformLayout, root_label: &str) -> PathBuf {
+        let root = layout.container_root.join(root_label);
+        mkdir(&root);
+        layout.app_data_roots.push(root.clone());
+        root
+    }
 
-    let purge_plan = session.prepare_purge(None).expect("prepare purge");
-    let first_purge = session
-        .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
-        .expect("confirm first purge");
-    assert!(!staged.exists());
-    assert_eq!(
-        first_purge.space_release_metrics.deleted_logical_bytes,
-        expected_bytes
-    );
+    fn p4b2_base_layout(tree: &TempTree) -> (PlatformLayout, PathBuf) {
+        let container = tree.path().join("container");
+        let home = container.join("home");
+        mkdir(&container);
+        mkdir(&home);
+        let layout = sample_layout(container.clone(), home, TargetPlatform::Linux);
+        (layout, container)
+    }
 
-    #[cfg(feature = "directory")]
-    let first_freed_bytes = {
-        let ledger = crate::workbench_hub::LongTermSavingsLedger::load_from_path(
-            &session.resolved_ledger_path(),
-        )
-        .expect("load ledger after first purge");
-        let summary = ledger.summary();
-        assert_eq!(summary.purged_events, 1);
-        let receipt_summary = first_purge
-            .ledger_summary
-            .as_ref()
-            .expect("ledger summary should be populated");
-        assert_eq!(receipt_summary.purged_events, 1);
-        summary.actually_freed_bytes
-    };
+    #[test]
+    fn p4b_2_quarantine_restore_purge_and_ledger_full_lifecycle() {
+        let tree = TempTree::new("p4b2_lifecycle");
+        let (mut layout, container) = p4b2_base_layout(&tree);
+        let root = p4b2_add_cache_root(&mut layout, "p4b2_lifecycle_root");
+        let residual = root.join("P4b2ResidualApp");
+        mkdir(&residual);
+        mkdir(&residual.join("nested"));
+        let payload = vec![0x41u8; 4096];
+        let inner = vec![0x42u8; 2048];
+        write_file(&residual.join("payload.dat"), &payload);
+        write_file(&residual.join("nested").join("inner.log"), &inner);
+        let expected_bytes = (payload.len() + inner.len()) as u64;
 
-    let replay_error = session
-        .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
-        .expect_err("replaying purge must be rejected");
-    assert!(!replay_error.is_empty());
-
-    #[cfg(feature = "directory")]
-    {
-        let ledger = crate::workbench_hub::LongTermSavingsLedger::load_from_path(
-            &session.resolved_ledger_path(),
-        )
-        .expect("load ledger after replay");
-        let summary = ledger.summary();
-        assert_eq!(summary.purged_events, 1);
-        assert_eq!(summary.actually_freed_bytes, first_freed_bytes);
-
-        let residual_two = p4b2_add_cache_root(&mut layout, "p4b2_replay_two_root")
-            .join("ReplayTwo");
-        mkdir(&residual_two);
-        write_file(&residual_two.join("second.dat"), b"second item");
-        let report_two = p4b2_scan_report(&layout, false);
-        let rel_two = p4b2_candidate_containing(&report_two, "p4b2_replay_two_root")
-            .container_rel_path
-            .clone();
-        let mismatch_error = session
-            .prepare_quarantine(&report_two, std::slice::from_ref(&rel_two))
-            .expect_err("old session must reject report scanned with mutated layout");
-        assert!(
-            mismatch_error.contains("plan_mismatch"),
-            "err={mismatch_error}"
-        );
-        let session_two = AppResidualCleanupSession::new(
+        let staging = tree.path().join("p4b2_lifecycle_staging");
+        let session = AppResidualCleanupSession::new(
             layout.clone(),
             staging.clone(),
             KeepRuleSet::default(),
             None,
         );
-        let plan_two = session_two
-            .prepare_quarantine(&report_two, std::slice::from_ref(&rel_two))
-            .expect("prepare second quarantine");
-        let receipt_two = session_two
-            .confirm_quarantine(&plan_two, &plan_two.confirmation_token, true)
-            .expect("confirm second quarantine");
-        let staged_two = staging.join(&receipt_two.execution.quarantined[0].staging_rel);
-        assert!(staged_two.is_dir());
-        let purge_plan_two = session_two
-            .prepare_purge(None)
-            .expect("prepare second purge");
+        let report = p4b2_scan_report(&layout, false);
+        let candidate = p4b2_candidate_containing(&report, "p4b2_lifecycle_root");
+        let rel = candidate.container_rel_path.clone();
+        assert_eq!(candidate.audit.total_logical_bytes, expected_bytes);
 
-        write_file(&session_two.resolved_ledger_path(), b"{corrupt");
-        let corrupt_error = session_two
-            .confirm_purge(&purge_plan_two, &purge_plan_two.confirmation_token, true)
-            .expect_err("corrupt ledger must block purge before deletion");
-        assert!(
-            corrupt_error.contains("savings_ledger_corrupt"),
-            "err={corrupt_error}"
-        );
-        assert!(staged_two.is_dir());
+        let plan = session
+            .prepare_quarantine(&report, std::slice::from_ref(&rel))
+            .expect("prepare quarantine");
+        assert!(!plan.confirmation_token.is_empty());
+        assert_eq!(plan.selected_rel_paths, vec![rel.clone()]);
+        assert!(!staging.exists(), "prepare_quarantine must not touch disk");
+        assert_eq!(fs::read(residual.join("payload.dat")).unwrap(), payload);
         assert_eq!(
-            fs::read(staged_two.join("second.dat")).unwrap(),
-            b"second item"
+            fs::read(residual.join("nested").join("inner.log")).unwrap(),
+            inner
         );
-        assert!(
-            corrupt_error.contains("<LEDGER>"),
-            "err={corrupt_error}"
-        );
-        let corrupt_lower = corrupt_error.to_ascii_lowercase();
-        assert!(!corrupt_lower.contains("users/"), "err={corrupt_error}");
-        assert!(
-            !corrupt_lower.contains("appdata/local/temp/"),
-            "err={corrupt_error}"
-        );
-        assert!(!corrupt_lower.contains("c:/"), "err={corrupt_error}");
-        assert!(!corrupt_lower.contains("c:\\"), "err={corrupt_error}");
-    }
-}
 
-#[test]
-fn p4b4_hard_protected_personal_directory_is_short_circuited() {
-    let base = std::env::temp_dir().join(format!(
-        "diffspan_p4b4_hard_protected_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let home = base.join("home");
-    let appdata = base.join("appdata");
-    let cache = base.join("cache");
-    let temp = base.join("temp");
-    let container = base.join("container");
-    for dir in [&home, &appdata, &cache, &temp, &container] {
-        fs::create_dir_all(dir).expect("create test root");
+        let receipt = session
+            .confirm_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm quarantine");
+        assert_eq!(receipt.reclaimed_bytes, 0);
+        assert_eq!(receipt.quarantined_bytes, expected_bytes);
+        assert_eq!(receipt.execution.reclaimed_bytes, 0);
+        assert!(!residual.exists(), "quarantined directory should be gone");
+        assert_eq!(receipt.execution.quarantined.len(), 1);
+        let staged_dir = staging.join(&receipt.execution.quarantined[0].staging_rel);
+        assert!(staged_dir.is_dir(), "staged dir missing at {staged_dir:?}");
+        assert!(staged_dir.join("payload.dat").is_file());
+        assert!(staged_dir.join("nested").join("inner.log").is_file());
+
+        let json = serde_json::to_string(&receipt).expect("receipt json");
+        assert!(!json.contains(&normalize_path_string(&container)));
+        assert!(!json.contains(&normalize_path_string(&staging)));
+        assert!(!json.contains(&normalize_path_string(tree.path())));
+        assert!(!json.contains(&container.to_string_lossy().to_string()));
+        assert!(!json.contains(&staging.to_string_lossy().to_string()));
+        assert!(!json.contains(&normalize_path_string(&layout.home_dir)));
+
+        let restored = session
+            .restore_quarantined(&rel, None)
+            .expect("restore quarantined item");
+        assert!(restored.verified);
+        assert_eq!(fs::read(residual.join("payload.dat")).unwrap(), payload);
+        assert_eq!(
+            fs::read(residual.join("nested").join("inner.log")).unwrap(),
+            inner
+        );
+
+        let report_again = p4b2_scan_report(&layout, false);
+        let candidate_again = p4b2_candidate_containing(&report_again, "p4b2_lifecycle_root");
+        let rel_again = candidate_again.container_rel_path.clone();
+        let plan_again = session
+            .prepare_quarantine(&report_again, std::slice::from_ref(&rel_again))
+            .expect("prepare quarantine again");
+        let receipt_again = session
+            .confirm_quarantine(&plan_again, &plan_again.confirmation_token, true)
+            .expect("confirm quarantine again");
+        assert_eq!(receipt_again.quarantined_bytes, expected_bytes);
+        let staged_again = staging.join(&receipt_again.execution.quarantined[0].staging_rel);
+        assert!(staged_again.exists());
+
+        let purge_plan = session.prepare_purge(None).expect("prepare purge");
+        assert!(!purge_plan.items.is_empty());
+        let purge_receipt = session
+            .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
+            .expect("confirm purge");
+        assert!(
+            !staged_again.exists(),
+            "purged staged dir should be removed"
+        );
+        assert_eq!(
+            purge_receipt.space_release_metrics.deleted_logical_bytes,
+            expected_bytes
+        );
+
+        #[cfg(feature = "directory")]
+        {
+            let ledger_path = session.resolved_ledger_path();
+            assert!(ledger_path.is_file(), "savings ledger should be persisted");
+            let summary = purge_receipt
+                .ledger_summary
+                .as_ref()
+                .expect("ledger summary should be populated");
+            assert_eq!(summary.purged_events, 1);
+            assert_eq!(
+                summary.actually_freed_bytes,
+                purge_receipt.space_release_metrics.freed_allocated_bytes
+            );
+            let loaded = crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_path)
+                .expect("load ledger");
+            let loaded_summary = loaded.summary();
+            assert_eq!(loaded_summary.purged_events, 1);
+            assert_eq!(
+                loaded_summary.actually_freed_bytes,
+                summary.actually_freed_bytes
+            );
+        }
     }
-    let nested = home.join("Documents").join("sub").join("deep");
-    fs::create_dir_all(&nested).expect("create nested personal dir");
-    for idx in 0..64 {
+
+    #[test]
+    fn p4b_2_negative_blocks_active_protected_mixed_toctou_drift_and_bad_token() {
+        let tree = TempTree::new("p4b2_negative");
+        let (mut layout, _container) = p4b2_base_layout(&tree);
+        layout.active_running_apps = vec!["ActiveApp".to_string()];
+
+        let active_root = p4b2_add_app_data_root(&mut layout, "p4b2_active_root");
+        let active_dir = active_root.join("ActiveApp");
+        mkdir(&active_dir);
+        mkdir(&active_dir.join("GPUCache"));
+        write_file(
+            &active_dir.join("GPUCache").join("active.dat"),
+            b"active-cache",
+        );
+        write_file(&active_dir.join("state.dat"), b"active-state");
+
+        let protected_root = p4b2_add_app_data_root(&mut layout, "p4b2_protected_root");
+        let protected_dir = protected_root.join("MixedWorkProduct");
+        mkdir(&protected_dir);
+        write_file(&protected_dir.join("report.pdf"), b"%PDF-1.4 protected");
+        write_file(&protected_dir.join("notes.txt"), b"notes");
+
+        let valid_root = p4b2_add_cache_root(&mut layout, "p4b2_valid_one_root");
+        let valid_dir = valid_root.join("ValidOne");
+        mkdir(&valid_dir);
+        write_file(&valid_dir.join("payload.dat"), b"valid-one-original");
+
+        let valid_two_root = p4b2_add_cache_root(&mut layout, "p4b2_valid_two_root");
+        let valid_two_dir = valid_two_root.join("ValidTwo");
+        mkdir(&valid_two_dir);
+        write_file(&valid_two_dir.join("payload.dat"), b"valid-two-original");
+
+        let staging = tree.path().join("p4b2_negative_staging");
+        let session = AppResidualCleanupSession::new(
+            layout.clone(),
+            staging.clone(),
+            KeepRuleSet::default(),
+            None,
+        );
+        let report = p4b2_scan_report(&layout, true);
+        let active_rel = p4b2_candidate_containing(&report, "p4b2_active_root")
+            .container_rel_path
+            .clone();
+        let protected_rel = p4b2_candidate_containing(&report, "p4b2_protected_root")
+            .container_rel_path
+            .clone();
+        let valid_rel = p4b2_candidate_containing(&report, "p4b2_valid_one_root")
+            .container_rel_path
+            .clone();
+
+        let err = session
+            .prepare_quarantine(&report, std::slice::from_ref(&active_rel))
+            .expect_err("active app must be blocked");
+        assert!(err.contains("active_app_protected"), "err={err}");
+        assert_eq!(
+            fs::read(active_dir.join("GPUCache").join("active.dat")).unwrap(),
+            b"active-cache"
+        );
+        assert_eq!(
+            fs::read(active_dir.join("state.dat")).unwrap(),
+            b"active-state"
+        );
+
+        let err = session
+            .prepare_quarantine(&report, std::slice::from_ref(&protected_rel))
+            .expect_err("protected mixed dir must be blocked");
+        assert!(err.contains("protected_path"), "err={err}");
+        assert!(err.contains("mixed_directory_locked"), "err={err}");
+        assert_eq!(
+            fs::read(protected_dir.join("report.pdf")).unwrap(),
+            b"%PDF-1.4 protected"
+        );
+        assert_eq!(fs::read(protected_dir.join("notes.txt")).unwrap(), b"notes");
+
+        let plan = session
+            .prepare_quarantine(&report, std::slice::from_ref(&valid_rel))
+            .expect("valid candidate should prepare");
+        assert!(!staging.exists());
+
+        let err = session
+            .confirm_quarantine(&plan, "wrong-token", true)
+            .expect_err("wrong token must fail");
+        assert!(err.contains("confirmation_token"), "err={err}");
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(valid_dir.join("payload.dat")).unwrap(),
+            b"valid-one-original"
+        );
+
+        let err = session
+            .confirm_quarantine(&plan, &plan.confirmation_token, false)
+            .expect_err("explicit confirmation is required");
+        assert!(err.contains("explicit_confirmation"), "err={err}");
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(valid_dir.join("payload.dat")).unwrap(),
+            b"valid-one-original"
+        );
+
+        write_file(&valid_dir.join("report.pdf"), b"%PDF-1.4 late drift");
+        let err = session
+            .confirm_quarantine(&plan, &plan.confirmation_token, true)
+            .expect_err("toctou drift must fail");
+        assert!(err.contains("toctou_drift"), "err={err}");
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(valid_dir.join("payload.dat")).unwrap(),
+            b"valid-one-original"
+        );
+        assert_eq!(
+            fs::read(valid_dir.join("report.pdf")).unwrap(),
+            b"%PDF-1.4 late drift"
+        );
+
+        let report_b = p4b2_scan_report(&layout, true);
+        let valid_b_rel = p4b2_candidate_containing(&report_b, "p4b2_valid_two_root")
+            .container_rel_path
+            .clone();
+        let plan_b = session
+            .prepare_quarantine(&report_b, std::slice::from_ref(&valid_b_rel))
+            .expect("prepare second valid candidate");
+        let receipt_b = session
+            .confirm_quarantine(&plan_b, &plan_b.confirmation_token, true)
+            .expect("confirm second valid candidate");
+        let staged_b = staging.join(&receipt_b.execution.quarantined[0].staging_rel);
+        assert!(staged_b.is_dir());
+        let purge_plan = session.prepare_purge(None).expect("prepare purge");
+        assert!(!purge_plan.items.is_empty());
+
+        let err = session
+            .confirm_purge(&purge_plan, "wrong-token", true)
+            .expect_err("wrong purge token must fail");
+        assert!(err.contains("confirmation_token"), "err={err}");
+        assert!(staged_b.exists());
+        assert_eq!(
+            fs::read(staged_b.join("payload.dat")).unwrap(),
+            b"valid-two-original"
+        );
+
+        let err = session
+            .confirm_purge(&purge_plan, &purge_plan.confirmation_token, false)
+            .expect_err("explicit purge confirmation is required");
+        assert!(err.contains("explicit_confirmation"), "err={err}");
+        assert!(staged_b.exists());
+        assert_eq!(
+            fs::read(staged_b.join("payload.dat")).unwrap(),
+            b"valid-two-original"
+        );
+    }
+
+    #[test]
+    fn p4b_2_purge_hardlink_does_not_fabricate_freed_allocated_bytes() {
+        let tree = TempTree::new("p4b2_hardlink");
+        let (mut layout, _container) = p4b2_base_layout(&tree);
+        let root = p4b2_add_cache_root(&mut layout, "p4b2_hardlink_root");
+        let residual = root.join("HardlinkResidual");
+        mkdir(&residual);
+        let retained = tree.path().join("retained-hardlink.bin");
+        let contents = vec![0x5Au8; 8192];
+        write_file(&retained, &contents);
+        fs::hard_link(&retained, residual.join("linked.bin")).expect("hard_link should succeed");
+        let file_len = contents.len() as u64;
+
+        let staging = tree.path().join("p4b2_hardlink_staging");
+        let session = AppResidualCleanupSession::new(
+            layout.clone(),
+            staging.clone(),
+            KeepRuleSet::default(),
+            None,
+        );
+        let report = p4b2_scan_report(&layout, false);
+        let rel = p4b2_candidate_containing(&report, "p4b2_hardlink_root")
+            .container_rel_path
+            .clone();
+        let plan = session
+            .prepare_quarantine(&report, std::slice::from_ref(&rel))
+            .expect("prepare quarantine");
+        let quarantine_receipt = session
+            .confirm_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm quarantine");
+        assert_eq!(quarantine_receipt.quarantined_bytes, file_len);
+
+        let purge_plan = session.prepare_purge(None).expect("prepare purge");
+        let receipt = session
+            .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
+            .expect("confirm purge");
+        assert_eq!(
+            receipt.space_release_metrics.deleted_logical_bytes,
+            file_len
+        );
+        assert_eq!(receipt.space_release_metrics.freed_allocated_bytes, 0);
+        assert_eq!(fs::read(&retained).unwrap(), contents);
+
+        #[cfg(feature = "directory")]
+        {
+            let summary = receipt
+                .ledger_summary
+                .as_ref()
+                .expect("ledger summary should be populated");
+            assert_eq!(summary.actually_freed_bytes, 0);
+        }
+
+        #[cfg(all(not(feature = "directory"), not(unix)))]
+        {
+            assert!(!receipt.space_release_metrics.allocated_bytes_verified);
+            assert_eq!(receipt.space_release_metrics.freed_allocated_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn p4b_2_purge_replay_rejected_and_ledger_idempotent() {
+        let tree = TempTree::new("p4b2_replay");
+        let (mut layout, _container) = p4b2_base_layout(&tree);
+        let root = p4b2_add_cache_root(&mut layout, "p4b2_replay_one_root");
+        let residual = root.join("ReplayOne");
+        mkdir(&residual);
+        let payload = vec![0x33u8; 4096];
+        write_file(&residual.join("payload.dat"), &payload);
+        let expected_bytes = payload.len() as u64;
+
+        let staging = tree.path().join("p4b2_replay_staging");
+        let session = AppResidualCleanupSession::new(
+            layout.clone(),
+            staging.clone(),
+            KeepRuleSet::default(),
+            None,
+        );
+        let report = p4b2_scan_report(&layout, false);
+        let rel = p4b2_candidate_containing(&report, "p4b2_replay_one_root")
+            .container_rel_path
+            .clone();
+        let plan = session
+            .prepare_quarantine(&report, std::slice::from_ref(&rel))
+            .expect("prepare quarantine");
+        let receipt = session
+            .confirm_quarantine(&plan, &plan.confirmation_token, true)
+            .expect("confirm quarantine");
+        let staged = staging.join(&receipt.execution.quarantined[0].staging_rel);
+        assert!(staged.is_dir());
+
+        let purge_plan = session.prepare_purge(None).expect("prepare purge");
+        let first_purge = session
+            .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
+            .expect("confirm first purge");
+        assert!(!staged.exists());
+        assert_eq!(
+            first_purge.space_release_metrics.deleted_logical_bytes,
+            expected_bytes
+        );
+
+        #[cfg(feature = "directory")]
+        let first_freed_bytes = {
+            let ledger = crate::workbench_hub::LongTermSavingsLedger::load_from_path(
+                &session.resolved_ledger_path(),
+            )
+            .expect("load ledger after first purge");
+            let summary = ledger.summary();
+            assert_eq!(summary.purged_events, 1);
+            let receipt_summary = first_purge
+                .ledger_summary
+                .as_ref()
+                .expect("ledger summary should be populated");
+            assert_eq!(receipt_summary.purged_events, 1);
+            summary.actually_freed_bytes
+        };
+
+        let replay_error = session
+            .confirm_purge(&purge_plan, &purge_plan.confirmation_token, true)
+            .expect_err("replaying purge must be rejected");
+        assert!(!replay_error.is_empty());
+
+        #[cfg(feature = "directory")]
+        {
+            let ledger = crate::workbench_hub::LongTermSavingsLedger::load_from_path(
+                &session.resolved_ledger_path(),
+            )
+            .expect("load ledger after replay");
+            let summary = ledger.summary();
+            assert_eq!(summary.purged_events, 1);
+            assert_eq!(summary.actually_freed_bytes, first_freed_bytes);
+
+            let residual_two =
+                p4b2_add_cache_root(&mut layout, "p4b2_replay_two_root").join("ReplayTwo");
+            mkdir(&residual_two);
+            write_file(&residual_two.join("second.dat"), b"second item");
+            let report_two = p4b2_scan_report(&layout, false);
+            let rel_two = p4b2_candidate_containing(&report_two, "p4b2_replay_two_root")
+                .container_rel_path
+                .clone();
+            let mismatch_error = session
+                .prepare_quarantine(&report_two, std::slice::from_ref(&rel_two))
+                .expect_err("old session must reject report scanned with mutated layout");
+            assert!(
+                mismatch_error.contains("plan_mismatch"),
+                "err={mismatch_error}"
+            );
+            let session_two = AppResidualCleanupSession::new(
+                layout.clone(),
+                staging.clone(),
+                KeepRuleSet::default(),
+                None,
+            );
+            let plan_two = session_two
+                .prepare_quarantine(&report_two, std::slice::from_ref(&rel_two))
+                .expect("prepare second quarantine");
+            let receipt_two = session_two
+                .confirm_quarantine(&plan_two, &plan_two.confirmation_token, true)
+                .expect("confirm second quarantine");
+            let staged_two = staging.join(&receipt_two.execution.quarantined[0].staging_rel);
+            assert!(staged_two.is_dir());
+            let purge_plan_two = session_two
+                .prepare_purge(None)
+                .expect("prepare second purge");
+
+            write_file(&session_two.resolved_ledger_path(), b"{corrupt");
+            let corrupt_error = session_two
+                .confirm_purge(&purge_plan_two, &purge_plan_two.confirmation_token, true)
+                .expect_err("corrupt ledger must block purge before deletion");
+            assert!(
+                corrupt_error.contains("savings_ledger_corrupt"),
+                "err={corrupt_error}"
+            );
+            assert!(staged_two.is_dir());
+            assert_eq!(
+                fs::read(staged_two.join("second.dat")).unwrap(),
+                b"second item"
+            );
+            assert!(corrupt_error.contains("<LEDGER>"), "err={corrupt_error}");
+            let corrupt_lower = corrupt_error.to_ascii_lowercase();
+            assert!(!corrupt_lower.contains("users/"), "err={corrupt_error}");
+            assert!(
+                !corrupt_lower.contains("appdata/local/temp/"),
+                "err={corrupt_error}"
+            );
+            assert!(!corrupt_lower.contains("c:/"), "err={corrupt_error}");
+            assert!(!corrupt_lower.contains("c:\\"), "err={corrupt_error}");
+        }
+    }
+
+    #[test]
+    fn p4b4_hard_protected_personal_directory_is_short_circuited() {
+        let base = std::env::temp_dir().join(format!(
+            "diffspan_p4b4_hard_protected_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        let appdata = base.join("appdata");
+        let cache = base.join("cache");
+        let temp = base.join("temp");
+        let container = base.join("container");
+        for dir in [&home, &appdata, &cache, &temp, &container] {
+            fs::create_dir_all(dir).expect("create test root");
+        }
+        let nested = home.join("Documents").join("sub").join("deep");
+        fs::create_dir_all(&nested).expect("create nested personal dir");
+        for idx in 0..64 {
+            fs::write(
+                nested.join(format!("secret_personal_nested_file_{}_private.pdf", idx)),
+                b"private",
+            )
+            .expect("write personal file");
+        }
         fs::write(
-            nested.join(format!(
-                "secret_personal_nested_file_{}_private.pdf",
-                idx
-            )),
+            nested.join("secret_personal_nested_file_999.pdf"),
             b"private",
         )
-        .expect("write personal file");
-    }
-    fs::write(
-        nested.join("secret_personal_nested_file_999.pdf"),
-        b"private",
-    )
-    .expect("write named personal file");
+        .expect("write named personal file");
 
-    let mixed = appdata.join("OldAppWithWork");
-    fs::create_dir_all(&mixed).expect("create mixed dir");
-    fs::write(mixed.join("work.pdf"), b"pdf").expect("write mixed pdf");
-    fs::write(mixed.join("other.dat"), b"data").expect("write mixed file");
+        let mixed = appdata.join("OldAppWithWork");
+        fs::create_dir_all(&mixed).expect("create mixed dir");
+        fs::write(mixed.join("work.pdf"), b"pdf").expect("write mixed pdf");
+        fs::write(mixed.join("other.dat"), b"data").expect("write mixed file");
 
-    let layout = PlatformLayout {
-        platform: TargetPlatform::Windows,
-        home_dir: home.clone(),
-        app_data_roots: vec![appdata.clone()],
-        cache_roots: vec![cache.clone()],
-        temp_roots: vec![temp.clone()],
-        container_root: container.clone(),
-        installed_app_roots: Vec::new(),
-        explicit_installed_apps: Vec::new(),
-        active_running_apps: Vec::new(),
-    };
+        let layout = PlatformLayout {
+            platform: TargetPlatform::Windows,
+            home_dir: home.clone(),
+            app_data_roots: vec![appdata.clone()],
+            cache_roots: vec![cache.clone()],
+            temp_roots: vec![temp.clone()],
+            container_root: container.clone(),
+            installed_app_roots: Vec::new(),
+            explicit_installed_apps: Vec::new(),
+            active_running_apps: Vec::new(),
+        };
 
-    let report = p4b2_scan_report(&layout, true);
-    let docs = p4b2_candidate_containing(&report, "Documents");
-    assert!(matches!(
-        docs.risk_tier,
-        ResidualRiskTier::SystemOrPersonalProtected
-    ));
-    assert!(!docs.preselected);
-    assert_eq!(docs.audit.total_files, 0);
-    assert!(docs.audit.traversal_complete);
-    assert!(docs.audit.locked_mixed_directory);
-    for reason in docs
-        .audit
-        .skip_reasons
-        .iter()
-        .chain(docs.reasons.iter())
-    {
+        let report = p4b2_scan_report(&layout, true);
+        let docs = p4b2_candidate_containing(&report, "Documents");
+        assert!(matches!(
+            docs.risk_tier,
+            ResidualRiskTier::SystemOrPersonalProtected
+        ));
+        assert!(!docs.preselected);
+        assert_eq!(docs.audit.total_files, 0);
+        assert!(docs.audit.traversal_complete);
+        assert!(docs.audit.locked_mixed_directory);
+        for reason in docs.audit.skip_reasons.iter().chain(docs.reasons.iter()) {
+            assert!(
+                !reason.contains("secret_personal_nested_file_999.pdf"),
+                "personal filename leaked: {reason}"
+            );
+            assert!(
+                !reason.contains("secret_personal_nested_file_0"),
+                "personal filename leaked: {reason}"
+            );
+        }
+
+        let mixed_candidate = p4b2_candidate_containing(&report, "OldAppWithWork");
         assert!(
-            !reason.contains("secret_personal_nested_file_999.pdf"),
-            "personal filename leaked: {reason}"
+            mixed_candidate.audit.protected_file_count >= 1,
+            "mixed candidate must keep full recursive audit"
         );
-        assert!(
-            !reason.contains("secret_personal_nested_file_0"),
-            "personal filename leaked: {reason}"
-        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
-    let mixed_candidate = p4b2_candidate_containing(&report, "OldAppWithWork");
-    assert!(
-        mixed_candidate.audit.protected_file_count >= 1,
-        "mixed candidate must keep full recursive audit"
-    );
-
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
-    let layout = PlatformLayout {
-        platform: TargetPlatform::Windows,
-        home_dir: std::path::PathBuf::from(r"C:\Users\alice"),
-        app_data_roots: vec![std::path::PathBuf::from(
-            r"C:\Users\alice\AppData\Roaming",
-        )],
-        cache_roots: vec![std::path::PathBuf::from(
-            r"C:\Users\alice\AppData\Local",
-        )],
-        temp_roots: vec![std::path::PathBuf::from(
-            r"C:\Users\alice\AppData\Local\Temp",
-        )],
-        container_root: std::path::PathBuf::from(
-            r"C:\Users\alice\AppData\Local\Temp\diffspan\sandbox",
-        ),
-        installed_app_roots: Vec::new(),
-        explicit_installed_apps: Vec::new(),
-        active_running_apps: Vec::new(),
-    };
-    let staging_root = std::path::PathBuf::from(
-        r"C:\Users\alice\AppData\Local\Temp\diffspan\staging",
-    );
-    let ledger_path = staging_root.join("savings_ledger.json");
-    let message = format!(
-        "savings_ledger_corrupt: failed to parse {} (raw \\\\?\\{}) in {} under {}",
-        ledger_path.display(),
-        ledger_path.display(),
-        staging_root.display(),
-        layout.home_dir.display()
-    );
-    let sanitized = sanitize_session_error(&layout, &staging_root, &ledger_path, message);
-    assert!(sanitized.contains("savings_ledger_corrupt"), "{sanitized}");
-    assert!(sanitized.contains("<LEDGER>"), "{sanitized}");
-    let lower = sanitized.to_ascii_lowercase();
-    assert!(!lower.contains("alice"), "{sanitized}");
-    assert!(!lower.contains("users/"), "{sanitized}");
-    assert!(!lower.contains("appdata/local/temp/"), "{sanitized}");
-    assert!(!lower.contains("c:/"), "{sanitized}");
-    assert!(!lower.contains("c:\\"), "{sanitized}");
-}
+    #[test]
+    fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
+        let layout = PlatformLayout {
+            platform: TargetPlatform::Windows,
+            home_dir: std::path::PathBuf::from(r"C:\Users\alice"),
+            app_data_roots: vec![std::path::PathBuf::from(r"C:\Users\alice\AppData\Roaming")],
+            cache_roots: vec![std::path::PathBuf::from(r"C:\Users\alice\AppData\Local")],
+            temp_roots: vec![std::path::PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Temp",
+            )],
+            container_root: std::path::PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Temp\diffspan\sandbox",
+            ),
+            installed_app_roots: Vec::new(),
+            explicit_installed_apps: Vec::new(),
+            active_running_apps: Vec::new(),
+        };
+        let staging_root =
+            std::path::PathBuf::from(r"C:\Users\alice\AppData\Local\Temp\diffspan\staging");
+        let ledger_path = staging_root.join("savings_ledger.json");
+        let message = format!(
+            "savings_ledger_corrupt: failed to parse {} (raw \\\\?\\{}) in {} under {}",
+            ledger_path.display(),
+            ledger_path.display(),
+            staging_root.display(),
+            layout.home_dir.display()
+        );
+        let sanitized = sanitize_session_error(&layout, &staging_root, &ledger_path, message);
+        assert!(sanitized.contains("savings_ledger_corrupt"), "{sanitized}");
+        assert!(sanitized.contains("<LEDGER>"), "{sanitized}");
+        let lower = sanitized.to_ascii_lowercase();
+        assert!(!lower.contains("alice"), "{sanitized}");
+        assert!(!lower.contains("users/"), "{sanitized}");
+        assert!(!lower.contains("appdata/local/temp/"), "{sanitized}");
+        assert!(!lower.contains("c:/"), "{sanitized}");
+        assert!(!lower.contains("c:\\"), "{sanitized}");
+    }
 
     fn test_staging_root(tree: &TempTree) -> PathBuf {
         let name = tree
@@ -5546,16 +5590,8 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         }
     }
 
-    fn test_session(
-        layout: &PlatformLayout,
-        staging_root: PathBuf,
-    ) -> AppResidualCleanupSession {
-        AppResidualCleanupSession::new(
-            layout.clone(),
-            staging_root,
-            KeepRuleSet::default(),
-            None,
-        )
+    fn test_session(layout: &PlatformLayout, staging_root: PathBuf) -> AppResidualCleanupSession {
+        AppResidualCleanupSession::new(layout.clone(), staging_root, KeepRuleSet::default(), None)
     }
 
     fn find_candidate_with_suffix<'a>(
@@ -5633,7 +5669,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let staging = test_staging_root(&tree);
         let session = test_session(&layout, staging.clone());
         let error = session
-            .prepare_quarantine(&report, &[candidate.container_rel_path.clone()])
+            .prepare_quarantine(&report, std::slice::from_ref(&candidate.container_rel_path))
             .expect_err("unrecognized temp file must be rejected");
         assert!(
             error.contains("protected_path")
@@ -5668,7 +5704,10 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         write_file(&program_files.join("ToolKit").join("unins000.exe"), b"MZ");
         mkdir(&program_files.join("ToolKit").join("resources"));
         write_file(
-            &program_files.join("ToolKit").join("resources").join("app.dat"),
+            &program_files
+                .join("ToolKit")
+                .join("resources")
+                .join("app.dat"),
             b"res",
         );
 
@@ -5741,7 +5780,10 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         find_candidate_with_suffix_mut(&mut forged_active_scan, "ActiveApp").risk_tier =
             ResidualRiskTier::SafeAppCache;
         let err = session
-            .prepare_quarantine(&forged_active_scan, &[active.container_rel_path.clone()])
+            .prepare_quarantine(
+                &forged_active_scan,
+                std::slice::from_ref(&active.container_rel_path),
+            )
             .expect_err("forged active scan must be rejected");
         assert!(err.contains("active_app_protected"), "{err}");
         assert!(!staging.exists());
@@ -5749,7 +5791,10 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let mut forged_schema = report.clone();
         forged_schema.schema_version = "diffspan.app_residual.v0".to_string();
         let err = session
-            .prepare_quarantine(&forged_schema, &[safe.container_rel_path.clone()])
+            .prepare_quarantine(
+                &forged_schema,
+                std::slice::from_ref(&safe.container_rel_path),
+            )
             .expect_err("forged schema must be rejected");
         assert!(err.contains("plan_mismatch"), "{err}");
 
@@ -5758,13 +5803,13 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let err = session
             .prepare_quarantine(
                 &forged_layout_scan,
-                &[safe.container_rel_path.clone()],
+                std::slice::from_ref(&safe.container_rel_path),
             )
             .expect_err("forged layout fingerprint must be rejected");
         assert!(err.contains("plan_mismatch"), "{err}");
 
         let baseline = session
-            .prepare_quarantine(&report, &[safe.container_rel_path.clone()])
+            .prepare_quarantine(&report, std::slice::from_ref(&safe.container_rel_path))
             .expect("baseline plan");
         assert!(!staging.exists());
 
@@ -5776,8 +5821,11 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let mut item = forged_active_plan.preflight.execution_order[0].clone();
         item.rel_path = active.container_rel_path.clone();
         forged_active_plan.preflight.execution_order = vec![item];
-        forged_active_plan.manifest_digest =
-            forged_active_plan.preflight.manifest_digest.as_str().to_string();
+        forged_active_plan.manifest_digest = forged_active_plan
+            .preflight
+            .manifest_digest
+            .as_str()
+            .to_string();
         forged_active_plan.confirmation_token = compute_plan_confirmation_token(
             &forged_active_plan.schema_version,
             forged_active_plan.platform,
@@ -5805,8 +5853,11 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let mut item = forged_mixed_plan.preflight.execution_order[0].clone();
         item.rel_path = mixed.container_rel_path.clone();
         forged_mixed_plan.preflight.execution_order = vec![item];
-        forged_mixed_plan.manifest_digest =
-            forged_mixed_plan.preflight.manifest_digest.as_str().to_string();
+        forged_mixed_plan.manifest_digest = forged_mixed_plan
+            .preflight
+            .manifest_digest
+            .as_str()
+            .to_string();
         forged_mixed_plan.confirmation_token = compute_plan_confirmation_token(
             &forged_mixed_plan.schema_version,
             forged_mixed_plan.platform,
@@ -5852,11 +5903,9 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
             mkdir(&safe_cache);
             write_file(&safe_cache.join("cache_001.cache"), b"cache");
 
-            let mut layout =
-                sample_layout(root.clone(), home.clone(), TargetPlatform::Windows);
+            let mut layout = sample_layout(root.clone(), home.clone(), TargetPlatform::Windows);
             layout.temp_roots = vec![temp_dir.clone()];
-            let report =
-                scan_app_residuals_readonly(&scan_config(&layout)).expect("scan succeeds");
+            let report = scan_app_residuals_readonly(&scan_config(&layout)).expect("scan succeeds");
             let safe = find_candidate_with_suffix(&report, "SafeCache");
             let container_drive = layout
                 .container_root
@@ -5875,7 +5924,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
                 .join(format!("diffspan-appres-b4-{}", std::process::id()));
             let session = test_session(&layout, staging.clone());
             let err = session
-                .prepare_quarantine(&report, &[safe.container_rel_path.clone()])
+                .prepare_quarantine(&report, std::slice::from_ref(&safe.container_rel_path))
                 .expect_err("cross-volume staging must fail");
             assert!(err.contains("budget_blocked"), "{err}");
             assert!(!staging.exists());
@@ -5892,10 +5941,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let sibling = container_root.join("PersonalSibling");
         mkdir(&sibling);
         for index in 0..50usize {
-            write_file(
-                &sibling.join(format!("personal_{index:02}.docx")),
-                b"doc",
-            );
+            write_file(&sibling.join(format!("personal_{index:02}.docx")), b"doc");
         }
         let safe_cache = container_root.join("SafeCache");
         mkdir(&safe_cache);
@@ -5911,7 +5957,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
 
         let session = test_session(&layout, test_staging_root(&tree));
         let plan = session
-            .prepare_quarantine(&report, &[safe.container_rel_path.clone()])
+            .prepare_quarantine(&report, std::slice::from_ref(&safe.container_rel_path))
             .expect("prepare succeeds");
         assert!(!plan.preflight.execution_order.is_empty());
         for item in &plan.preflight.execution_order {
@@ -5923,9 +5969,10 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
             .container_rel_path
             .replace('\\', "/")
             .ends_with("SafeCache")));
-        assert!(plan.selected_rel_paths.iter().all(|path| path
-            .replace('\\', "/")
-            .ends_with("SafeCache")));
+        assert!(plan
+            .selected_rel_paths
+            .iter()
+            .all(|path| path.replace('\\', "/").ends_with("SafeCache")));
     }
 
     #[test]
@@ -5946,7 +5993,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let staging = test_staging_root(&tree);
         let session = test_session(&layout, staging.clone());
         let plan = session
-            .prepare_quarantine(&report, &[safe.container_rel_path.clone()])
+            .prepare_quarantine(&report, std::slice::from_ref(&safe.container_rel_path))
             .expect("plan");
         session
             .confirm_quarantine(&plan, &plan.confirmation_token, true)
@@ -5959,10 +6006,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
 
         let alternate = layout.container_root.join("RestoredAlternate");
         let err = session
-            .restore_quarantined(
-                &safe.container_rel_path,
-                Some(&staging.join("bad-restore")),
-            )
+            .restore_quarantined(&safe.container_rel_path, Some(&staging.join("bad-restore")))
             .expect_err("staging alternate must fail");
         assert!(err.contains("protected_path"), "{err}");
         let outside = tree.path().with_file_name(format!(
@@ -6048,7 +6092,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let k6_session = test_session(&k6_layout, k6_staging.clone());
         let k6_rel = k6_safe.container_rel_path.clone();
         let k6_plan = k6_session
-            .prepare_quarantine(&k6_report, &[k6_rel.clone()])
+            .prepare_quarantine(&k6_report, std::slice::from_ref(&k6_rel))
             .expect("plan");
         k6_session
             .confirm_quarantine(&k6_plan, &k6_plan.confirmation_token, true)
@@ -6056,7 +6100,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
         let staged_before = count_files_recursive(&k6_staging);
         assert!(staged_before > 0);
         let purge_plan = k6_session
-            .prepare_purge(Some(&[k6_rel.clone()]))
+            .prepare_purge(Some(std::slice::from_ref(&k6_rel)))
             .expect("prepare purge");
         let mut tampered_item = purge_plan.clone();
         tampered_item.items[0].rel_path = "tampered/rel".to_string();
@@ -6092,32 +6136,26 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
             k9_program_files_x86.clone(),
             k9_local_programs.clone(),
         ];
-        let pf = redact_host_path(
-            &k9_program_files.join("App").join("app.exe"),
-            &k9_windows,
-        );
+        let pf = redact_host_path(&k9_program_files.join("App").join("app.exe"), &k9_windows);
         assert!(pf.contains("<PROGRAM_FILES>"), "{pf}");
         let pf86 = redact_host_path(
             &k9_program_files_x86.join("App").join("app.exe"),
             &k9_windows,
         );
         assert!(pf86.contains("<PROGRAM_FILES_X86>"), "{pf86}");
-        let lp = redact_host_path(
-            &k9_local_programs.join("App").join("app.exe"),
-            &k9_windows,
-        );
+        let lp = redact_host_path(&k9_local_programs.join("App").join("app.exe"), &k9_windows);
         assert!(lp.contains("<LOCAL_PROGRAMS>"), "{lp}");
 
         let k9_mac_root = k9_root.join("mac");
         let k9_mac_home = k9_mac_root.join("Users").join("alice");
         let k9_apps = k9_mac_root.join("Applications");
-        let mut k9_mac =
-            sample_layout(k9_mac_root.clone(), k9_mac_home.clone(), TargetPlatform::MacOs);
-        k9_mac.installed_app_roots = vec![k9_apps.clone()];
-        let mac_redacted = redact_host_path(
-            &k9_apps.join("App.app").join("Contents"),
-            &k9_mac,
+        let mut k9_mac = sample_layout(
+            k9_mac_root.clone(),
+            k9_mac_home.clone(),
+            TargetPlatform::MacOs,
         );
+        k9_mac.installed_app_roots = vec![k9_apps.clone()];
+        let mac_redacted = redact_host_path(&k9_apps.join("App.app").join("Contents"), &k9_mac);
         assert!(mac_redacted.contains("<APPLICATIONS>"), "{mac_redacted}");
 
         let k9_linux_root = k9_root.join("linux");
@@ -6129,10 +6167,7 @@ fn p4b4_sanitize_session_error_replaces_ledger_before_redaction() {
             TargetPlatform::Linux,
         );
         k9_linux.installed_app_roots = vec![k9_opt.clone()];
-        let opt_redacted = redact_host_path(
-            &k9_opt.join("app").join("bin"),
-            &k9_linux,
-        );
+        let opt_redacted = redact_host_path(&k9_opt.join("app").join("bin"), &k9_linux);
         assert!(opt_redacted.contains("<OPT>"), "{opt_redacted}");
 
         // K-12: missing intermediate components fail closed.

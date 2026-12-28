@@ -499,7 +499,7 @@ pub fn probe_allocated_and_sparse(path: &Path, meta: &fs::Metadata) -> (u64, boo
             let is_sparse = has_sparse_attribute || allocated < logical;
             return (allocated, is_sparse);
         }
-        return (logical, false);
+        (logical, false)
     }
 
     #[cfg(unix)]
@@ -535,7 +535,7 @@ pub fn probe_link_count(path: &Path) -> Option<u64> {
         let file = open_windows_file_for_identity(path)?;
         winapi_util::file::information(&file)
             .ok()
-            .map(|info| u64::from(info.number_of_links()))
+            .map(|info| info.number_of_links())
     }
 
     #[cfg(unix)]
@@ -1084,8 +1084,7 @@ fn walk_workspace(
             }
             let parent_name = rel_base.rsplit('/').next().unwrap_or("");
             let is_cache = is_regenerable_cache_dir(&name)
-                || (!parent_name.is_empty()
-                    && is_regenerable_cache_dir_pair(parent_name, &name));
+                || (!parent_name.is_empty() && is_regenerable_cache_dir_pair(parent_name, &name));
             let rel = if rel_base.is_empty() {
                 name.into_owned()
             } else {
@@ -2770,7 +2769,8 @@ mod tests {
         assert_eq!(final_snap.link_count, 1);
         assert!(final_snap.allocated_bytes > 0);
 
-        let final_metrics = compute_space_release_metrics(&[final_snap.clone()], None, None);
+        let final_metrics =
+            compute_space_release_metrics(std::slice::from_ref(&final_snap), None, None);
         assert_eq!(final_metrics.deleted_logical_bytes, 8192);
         assert_eq!(
             final_metrics.freed_allocated_bytes,
@@ -2794,7 +2794,7 @@ mod tests {
             link_count: 1,
         };
         let metrics = compute_space_release_metrics(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             Some(10_000_000),
             Some(10_008_192),
         );
@@ -2802,10 +2802,7 @@ mod tests {
         assert_eq!(metrics.freed_allocated_bytes, 4096);
         assert_eq!(metrics.volume_free_delta_bytes, Some(8192));
         assert!(metrics.allocated_bytes_verified);
-        assert_ne!(
-            metrics.deleted_logical_bytes,
-            metrics.freed_allocated_bytes
-        );
+        assert_ne!(metrics.deleted_logical_bytes, metrics.freed_allocated_bytes);
 
         let without_volume = compute_space_release_metrics(&[snapshot], None, None);
         assert_eq!(without_volume.deleted_logical_bytes, 1_048_576);
@@ -2822,11 +2819,8 @@ mod tests {
             allocated_bytes: 4096,
             link_count: 0,
         };
-        let metrics = compute_space_release_metrics(
-            &[snapshot],
-            Some(10_000_000),
-            Some(10_008_192),
-        );
+        let metrics =
+            compute_space_release_metrics(&[snapshot], Some(10_000_000), Some(10_008_192));
         assert!(!metrics.allocated_bytes_verified);
         assert_eq!(metrics.freed_allocated_bytes, 0);
         assert_eq!(metrics.deleted_logical_bytes, 1_048_576);

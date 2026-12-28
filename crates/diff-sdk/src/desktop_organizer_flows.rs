@@ -1548,8 +1548,7 @@ impl DesktopSpaceFlow {
                 records: Vec::new(),
             }
         };
-        let mut restored_destinations: BTreeMap<String, std::path::PathBuf> =
-            BTreeMap::new();
+        let mut restored_destinations: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
         for record in &journal.records {
             if record.undone && !record.purged {
                 if let Some(dest) = &record.restored_to {
@@ -1931,11 +1930,13 @@ impl DesktopSpaceFlow {
         ensure_contained_under(&self.config.root, &normalized, &normalized)?;
         let keep_rules = self.build_keep_rule_set();
         let dir_path = self.config.root.join(&normalized);
-        Ok(crate::work_product_guard::audit_candidate_directory_cleanup(
-            &self.config.root,
-            &dir_path,
-            &keep_rules,
-        ))
+        Ok(
+            crate::work_product_guard::audit_candidate_directory_cleanup(
+                &self.config.root,
+                &dir_path,
+                &keep_rules,
+            ),
+        )
     }
 
     /// Reverify a previously audited directory before cleanup.
@@ -2032,7 +2033,10 @@ impl DesktopSpaceFlow {
             reclaimable: true,
             status: SpaceCandidateStatus::Available,
         };
-        let analysis = self.analysis.as_mut().ok_or(DesktopSpaceError::NotAnalyzed)?;
+        let analysis = self
+            .analysis
+            .as_mut()
+            .ok_or(DesktopSpaceError::NotAnalyzed)?;
         if let Some(existing) = analysis
             .candidates
             .iter_mut()
@@ -2590,10 +2594,8 @@ impl DesktopSpaceFlow {
                     if !reverify.allowed {
                         if let Some(analysis) = self.analysis.as_mut() {
                             let current = reverify.current_audit.clone();
-                            if let Some(existing) = analysis
-                                .directory_audits
-                                .iter_mut()
-                                .find(|entry| {
+                            if let Some(existing) =
+                                analysis.directory_audits.iter_mut().find(|entry| {
                                     entry.candidate_rel_path == current.candidate_rel_path
                                 })
                             {
@@ -3112,8 +3114,7 @@ impl DesktopSpaceFlow {
             .cloned()
             .ok_or_else(|| DesktopSpaceError::NotCandidate(normalized.clone()))?;
         let items_dir = self.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
-        let staged =
-            ensure_contained_under(&items_dir, &record.quarantine_rel, &record.rel_path)?;
+        let staged = ensure_contained_under(&items_dir, &record.quarantine_rel, &record.rel_path)?;
         let staged_meta = match fs::symlink_metadata(&staged) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3135,8 +3136,8 @@ impl DesktopSpaceFlow {
                 record.rel_path
             )));
         }
-        let root_abs = fs::canonicalize(&self.config.root)
-            .unwrap_or_else(|_| self.config.root.clone());
+        let root_abs =
+            fs::canonicalize(&self.config.root).unwrap_or_else(|_| self.config.root.clone());
         let original_path = root_abs.join(&normalized);
         let staged_abs = fs::canonicalize(&staged).unwrap_or_else(|_| staged.clone());
         let dest_abs = if dest_path.is_absolute() {
@@ -3153,19 +3154,18 @@ impl DesktopSpaceFlow {
             return Err(DesktopSpaceError::PathEscapesRoot(normalized.clone()));
         }
         if fs::symlink_metadata(dest_path).is_ok() {
-            return Err(DesktopSpaceError::RestoreTargetOccupied(
-                normalized.clone(),
-            ));
+            return Err(DesktopSpaceError::RestoreTargetOccupied(normalized.clone()));
         }
         let (is_dir, copied_bytes, exported_revision) =
-            crate::cleanup_quarantine::copy_unverified_path_readonly(&staged, dest_path)
-                .map_err(|error| {
+            crate::cleanup_quarantine::copy_unverified_path_readonly(&staged, dest_path).map_err(
+                |error| {
                     DesktopSpaceError::Io(format!(
                         "copy unverified {} to {}: {error}",
                         staged.display(),
                         dest_path.display()
                     ))
-                })?;
+                },
+            )?;
         Ok(crate::cleanup_quarantine::UnverifiedCopyReceipt {
             rel_path: record.rel_path.clone(),
             destination: dest_path.to_path_buf(),
@@ -3446,8 +3446,7 @@ impl DesktopSpaceFlow {
         if self.cancelled {
             return Err(DesktopSpaceError::Cancelled);
         }
-        let recomputed =
-            crate::cleanup_quarantine::compute_purge_confirmation_token(&plan.items);
+        let recomputed = crate::cleanup_quarantine::compute_purge_confirmation_token(&plan.items);
         if !explicit_confirm
             || plan.items.is_empty()
             || confirmation_token != plan.confirmation_token
@@ -3577,14 +3576,16 @@ impl DesktopSpaceFlow {
                         ));
                     }
                 }
-                vec![crate::cleanup_quarantine::snapshot_file_for_purge(&staged).map_err(
-                    |error| {
-                        DesktopSpaceError::Io(format!(
-                            "probe staged file {}: {error}",
-                            staged.display()
-                        ))
-                    },
-                )?]
+                vec![
+                    crate::cleanup_quarantine::snapshot_file_for_purge(&staged).map_err(
+                        |error| {
+                            DesktopSpaceError::Io(format!(
+                                "probe staged file {}: {error}",
+                                staged.display()
+                            ))
+                        },
+                    )?,
+                ]
             };
             prepared.push(PreparedPurge {
                 record_index,
@@ -5339,7 +5340,10 @@ mod tests {
             Ok(())
         })
         .expect_err("symlink inside source must fail closed");
-        assert!(error.contains("symlink not supported"), "{error}");
+        assert!(
+            error.contains("symlink or reparse point not supported"),
+            "{error}"
+        );
         assert!(!copy_called.load(Ordering::SeqCst));
         assert!(!to.exists());
         assert_eq!(
@@ -5683,10 +5687,7 @@ mod tests {
             matches!(&error, DesktopDraftsError::TargetOccupied(_)),
             "unexpected error: {error:?}"
         );
-        assert_eq!(
-            fs::read(&raced).expect("read raced target"),
-            b"raced bytes"
-        );
+        assert_eq!(fs::read(&raced).expect("read raced target"), b"raced bytes");
         fs::remove_dir_all(&root).expect("clean occupied root");
     }
 
@@ -5756,12 +5757,9 @@ mod tests {
         };
 
         let root = make_root("conflict-gate");
-        std::fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n")
-            .expect("write d1 draft");
-        std::fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n")
-            .expect("write d2 draft");
-        std::fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n")
-            .expect("write d3 draft");
+        std::fs::write(root.join("d1.md"), "Title\nPrice: 30\nEnd\n").expect("write d1 draft");
+        std::fs::write(root.join("d2.md"), "Title\nPrice: 60\nEnd\n").expect("write d2 draft");
+        std::fs::write(root.join("d3.md"), "Title\nPrice: 90\nEnd\n").expect("write d3 draft");
 
         let mut config = DesktopDraftsConfig::new(root.clone());
         config.baseline_name = Some("d1.md".to_string());
@@ -6061,10 +6059,7 @@ mod tests {
             .quarantine_root
             .join(QUARANTINE_ITEMS_DIR)
             .join("docs/report.txt");
-        assert_eq!(
-            std::fs::read(&staged).expect("read staged"),
-            b"quarantined"
-        );
+        assert_eq!(std::fs::read(&staged).expect("read staged"), b"quarantined");
         assert!(!flow.journal.records[0].undone);
         std::fs::remove_dir_all(&root).expect("clean root");
     }
@@ -6090,10 +6085,7 @@ mod tests {
                 Err(DesktopSpaceError::VerificationFailed(_))
             ));
             assert!(!root.join("docs/tamper.txt").exists());
-            assert_eq!(
-                std::fs::read(&staged).expect("staged preserved"),
-                tampered
-            );
+            assert_eq!(std::fs::read(&staged).expect("staged preserved"), tampered);
             assert!(!flow.journal.records[0].undone);
             std::fs::remove_dir_all(&root).expect("clean root");
         }
@@ -6103,10 +6095,7 @@ mod tests {
     fn p4a3_e8_legacy_records_decode_fail_closed_and_export_unverified() {
         let root = p4a3_temp_root("legacy");
         let mut flow = p4a3_flow(&root);
-        let items_dir = flow
-            .config
-            .quarantine_root
-            .join(QUARANTINE_ITEMS_DIR);
+        let items_dir = flow.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
         let file_staged = items_dir.join("legacy/file.bin");
         std::fs::create_dir_all(file_staged.parent().expect("parent")).expect("mkdir");
         std::fs::write(&file_staged, b"legacy bytes").expect("write");
@@ -6142,8 +6131,7 @@ mod tests {
         .expect("read journal");
         assert!(!raw.contains("original_revision"));
         assert!(!raw.contains("tree_manifest"));
-        let mut reopened =
-            DesktopSpaceFlow::open(p4a3_config(&root)).expect("reopen legacy");
+        let mut reopened = DesktopSpaceFlow::open(p4a3_config(&root)).expect("reopen legacy");
         assert_eq!(reopened.journal.records.len(), 2);
         let file_targets = vec!["legacy/file.bin".to_string()];
         let file_err = reopened.undo_quarantine_items(&file_targets);
@@ -6194,11 +6182,7 @@ mod tests {
         let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
         assert_eq!(plan.items.len(), 2);
         let wrong = format!("{}x", plan.confirmation_token);
-        let no_confirm = flow.confirm_purge_quarantine(
-            &plan,
-            &plan.confirmation_token,
-            false,
-        );
+        let no_confirm = flow.confirm_purge_quarantine(&plan, &plan.confirmation_token, false);
         assert!(matches!(
             no_confirm,
             Err(DesktopSpaceError::ManifestMismatch)
@@ -6242,9 +6226,7 @@ mod tests {
             );
         }
         assert!(!staged_a.exists());
-        assert!(flow
-            .prepare_purge_quarantine(None)
-            .is_err());
+        assert!(flow.prepare_purge_quarantine(None).is_err());
         let targets = vec!["logs/a.txt".to_string()];
         assert!(flow.undo_quarantine_items(&targets).is_err());
         assert!(!flow
@@ -6265,8 +6247,7 @@ mod tests {
             .join(QUARANTINE_ITEMS_DIR)
             .join("logs/drift.txt");
         std::fs::write(&staged, b"changed").expect("drift staged");
-        let outcome =
-            flow.confirm_purge_quarantine(&plan, &plan.confirmation_token, true);
+        let outcome = flow.confirm_purge_quarantine(&plan, &plan.confirmation_token, true);
         assert!(matches!(
             outcome,
             Err(DesktopSpaceError::VerificationFailed(_))
@@ -6287,10 +6268,7 @@ mod tests {
             .quarantine_root
             .join(QUARANTINE_ITEMS_DIR)
             .join("links/a.bin");
-        let staged_b = staged_a
-            .parent()
-            .expect("parent")
-            .join("b.bin");
+        let staged_b = staged_a.parent().expect("parent").join("b.bin");
         std::fs::hard_link(&staged_a, &staged_b).expect("create hard link");
         let surviving_external = root.join("surviving-external.bin");
         std::fs::hard_link(&staged_a, &surviving_external)
@@ -6359,9 +6337,8 @@ mod tests {
             receipt.space_release_metrics.freed_allocated_bytes
         );
         assert_eq!(recorded_summary.purged_events, 1);
-        let reloaded =
-            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
-                .expect("reload ledger");
+        let reloaded = crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+            .expect("reload ledger");
         assert_eq!(
             reloaded.summary().actually_freed_bytes,
             receipt.space_release_metrics.freed_allocated_bytes
@@ -6377,9 +6354,8 @@ mod tests {
         let timestamp_unix_ms = u64::try_from(flow.config.now_unix_seconds.max(0))
             .unwrap_or(0)
             .saturating_mul(1_000);
-        let mut replay =
-            crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
-                .expect("reload ledger for replay");
+        let mut replay = crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
+            .expect("reload ledger for replay");
         let inserted = replay
             .record_purge_receipt(
                 &expected_event_id,
@@ -6390,7 +6366,9 @@ mod tests {
             )
             .expect("replay record");
         assert!(!inserted);
-        replay.save_to_path(&ledger_file).expect("save replay ledger");
+        replay
+            .save_to_path(&ledger_file)
+            .expect("save replay ledger");
         let after_replay =
             crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
                 .expect("reload after replay");
@@ -6423,8 +6401,7 @@ mod tests {
             .join(".diffspan")
             .join(crate::workbench_hub::SAVINGS_LEDGER_FILE_NAME);
         assert!(link_ledger_file.is_file());
-        let link_raw =
-            std::fs::read_to_string(&link_ledger_file).expect("read hardlink ledger");
+        let link_raw = std::fs::read_to_string(&link_ledger_file).expect("read hardlink ledger");
         assert!(
             link_raw.contains("purged_from_quarantine"),
             "hardlink purge should record a ledger entry: {link_raw}"

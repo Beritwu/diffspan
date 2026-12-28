@@ -1186,9 +1186,7 @@ fn compare_calamine_workbook_semantic(
     mut res: CompareResult,
 ) -> CompareResult {
     use crate::sheet_projection_loaders::load_projection_from_bytes;
-    use crate::sheet_projection_types::{
-        ProjectedCell, ProjectionLoadOptions, SheetProjection,
-    };
+    use crate::sheet_projection_types::{ProjectedCell, ProjectionLoadOptions, SheetProjection};
     use diff_core::compound_csv::{
         compare_compound_csv, CollectionSemantics, ColumnPolicy, ColumnType, CompoundCsvError,
         ToleranceMode,
@@ -1245,80 +1243,77 @@ fn compare_calamine_workbook_semantic(
     let mut all_sheets: BTreeSet<String> = left_sheets.clone();
     all_sheets.extend(right_sheets.iter().cloned());
 
-    let append_unkeyed_sheet_changes = |sheet_name: &str,
-                                        left_sheet: &SheetProjection,
-                                        right_sheet: &SheetProjection,
-                                        all_changes: &mut Vec<Change>| {
-        let mut cols: Vec<String> = left_sheet.headers.clone();
-        for header in &right_sheet.headers {
-            if !cols.contains(header) {
-                cols.push(header.clone());
-            }
-        }
-
-        if left_sheet.rows.is_empty()
-            && right_sheet.rows.is_empty()
-            && left_sheet.headers != right_sheet.headers
-        {
-            let mut ch = Change::plain(ChangeKind::Changed, Importance::Major, None, None);
-            ch.pointer = Some(format!("{sheet_name}!headers"));
-            ch.left_value = Some(left_sheet.headers.join(","));
-            ch.right_value = Some(right_sheet.headers.join(","));
-            all_changes.push(ch);
-        }
-
-        let row_count = left_sheet.rows.len().max(right_sheet.rows.len());
-        for row_idx in 0..row_count {
-            let l_row = left_sheet.rows.get(row_idx);
-            let r_row = right_sheet.rows.get(row_idx);
-
-            for col in &cols {
-                let missing = ProjectedCell::Missing;
-                let l_cell = l_row
-                    .and_then(|row| row.cells.get(col))
-                    .unwrap_or(&missing);
-                let r_cell = r_row
-                    .and_then(|row| row.cells.get(col))
-                    .unwrap_or(&missing);
-                let l_formula = l_row.and_then(|row| row.formulas.get(col));
-                let r_formula = r_row.and_then(|row| row.formulas.get(col));
-
-                if l_cell != r_cell || l_formula != r_formula {
-                    let imp = if l_cell == r_cell && l_formula != r_formula {
-                        Importance::Minor
-                    } else {
-                        Importance::Major
-                    };
-                    let kind = if l_row.is_none()
-                        || (matches!(l_cell, ProjectedCell::Missing) && l_formula.is_none())
-                    {
-                        ChangeKind::RightOnly
-                    } else if r_row.is_none()
-                        || (matches!(r_cell, ProjectedCell::Missing) && r_formula.is_none())
-                    {
-                        ChangeKind::LeftOnly
-                    } else {
-                        ChangeKind::Changed
-                    };
-
-                    let mut ch = Change::plain(kind, imp, None, None);
-                    ch.pointer = Some(format!("{sheet_name}!{col}[{}]", row_idx + 1));
-                    ch.column = Some(col.clone());
-                    ch.left_value = l_cell
-                        .as_comparable_str()
-                        .map(str::to_string)
-                        .or_else(|| l_formula.cloned());
-                    ch.right_value = r_cell
-                        .as_comparable_str()
-                        .map(str::to_string)
-                        .or_else(|| r_formula.cloned());
-                    ch.left_type = l_formula.cloned();
-                    ch.right_type = r_formula.cloned();
-                    all_changes.push(ch);
+    let append_unkeyed_sheet_changes =
+        |sheet_name: &str,
+         left_sheet: &SheetProjection,
+         right_sheet: &SheetProjection,
+         all_changes: &mut Vec<Change>| {
+            let mut cols: Vec<String> = left_sheet.headers.clone();
+            for header in &right_sheet.headers {
+                if !cols.contains(header) {
+                    cols.push(header.clone());
                 }
             }
-        }
-    };
+
+            if left_sheet.rows.is_empty()
+                && right_sheet.rows.is_empty()
+                && left_sheet.headers != right_sheet.headers
+            {
+                let mut ch = Change::plain(ChangeKind::Changed, Importance::Major, None, None);
+                ch.pointer = Some(format!("{sheet_name}!headers"));
+                ch.left_value = Some(left_sheet.headers.join(","));
+                ch.right_value = Some(right_sheet.headers.join(","));
+                all_changes.push(ch);
+            }
+
+            let row_count = left_sheet.rows.len().max(right_sheet.rows.len());
+            for row_idx in 0..row_count {
+                let l_row = left_sheet.rows.get(row_idx);
+                let r_row = right_sheet.rows.get(row_idx);
+
+                for col in &cols {
+                    let missing = ProjectedCell::Missing;
+                    let l_cell = l_row.and_then(|row| row.cells.get(col)).unwrap_or(&missing);
+                    let r_cell = r_row.and_then(|row| row.cells.get(col)).unwrap_or(&missing);
+                    let l_formula = l_row.and_then(|row| row.formulas.get(col));
+                    let r_formula = r_row.and_then(|row| row.formulas.get(col));
+
+                    if l_cell != r_cell || l_formula != r_formula {
+                        let imp = if l_cell == r_cell && l_formula != r_formula {
+                            Importance::Minor
+                        } else {
+                            Importance::Major
+                        };
+                        let kind = if l_row.is_none()
+                            || (matches!(l_cell, ProjectedCell::Missing) && l_formula.is_none())
+                        {
+                            ChangeKind::RightOnly
+                        } else if r_row.is_none()
+                            || (matches!(r_cell, ProjectedCell::Missing) && r_formula.is_none())
+                        {
+                            ChangeKind::LeftOnly
+                        } else {
+                            ChangeKind::Changed
+                        };
+
+                        let mut ch = Change::plain(kind, imp, None, None);
+                        ch.pointer = Some(format!("{sheet_name}!{col}[{}]", row_idx + 1));
+                        ch.column = Some(col.clone());
+                        ch.left_value = l_cell
+                            .as_comparable_str()
+                            .map(str::to_string)
+                            .or_else(|| l_formula.cloned());
+                        ch.right_value = r_cell
+                            .as_comparable_str()
+                            .map(str::to_string)
+                            .or_else(|| r_formula.cloned());
+                        ch.left_type = l_formula.cloned();
+                        ch.right_type = r_formula.cloned();
+                        all_changes.push(ch);
+                    }
+                }
+            }
+        };
 
     if request.rules.csv.is_some() || request.rules.compound_csv.is_some() {
         let (key_columns, policies): (Vec<String>, Vec<ColumnPolicy>) =
@@ -1509,8 +1504,7 @@ fn compare_calamine_workbook_semantic(
                 }
 
                 for d in comp.column_diffs {
-                    let row_key = if request.rules.compound_csv.is_none()
-                        && key_columns.len() == 1
+                    let row_key = if request.rules.compound_csv.is_none() && key_columns.len() == 1
                     {
                         d.key_label
                             .strip_prefix(&format!("{}=", key_columns[0]))
@@ -2588,8 +2582,9 @@ fn compare_document_semantic(
         res.coverage.reason = Some(GapReason::Cancelled);
         return res;
     }
-    let partial =
-        report.truncated || report.coverage_incomplete || report.coverage != DocumentCoverage::Complete;
+    let partial = report.truncated
+        || report.coverage_incomplete
+        || report.coverage != DocumentCoverage::Complete;
     let mut all_changes: Vec<Change> = report
         .part_diffs
         .iter()
@@ -2718,13 +2713,14 @@ fn format_scope_samples(scopes: &[String]) -> String {
 }
 
 fn parse_side_scoped_warning(trimmed: &str) -> Option<(Side, &str, &str)> {
-    let (side, rest) = if let Some(rest) = trimmed.strip_prefix("left ") {
-        (Side::Left, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("right ") {
-        (Side::Right, rest)
-    } else {
-        return None;
-    };
+    let (side, rest) = trimmed
+        .strip_prefix("left ")
+        .map(|rest| (Side::Left, rest))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("right ")
+                .map(|rest| (Side::Right, rest))
+        })?;
     if !rest.ends_with(')') {
         return None;
     }
@@ -2743,10 +2739,7 @@ fn aggregate_document_warnings(warnings: &[String]) -> Vec<CompareError> {
     const PAGE_ONLY_SCOPE_PREFIX: &str = "page scope present on only one side: ";
     const PART_ONLY_SCOPE_PREFIX: &str = "part present on only one side: ";
 
-    fn find_or_push(
-        groups: &mut Vec<DocumentWarningGroup>,
-        key: DocumentWarningGroupKey,
-    ) -> usize {
+    fn find_or_push(groups: &mut Vec<DocumentWarningGroup>, key: DocumentWarningGroupKey) -> usize {
         if let Some(index) = groups.iter().position(|group| group.key == key) {
             index
         } else {
@@ -2768,8 +2761,10 @@ fn aggregate_document_warnings(warnings: &[String]) -> Vec<CompareError> {
         }
 
         if let Some((side, scope, reason)) = parse_side_scoped_warning(trimmed) {
-            let index =
-                find_or_push(&mut groups, DocumentWarningGroupKey::Scoped(reason.to_string()));
+            let index = find_or_push(
+                &mut groups,
+                DocumentWarningGroupKey::Scoped(reason.to_string()),
+            );
             let group = &mut groups[index];
             match side {
                 Side::Left => group.left_seen = true,
@@ -5123,21 +5118,16 @@ mod tests {
             use zip::{CompressionMethod, ZipWriter};
 
             let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            let options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
             writer
                 .start_file("ppt/slides/slide1.xml", options)
                 .expect("start slide entry");
             let xml = format!(
                 r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>{slide_text}</a:t></a:r></a:p></p:sld>"#
             );
-            writer
-                .write_all(xml.as_bytes())
-                .expect("write slide XML");
-            writer
-                .finish()
-                .expect("finish PPTX zip")
-                .into_inner()
+            writer.write_all(xml.as_bytes()).expect("write slide XML");
+            writer.finish().expect("finish PPTX zip").into_inner()
         }
 
         let equivalent_left = build_pptx("Hello");
@@ -5221,8 +5211,7 @@ mod tests {
             use zip::{CompressionMethod, ZipWriter};
 
             let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            let stored = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
             writer
                 .start_file("mimetype", stored)
                 .expect("start mimetype entry");
@@ -5230,8 +5219,8 @@ mod tests {
                 .write_all(b"application/vnd.oasis.opendocument.spreadsheet")
                 .expect("write mimetype");
 
-            let manifest_options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated);
+            let manifest_options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             writer
                 .start_file("META-INF/manifest.xml", manifest_options)
                 .expect("start manifest entry");
@@ -5240,8 +5229,8 @@ mod tests {
                 .write_all(manifest.as_bytes())
                 .expect("write manifest");
 
-            let content_options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated);
+            let content_options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             writer
                 .start_file("content.xml", content_options)
                 .expect("start content entry");
@@ -5252,10 +5241,7 @@ mod tests {
                 .write_all(content.as_bytes())
                 .expect("write content XML");
 
-            writer
-                .finish()
-                .expect("finish ODS zip")
-                .into_inner()
+            writer.finish().expect("finish ODS zip").into_inner()
         }
 
         let equivalent_left = build_ods("10", "20", "of:=[.B2]*2");
@@ -5457,10 +5443,7 @@ mod tests {
             .write_all(content.as_bytes())
             .expect("write content XML");
 
-        writer
-            .finish()
-            .expect("finish ODS zip")
-            .into_inner()
+        writer.finish().expect("finish ODS zip").into_inner()
     }
 
     #[test]
@@ -5537,10 +5520,10 @@ mod tests {
             panic!("expected pair comparison outcome");
         };
         assert_eq!(result.semantic.verdict, SemanticVerdict::Different);
-        assert!(result
-            .changes
-            .iter()
-            .any(|c| c.pointer.as_deref().is_some_and(|p| p.starts_with("Detail!"))));
+        assert!(result.changes.iter().any(|c| c
+            .pointer
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Detail!"))));
 
         let detail_unkeyed_left = build_table(
             "Detail",
@@ -5574,10 +5557,10 @@ mod tests {
             panic!("expected pair comparison outcome");
         };
         assert_eq!(result.semantic.verdict, SemanticVerdict::Different);
-        assert!(result
-            .changes
-            .iter()
-            .any(|c| c.pointer.as_deref().is_some_and(|p| p.starts_with("Detail!"))));
+        assert!(result.changes.iter().any(|c| c
+            .pointer
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Detail!"))));
 
         let detail_close_left = build_table(
             "Detail",
@@ -5937,6 +5920,7 @@ mod tests {
         p1b3_write_u32(buf, off + 4, lcb);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn p1b3_write_dir_entry(
         entry: &mut [u8],
         name: &str,
@@ -5987,17 +5971,12 @@ mod tests {
         p1b3_write_u32(&mut header, 68, ENDOFCHAIN);
         p1b3_write_u32(&mut header, 72, 0);
         for i in 0..109 {
-            p1b3_write_u32(
-                &mut header,
-                76 + i * 4,
-                if i == 0 { 0 } else { FREESECT },
-            );
+            p1b3_write_u32(&mut header, 76 + i * 4, if i == 0 { 0 } else { FREESECT });
         }
 
-        let mut sorted_streams: Vec<_> = streams.iter().copied().collect();
-        sorted_streams.sort_by_key(|(name, _)| {
-            (name.encode_utf16().count(), name.to_ascii_uppercase())
-        });
+        let mut sorted_streams = streams.to_vec();
+        sorted_streams
+            .sort_by_key(|(name, _)| (name.encode_utf16().count(), name.to_ascii_uppercase()));
         let mut next_sector: u32 = 2;
         let mut stream_info: Vec<(&str, u32, usize, usize)> = Vec::new();
         let mut sector_data: Vec<Vec<u8>> = Vec::new();
@@ -6212,11 +6191,7 @@ mod tests {
         let content = b"q 8 0 0 8 50 500 cm /Im1 Do Q";
         offsets.push(out.len());
         out.extend_from_slice(
-            format!(
-                "5 0 obj\n<< /Length {} >>\nstream\n",
-                content.len()
-            )
-            .as_bytes(),
+            format!("5 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
         );
         out.extend_from_slice(content);
         out.extend_from_slice(b"\nendstream\nendobj\n");
@@ -6307,11 +6282,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         objects.push(
-            format!(
-                "<< /Type /Pages /Kids [{}] /Count {} >>",
-                kids, page_count
-            )
-            .into_bytes(),
+            format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids, page_count).into_bytes(),
         );
 
         let mut image = Vec::new();
@@ -6446,8 +6417,7 @@ mod tests {
     }
 
     #[test]
-    fn document_warning_classification_distinguishes_word6_encrypted_doc_budget_and_single_side()
-    {
+    fn document_warning_classification_distinguishes_word6_encrypted_doc_budget_and_single_side() {
         let w6 = build_test_word6_doc(b"Hello legacy");
         let (status, result) = run_document_compare(&w6, &w6);
         assert_eq!(status, ResponseStatus::Partial);

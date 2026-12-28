@@ -2204,8 +2204,7 @@ fn translate_notify_event(
 ) -> Vec<NotifyHint> {
     let mut hints = Vec::new();
     if event.paths.iter().any(|path| {
-        rel_path_from_event_path(root, path)
-            .map_or(false, |rel| has_hard_excluded_segment(&rel))
+        rel_path_from_event_path(root, path).is_some_and(|rel| has_hard_excluded_segment(&rel))
     }) {
         return hints;
     }

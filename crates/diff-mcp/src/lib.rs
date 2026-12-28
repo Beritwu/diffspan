@@ -1,8 +1,10 @@
-//! Minimal read-only Model Context Protocol (MCP) adapter for DiffSpan.
+//! Core DiffSpan MCP adapter.
 //!
-//! Exposes strictly read-only comparison operations (`capabilities`,
-//! `compare`, `next_page`, `cancel`, `release`) backed by `diff-sdk` with
-//! per-session isolation, allowed-root confinement, and output byte caps.
+//! [`handle_jsonrpc_line`] is the compact read-only JSON-RPC dispatcher for
+//! `capabilities`, `compare`, `next_page`, `cancel`, and `release`.
+//! The stdio server in [`stdio_tools`] is what `diffspan mcp` runs: it
+//! advertises a tool profile (`legacy`, `high-leverage`, `high-leverage-5`,
+//! `full`, or `ds-gateway`) and confines file access to allowed roots.
 //!
 //! The crate implements the MCP stdio transport as a line-oriented JSON-RPC
 //! 2.0 dispatcher: [`handle_jsonrpc_line`] consumes exactly one request or

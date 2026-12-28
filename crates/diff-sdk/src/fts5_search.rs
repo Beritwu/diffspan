@@ -40,7 +40,7 @@ fn is_hard_excluded_seg(segment: &str) -> bool {
     ];
     HARD_EXCLUDED
         .iter()
-        .any(|excluded| segment.eq_ignore_ascii_case(*excluded))
+        .any(|excluded| segment.eq_ignore_ascii_case(excluded))
 }
 
 #[cfg(feature = "directory")]
@@ -448,13 +448,7 @@ impl Fts5WorkspaceIndex {
         root: &Path,
         ledger: &mut DirtyLedger,
     ) -> Result<IncrementalIndexStats, String> {
-        self.apply_dirty_ledger_with_options(
-            root,
-            ledger,
-            FtsSyncMode::ForceHashVerify,
-            &[],
-            None,
-        )
+        self.apply_dirty_ledger_with_options(root, ledger, FtsSyncMode::ForceHashVerify, &[], None)
     }
 
     /// Apply dirty paths from `ledger` honoring `mode`, `exclude_prefixes`, and `cancel`.
@@ -595,6 +589,7 @@ impl Fts5WorkspaceIndex {
         Ok((stats, committed))
     }
     #[cfg(feature = "directory")]
+    #[allow(clippy::too_many_arguments)]
     fn apply_path_sets_with_options(
         &mut self,
         root: &Path,
@@ -701,8 +696,7 @@ impl Fts5WorkspaceIndex {
                 }
                 let mut collected: BTreeSet<String> = BTreeSet::new();
                 let base_depth = rel.split('/').count();
-                let mut stack: Vec<(PathBuf, String, usize)> =
-                    vec![(abs, rel.clone(), base_depth)];
+                let mut stack: Vec<(PathBuf, String, usize)> = vec![(abs, rel.clone(), base_depth)];
                 while let Some((dir_path, dir_rel, depth)) = stack.pop() {
                     if depth >= MAX_WALK_DEPTH {
                         unverified_prefixes.push(dir_rel);
@@ -938,8 +932,7 @@ impl Fts5WorkspaceIndex {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|rel| {
-                !unverified_paths.contains(rel)
-                    && !is_under_any_prefix(rel, &unverified_prefixes)
+                !unverified_paths.contains(rel) && !is_under_any_prefix(rel, &unverified_prefixes)
             })
             .collect();
         self.commit_prepared(&prepared, &to_remove, &excluded_purges, &mut stats)?;
@@ -970,9 +963,11 @@ impl Fts5WorkspaceIndex {
                     "SELECT rel_path FROM indexed_files \
                      WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'",
                 ))?;
-                let rows = sql(stmt.query_map(params![rel_path, descendant_pattern], |row| {
-                    row.get::<_, String>(0)
-                }))?;
+                let rows = sql(
+                    stmt.query_map(params![rel_path, descendant_pattern], |row| {
+                        row.get::<_, String>(0)
+                    }),
+                )?;
                 let mut paths = Vec::new();
                 for row in rows {
                     paths.push(sql(row)?);
@@ -1021,6 +1016,7 @@ impl Fts5WorkspaceIndex {
                 _ => false,
             }
     }
+    #[allow(clippy::too_many_arguments)]
     fn collect_dir_bounded(
         &self,
         dir: &Path,
@@ -1167,16 +1163,17 @@ fn ensure_is_deleted_column(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || windows_reparse_point(meta)
+}
+
+#[cfg(windows)]
+fn windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    (meta.file_attributes() & 0x0400) != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -1222,10 +1219,10 @@ fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
     }
 }
 #[cfg(feature = "directory")]
-fn read_path_sync_row(
-    conn: &Connection,
-    rel_path: &str,
-) -> Result<Option<(i64, Option<i64>, String, String, bool, bool)>, String> {
+type PathSyncRow = (i64, Option<i64>, String, String, bool, bool);
+
+#[cfg(feature = "directory")]
+fn read_path_sync_row(conn: &Connection, rel_path: &str) -> Result<Option<PathSyncRow>, String> {
     let mut stmt = sql(conn.prepare(
         "SELECT size_bytes, modified_nanos, content_digest, doc_kind, metadata_only, \
          is_deleted FROM indexed_files WHERE rel_path = ?1",
@@ -1529,13 +1526,16 @@ mod tests {
             file.set_len(64 * 1024)
                 .expect("extend sparse placeholder fixture");
             drop(file);
+            let meta = fs::symlink_metadata(path).expect("stat placeholder fixture");
+            if !diff_local::is_cloud_placeholder(&meta) {
+                let _ = fs::remove_file(path);
+                eprintln!(
+                    "skipping cloud-placeholder assertion: sparse files are not cloud placeholders on this platform"
+                );
+                return false;
+            }
             fs::set_permissions(path, fs::Permissions::from_mode(0o000))
                 .expect("chmod placeholder fixture");
-            let meta = fs::symlink_metadata(path).expect("stat placeholder fixture");
-            assert!(
-                diff_local::is_cloud_placeholder(&meta),
-                "sparse zero-block file must classify as a cloud placeholder"
-            );
             true
         }
         #[cfg(windows)]

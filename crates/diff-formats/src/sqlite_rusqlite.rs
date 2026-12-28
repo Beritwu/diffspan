@@ -522,7 +522,7 @@ pub fn open_sqlite_path_readonly(
     }
     let has_wal = sidecar_path(path, "-wal").exists();
     let has_shm = sidecar_path(path, "-shm").exists();
-    if (has_wal && !has_shm) || (header_indicates_wal(path) && !has_shm) {
+    if (has_wal || header_indicates_wal(path)) && !has_shm {
         return stage_and_open_readonly(path);
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;

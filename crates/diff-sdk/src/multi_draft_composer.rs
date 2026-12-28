@@ -1484,18 +1484,18 @@ impl MultiDraftComposer {
                 let mut omitted_descriptions: Vec<String> = Vec::new();
                 for option in &slot.options {
                     let key = normalized_key(option.text.as_bytes(), &rules);
-                    if selected.is_empty() || !selected_keys.contains(&key) {
-                        if omitted_keys.insert(key) {
-                            omitted_draft_indices.insert(option.draft_index);
-                            let label = self
-                                .drafts
-                                .get(option.draft_index)
-                                .map_or("unknown", |draft| draft.label.as_str());
-                            omitted_descriptions.push(format!(
-                                "draft {} `{label}`: `{}`",
-                                option.draft_index, option.text
-                            ));
-                        }
+                    if (selected.is_empty() || !selected_keys.contains(&key))
+                        && omitted_keys.insert(key)
+                    {
+                        omitted_draft_indices.insert(option.draft_index);
+                        let label = self
+                            .drafts
+                            .get(option.draft_index)
+                            .map_or("unknown", |draft| draft.label.as_str());
+                        omitted_descriptions.push(format!(
+                            "draft {} `{label}`: `{}`",
+                            option.draft_index, option.text
+                        ));
                     }
                 }
                 if !omitted_descriptions.is_empty() || selected.is_empty() {
@@ -1807,8 +1807,7 @@ impl MultiDraftComposer {
         target_path: &Path,
         allow_historical_sources: bool,
     ) -> Result<SavedMergeReceipt, ComposerError> {
-        let receipt =
-            self.save_as_new_file_with_policy(target_path, allow_historical_sources)?;
+        let receipt = self.save_as_new_file_with_policy(target_path, allow_historical_sources)?;
         self.saved_receipt = Some(receipt.clone());
         Ok(receipt)
     }
@@ -2095,8 +2094,7 @@ mod tests {
             historical_receipt.source_revisions, normal_receipt.source_revisions,
             "historical save must retain the original source revisions"
         );
-        let historical_bytes =
-            fs::read(&historical_target).expect("read historical output");
+        let historical_bytes = fs::read(&historical_target).expect("read historical output");
         assert_eq!(
             historical_bytes, normal_bytes,
             "historical save must write the loaded snapshot content"
@@ -2134,8 +2132,7 @@ mod tests {
         let p1 = temp.join("copy.md");
         fs::write(&p0, b"Title\n\nShared paragraph.\n").expect("write base");
         fs::write(&p1, b"Title\n\nShared paragraph.\n").expect("write copy");
-        let composer =
-            MultiDraftComposer::from_files(&[p0, p1]).expect("composer loads drafts");
+        let composer = MultiDraftComposer::from_files(&[p0, p1]).expect("composer loads drafts");
 
         let existing_target = temp.join("existing.md");
         let existing_bytes = b"keep these exact bytes\n";
@@ -2213,10 +2210,7 @@ mod tests {
             .verify_removal_allowed(&[1], Some(&receipt), true)
             .expect_err("merged output omitting rewritten text must not unlock removal");
         assert!(
-            matches!(
-                removal_with_receipt_err,
-                ComposerError::RemovalBlocked(_)
-            ),
+            matches!(removal_with_receipt_err, ComposerError::RemovalBlocked(_)),
             "got {removal_with_receipt_err:?}"
         );
 

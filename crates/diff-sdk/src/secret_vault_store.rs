@@ -543,7 +543,7 @@ fn decode_master_key(raw: &str, origin: &str) -> Result<Key32, VaultError> {
         )));
     }
     let mut key = Zeroizing::new([0u8; 32]);
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(pair[0])
             .ok_or_else(|| VaultError::ParseError(format!("{origin}: invalid hex digit")))?;
         let lo = hex_nibble(pair[1])
