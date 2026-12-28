@@ -9,14 +9,26 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <b>简体中文</b> · <a href="#快速开始">快速开始</a> · <a href="ARCHITECTURE.md">架构</a>
+  <b>简体中文</b> · <a href="README.md">English</a> · <a href="skills/README.md">Skills</a> · <a href="#快速开始">快速开始</a> · <a href="#mcp-服务器">MCP</a> · <a href="ARCHITECTURE.md">架构</a>
 </p>
 
-**DiffSpan** 是面向 AI Agent 与真实文档的确定性 Rust 差异比对与核验引擎。它比较字节和结构化内容，标明无法核验的范围，并提供原生 MCP stdio 服务。上层模块提供草稿审阅、Office 媒体覆盖检查、工作成果保护、跨平台残留应用缓存扫描，以及带日志与撤销的归档/隔离/清理流程。
+**DiffSpan** 是面向两类高频 Agent 任务的确定性 Rust 引擎：
 
-比对本身只读。写入只通过显式、可核对的事务操作发生。扫描不完整时，结果不能当作“两者相同”的证明。
+- **只读存储扫描与清理预览**：面向 AI Agent 工作区（`.codex`、`.claude`、关联 Git worktree、缓存）及跨平台应用残留，并硬性保护凭据。CLI：`diffspan storage`、`diffspan clean --preview`。MCP：`diffspan_storage`、`diffspan_cleanup`。
+- **确定性结构化差异比对与核验**：面向真实文件、文档、CSV、XLSX、JSON 与目录。CLI：`diffspan`。MCP：`diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`。
 
-完整英文说明、命令、MCP 工具名和安全保证见 [README.md](README.md)。架构分层见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+它比较字节和结构化内容，标明证据不完整的范围，并提供原生 MCP stdio 服务。上层模块提供 fail-closed 草稿审阅、Office 媒体覆盖检查、工作成果保护、跨平台残留应用缓存扫描，以及用于清理 Agent 工作目录的事务化归档/隔离/撤销流程。
+
+比对与存储/清理预览本身均为只读。写入只通过显式、带日志的事务操作发生（plan commit/undo、隔离恢复、organizer apply、vault 会话）。扫描不完整时，结果永远不能当作两个输入相等的证明。
+
+### 行移动了，值变了吗？
+
+Agent 重新生成了一份 CSV。两个版本都是 25 字节。按 `id` 匹配、忽略行顺序，并允许 `score` 的差值不超过 `0.05`。
+
+![记录 1 从第一行移动到第二行，其 score 从 10.00 变为 10.04。](assets/csv-spans.svg)
+
+字节是**不同的**。在本规则下这些分数**等价**。原始值与字节范围 `[11, 16)`、`[19, 24)` 均被保留。
+[查看输入](fixtures/csv.json) 或 [查看完整结果](fixtures/review-batch.output.json)。
 
 ## 快速开始
 
@@ -28,23 +40,151 @@ cd diffspan
 cargo build --locked -p diff-cli
 ```
 
+会生成 `target/debug/diffspan` 和 `target/debug/diff-cli`（Windows 下为 `diffspan.exe` / `diff-cli.exe`）。
+
+### 位置参数比对（`diffspan`）
+
 ```sh
 ./target/debug/diffspan LICENSE LICENSE --mode exact
+printf 'id,score\n1,10.00\n2,11.00\n' > /tmp/scores-left.csv
+printf 'id,score\n2,11.00\n1,10.04\n' > /tmp/scores-right.csv
+./target/debug/diffspan /tmp/scores-left.csv /tmp/scores-right.csv --format csv --key id --tol score=0.05
+```
+
+`diffspan --help` 列出支持格式：`bytes`、`text`、`csv`、`compound_csv`、`document`、`xlsx`、`json`、`jsonl`、`xml`、`html_table`、`syntax`、`image`、`sqlite`、`archive`、`parquet`、`records`、`media`、`local_directory`。模式为 `quick`、`exact` 和 `semantic`。退出码 `0` 表示等价，`1` 表示不同/部分覆盖/失败，`2` 表示用法错误。
+
+### 只读存储扫描与清理预览
+
+```sh
+./target/debug/diffspan storage . --agent-dirs --worktrees --residuals --json
+./target/debug/diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+```
+
+不带 `--preview` 的 `diffspan clean` 会被拒绝，并且不会修改任何文件。两条命令都是严格的只读预览。
+
+### JSON 协议（`diff-cli`）
+
+```sh
 ./target/debug/diff-cli compare --pretty < fixtures/csv.json
+./target/debug/diff-cli batch --pretty < fixtures/review-batch.json
+./target/debug/diff-cli capabilities --pretty
+```
+
+`compare` 和 `batch` 从 stdin 读取一个 JSON 文档。`jsonl` 每行读取一个请求。`session` 使用 `diff-sdk/2` 作业命令。请检查每个响应的 `status`、`bytes.verdict`、`semantic.verdict` 与覆盖范围；进程退出码为 `0` 并不代表每一项都成功。
+
+`diff-cli local-op` 在 help 中存在，但除非使用 `--features cli-legacy` 构建，否则处于禁用状态。
+
+## 配合 AI Agent 使用（一行接入）
+
+可直接复制的 MCP 配置、`SKILL.md` 模板、CLI 回退命令与删除前保护 hook 见 [`skills/README.md`](skills/README.md)。
+
+Claude Code、Codex、Pi 的一行 MCP 配置如下（Cursor 使用 `~/.cursor/mcp.json` 或项目内 `.cursor/mcp.json`，JSON 配置块见 [`skills/README.md`](skills/README.md)）：
+
+```sh
+# Claude Code
+claude mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+
+# Codex
+codex mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+
+# Pi
+pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" --tool-profile high-leverage-5
+```
+
+- **技能模板：** [`skills/diffspan-storage-cleanup/SKILL.md`](skills/diffspan-storage-cleanup/SKILL.md) 用于只读存储/清理预览，[`skills/diffspan-verify/SKILL.md`](skills/diffspan-verify/SKILL.md) 用于结构化比对、陈旧值排查与草稿删除安全校验。
+- **删除前保护 hook：** [`skills/hooks/pre-delete-guard.sh`](skills/hooks/pre-delete-guard.sh) 可在 Claude Code（`PreToolUse`）或普通 shell 中拦截高风险递归删除，直到先执行只读预览；配置示例见 [`skills/hooks/claude-code-settings.example.json`](skills/hooks/claude-code-settings.example.json)。
+- **嵌入 Rust 产品：** 使用 `StorageScanConfig` 调用 `diff_sdk::storage_scan::scan_storage_readonly`（或 `scan_storage` 别名）；该模块需要启用 `diff-sdk` 的 `directory` feature。
+
+## MCP 服务器
+
+```sh
 ./target/debug/diffspan mcp --root .
 ```
 
-Windows 下可执行文件为 `target\debug\diffspan.exe` 与 `target\debug\diff-cli.exe`。
+服务器通过 stdio 提供 MCP 服务，并将路径限制在 `--root` 内（可重复指定）。可选参数：`--state-dir`、`--max-response-bytes`、`--sensitive-col` / `--redact-column`、`--tool-profile`（也接受 `--profile`）。
 
-比对退出码 `0` 表示等价，`1` 表示不同、部分覆盖或失败，`2` 表示用法错误。批量请求即使进程退出 `0`，仍需逐项检查 `status` 与 coverage。
+| `--tool-profile` | 工具 |
+| --- | --- |
+| `legacy`（未指定 `--state-dir` 时的默认值） | `compare_files`、`compare_csv`、`compare_directories`、`capabilities`、`next_page`、`cancel`、`release`、`context_pack`、`context_pack_continue`、`search_candidates`、`impact_trace` |
+| `high-leverage` | `diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`、`diffspan_storage`、`diffspan_cleanup` |
+| `high-leverage-5`（指定 `--state-dir` 时的默认值） | 五个 high-leverage 工具加上 `diffspan_canvas_render`、`diffspan_canvas_read_annotations` |
+| `full` | 全部 11 个 legacy 工具、五个 high-leverage 工具以及两个 canvas 工具 |
+| `ds-gateway` | 五个 high-leverage 工具加上 `ds_redact_context`、`write_rehydrated`、`undo_rehydrated_hunks` 以及两个 canvas 工具 |
 
-## 开发与授权
+未知工具名会被拒绝。写工具只存在于 `ds-gateway` profile，且仍须经过 gateway 的审批路径。
+
+`diffspan_storage` 与 `diffspan_cleanup` 在授权根目录内是严格的**只读预览**。它们一次调用返回紧凑结论，包含分组桶计数/字节数（`clearable`、`keep`/受保护、`history`、`work`、`unknown`/需复核）、`estimated_reclaimable_bytes`、关联 Git worktree 安全状态、可选的 App 残留预览，以及 `concise_next_step`。`diffspan_cleanup` 默认 `mode: "preview"`，对于任何非预览或破坏性模式都会拒绝且不修改文件。同一套门面也可从 CLI 和 SDK 使用：
+
+```sh
+./target/debug/diffspan storage . --agent-dirs --worktrees --residuals --json
+./target/debug/diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+```
+
+不带 `--preview` 的 `diffspan clean` 会被拒绝。在 Rust 中，嵌入方可在启用 `directory` feature 时使用 `StorageScanConfig` 调用 `diff_sdk::storage_scan::scan_storage_readonly`（或其 `scan_storage` 别名）。当缺少 `directory` feature 时，CLI 与 MCP 都会返回清晰的结构化错误。
+
+配套 Agent 技能、可直接复制的 MCP/CLI 配置与删除前 hook 模板位于 [`skills/`](skills/README.md)（支持 Claude Code、Codex、Cursor、Pi）。
+
+## 支持的格式与安全保证
+
+对外声明的比对格式（`diff-cli capabilities`）包括 `bytes`、`text`、`csv`、`compound_csv`、`json`、`jsonl`、`xml`、`xlsx`、`html_table`、`image`、`records`、`document`、`archive`、`syntax`、`media`、`parquet`、`sqlite`，以及启用 `directory` feature 时的 `local_directory`。
+
+这些适配器背后的实现覆盖：
+
+- 文本：严格 UTF-8、带 BOM 的 UTF-16、GB18030。不使用有损解码来声称相等。
+- 表格：按键的 CSV 与精确小数容差；XLSX/XLSM 单元格与公式比对；HTML 表格；Parquet；SQLite 快照。
+- 文档：DOCX、PPTX、PDF 与旧版 `.doc`。可见文本与原始包字节是相互独立的判定。
+- 图片：PNG、JPEG、WebP、GIF、TIFF、BMP、PPM、QOI。
+- 归档：ZIP、TAR、TAR.GZ。
+- 媒体：有界的 MP4/MOV 检查与时间线/摘要覆盖。
+- OCR：可选的本地 `ocrs`/RTen 模型。将 `DIFFSPAN_OCR_MODEL_DIR` 设置为包含检测与识别模型的目录。缺少模型时 fail closed，不会编造文本。
+
+调用方可依赖的安全规则：
+
+- `same` / `equivalent` 要求该层具有完整覆盖。
+- CSV 键重复时返回 `unknown` 与 `ambiguous_key`。
+- 无法求值的公式差异会报告为未覆盖，而不是等价。
+- 当删除草稿会丢失独有段落、行顺序或多重性，或 `SubstantiveRewrite` 槽位未确认时，会阻止删除。
+- Office 清理覆盖会检查 `word/media/`、`xl/media/`、`ppt/media/`、绘图、图表、宏与公式。结构覆盖不完整会阻止自动删除。
+- Organizer 与隔离流程拒绝符号链接/重解析点穿越、日志化变更，并通过 undo 恢复字节。
+- 工作成果保护在缓存规则之前保护模型/检查点权重、实验结果输出、设计/CAD/源码资产与生成媒体；候选缓存目录在清理前会被审计并重新核验。
+- 精确重复检测优先使用内容修订与物理文件身份，并将硬链接别名只计一次。
+- 残留应用缓存扫描以只读方式覆盖 Windows、macOS 与 Linux 的应用缓存约定，脱敏所有主机路径，且绝不预选活跃应用数据或受保护的系统/个人目录。
+- 存储扫描与清理预览只按路径分类，不打开凭据/认证/配置文件，重复扫描排除 `.git/` 内部，且绝不删除、隔离或修改用户文件。
+- 隔离恢复会核验文件修订与目录树清单（包括替代目标路径）。永久清除需要绑定摘要的确认令牌，并在节省账本中分别记录逻辑字节、考虑硬链接的已分配字节与观测到的卷可用空间变化。
+- Git 风格整理会豁免包含 `.git`、`Cargo.toml`、`package.json`、`pyproject.toml` 或 `*.sln` 文件的根目录。
+
+## 架构
+
+| 层 | Crate / 模块 |
+| --- | --- |
+| 核心引擎 | `diff-core`、`diff-formats`、`diff-local`、`diff-plan`、`diff-mcp` |
+| 工作流 / 宿主集成 | `diff-sdk` 模块，如 `ai_draft_groups`、`multi_draft_composer`、`desktop_organizer_flows`、`git_style_organizer`、`work_product_guard`、`app_residual`、`storage_scan`、`cleanup_quarantine`、vault/sync 辅助模块、workbench/pilot |
+| 前端 | `diff-cli`、`diffspan`（`mcp`、`storage`、`clean --preview`）、`diff-plan-cli` |
+| Agent 配套 | `skills/`（`diffspan-storage-cleanup`、`diffspan-verify`、删除前 hook、客户端配置片段） |
+
+细节、feature flag 与读写边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。协议字段见 [docs/usage.md](docs/usage.md) 与 [docs/protocol.md](docs/protocol.md)。
+
+## 其他命令
+
+```sh
+./target/debug/diffspan vault --help
+./target/debug/diffspan --open notes.dsvault
+cargo build --locked -p diff-plan --bin diff-plan-cli
+```
+
+`diff-plan-cli` 从 stdin 读取一个 JSON 对象 `{ "op", "payload" }`。支持的 `op` 值：`merge_preview`、`patch_preview`、`plan_approval`、`preflight`、`commit`、`reconcile`、`undo`。
+
+## 开发
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo test --workspace --all-features --locked
 ```
 
-[贡献指南](CONTRIBUTING.md) · [报告问题](https://github.com/Beritwu/diffspan/issues/new/choose)
+[贡献指南](CONTRIBUTING.md) · [架构](ARCHITECTURE.md) · [报告问题](https://github.com/Beritwu/diffspan/issues/new/choose)
+
+## 许可证
 
 DiffSpan 采用 [MIT 许可证](LICENSE)。依赖库保留[各自的许可](THIRD_PARTY_NOTICES.md)。
