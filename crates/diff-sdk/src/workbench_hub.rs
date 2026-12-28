@@ -31,7 +31,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,9 +42,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::tree_restore_engine::{
-    destination_state, execute_staged_restore, preview_restore, validate_compact_rel_path,
+    create_unique_stage_file, destination_state, ensure_no_symlink_or_reparse_ancestors,
+    execute_staged_restore, is_link_or_reparse, preview_restore, validate_compact_rel_path,
     EntryMode, FaultInjection, PreviewError, RestoreAuthorization, RestoreOutcome, RestoreScope,
-    SnapshotEntryKind, TargetEntry, TargetState, TreeSnapshot, RESTORE_SCHEMA_VERSION,
+    SnapshotEntryKind, TargetState, TreeSnapshot, RESTORE_SCHEMA_VERSION,
 };
 
 /// Schema version of workbench-hub persisted records.
@@ -682,6 +682,24 @@ pub struct CheckpointRestorePreview {
     pub conflict_paths: Vec<String>,
     /// Whether the complete checkpoint can restore into a fresh directory.
     pub can_restore_to_new_dir: bool,
+    /// Anchor payload format that produced this preview.
+    #[serde(default)]
+    pub format: String,
+    /// Restore scope applied to the preview.
+    #[serde(default)]
+    pub scope: Option<RestoreScope>,
+    /// Whether the restore is blocked by a safety check.
+    #[serde(default)]
+    pub blocked: bool,
+    /// Human-readable reasons the restore is blocked.
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    /// Destination paths already present that match the checkpoint.
+    #[serde(default)]
+    pub already_present: Vec<String>,
+    /// Destination paths the restore plans to write.
+    #[serde(default)]
+    pub planned_paths: Vec<String>,
 }
 
 /// Schema tag written into compact anchor manifests.
@@ -711,6 +729,9 @@ struct AnchorManifest {
     vault_snapshot_id: String,
     /// Compact per-entry metadata, sorted by `path` byte order.
     entries: Vec<AnchorManifestEntry>,
+    /// Whether the checkpoint was explicitly revoked by the caller.
+    #[serde(default)]
+    revoked: bool,
 }
 
 /// One entry of a compact anchor manifest; carries metadata only, never bytes.
@@ -746,50 +767,7 @@ enum LoadedAnchor {
 /// Whether metadata describes a symlink, reparse point or cloud placeholder
 /// whose contents must never be read.
 fn is_link_or_placeholder(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
-        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if meta.file_attributes()
-            & (FILE_ATTRIBUTE_OFFLINE
-                | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-                | FILE_ATTRIBUTE_REPARSE_POINT)
-            != 0
-        {
-            return true;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.is_file() && meta.len() > 0 && meta.blocks() == 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether metadata is a symlink or reparse point (destination safety check).
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || windows_reparse_point(meta)
-}
-
-#[cfg(windows)]
-fn windows_reparse_point(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    meta.file_attributes() & 0x0000_0400 != 0
-}
-
-#[cfg(not(windows))]
-fn windows_reparse_point(_meta: &fs::Metadata) -> bool {
-    false
+    is_link_or_reparse(meta) || diff_local::is_cloud_placeholder(meta)
 }
 
 /// POSIX permission bits captured for a regular file, when available.
@@ -847,6 +825,15 @@ fn preflight_compact_destination(
                     ));
                 }
                 if is_last {
+                    if entry.kind == SnapshotEntryKind::File
+                        && diff_local::is_cloud_placeholder(&meta)
+                    {
+                        return Err(format!(
+                            "cannot restore file '{}': destination '{}' is a dehydrated cloud placeholder and will not be opened",
+                            entry.path,
+                            current.display()
+                        ));
+                    }
                     match entry.kind {
                         SnapshotEntryKind::File if meta.is_dir() => {
                             return Err(format!(
@@ -876,6 +863,108 @@ fn preflight_compact_destination(
         }
     }
     Ok(())
+}
+
+fn verify_compact_manifest_vault_bijection(
+    checkpoint_id: &str,
+    manifest: &AnchorManifest,
+    point: &diff_local::history_store::RestorePoint,
+) -> Result<(), String> {
+    if manifest.entries.len() != point.entries.len() {
+        return Err(format!(
+            "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest has {} entries, vault has {}",
+            manifest.entries.len(),
+            point.entries.len()
+        ));
+    }
+    let mut manifest_map: BTreeMap<&str, &AnchorManifestEntry> = BTreeMap::new();
+    for entry in &manifest.entries {
+        validate_compact_rel_path(&entry.path)?;
+        if manifest_map.insert(entry.path.as_str(), entry).is_some() {
+            return Err(format!(
+                "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: duplicate manifest entry `{}`",
+                entry.path
+            ));
+        }
+    }
+    let mut vault_map: BTreeMap<&str, &SnapshotFileEntry> = BTreeMap::new();
+    for entry in &point.entries {
+        if vault_map.insert(entry.rel_path.as_str(), entry).is_some() {
+            return Err(format!(
+                "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: duplicate vault entry `{}`",
+                entry.rel_path
+            ));
+        }
+    }
+    if manifest_map.len() != vault_map.len() {
+        return Err(format!(
+            "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest map has {} entries, vault map has {}",
+            manifest_map.len(),
+            vault_map.len()
+        ));
+    }
+    for (path, manifest_entry) in &manifest_map {
+        let Some(vault_entry) = vault_map.get(*path) else {
+            return Err(format!(
+                "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` is missing from the vault restore point"
+            ));
+        };
+        if manifest_entry.kind == SnapshotEntryKind::File {
+            if vault_entry.kind != StoredEntryKind::RegularFile {
+                return Err(format!(
+                    "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` is a file but the vault entry is not a regular file"
+                ));
+            }
+            if manifest_entry.size_bytes != vault_entry.byte_len {
+                return Err(format!(
+                    "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` size does not match the vault entry"
+                ));
+            }
+            if manifest_entry.revision.is_none()
+                || manifest_entry.revision != vault_entry.content_revision
+            {
+                return Err(format!(
+                    "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` revision does not match the vault entry"
+                ));
+            }
+        } else if manifest_entry.kind == SnapshotEntryKind::Directory {
+            if vault_entry.kind != StoredEntryKind::EmptyDirectory {
+                return Err(format!(
+                    "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` is a directory but the vault entry is not an empty directory"
+                ));
+            }
+        } else {
+            return Err(format!(
+                "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: manifest entry `{path}` has an unsupported kind"
+            ));
+        }
+    }
+    for path in vault_map.keys() {
+        if !manifest_map.contains_key(*path) {
+            return Err(format!(
+                "integrity_failed: manifest and vault restore point mismatch for checkpoint `{checkpoint_id}`: vault entry `{path}` is missing from the manifest"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn clear_compact_readonly_for_replace(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    let mut permissions = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = permissions.mode();
+        permissions.set_mode(mode | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            permissions.set_readonly(false);
+        }
+    }
+    fs::set_permissions(path, permissions)
 }
 
 /// Ensure `dest_root` and every directory in `segments` exist as real
@@ -954,62 +1043,232 @@ fn ensure_compact_dir_chain(dest_root: &Path, segments: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Re-check immediately before writing that the destination is not a symlink,
-/// reparse point or directory.
-fn ensure_compact_destination_regular(target: &Path, rel_path: &str) -> Result<(), String> {
-    match fs::symlink_metadata(target) {
-        Ok(meta) => {
-            if is_link_or_reparse(&meta) {
-                return Err(format!(
-                    "refusing to write '{}' through symlink or reparse point '{}'",
-                    rel_path,
-                    target.display()
-                ));
+/// Atomically publish a fully-written staging file at `dest_path` without
+/// overwriting an existing destination.
+///
+/// Uses a hard link when supported so an existing destination is never
+/// clobbered, falling back to `create_new` plus copy on filesystems without
+/// hard-link support.
+fn publish_compact_stage_no_overwrite(
+    stage_path: &Path,
+    dest_path: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    match fs::symlink_metadata(dest_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(stage_path);
+            return Err(format!(
+                "destination `{rel_path}` already exists (refusing to overwrite without authorization)"
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(stage_path);
+            return Err(format!("cannot inspect destination `{rel_path}`: {error}"));
+        }
+        Err(_) => {}
+    }
+
+    match fs::hard_link(stage_path, dest_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(stage_path);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(stage_path);
+            Err(format!(
+                "destination `{rel_path}` already exists (refusing to overwrite without authorization)"
+            ))
+        }
+        Err(_) => {
+            let mut dest_file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(stage_path);
+                    return Err(format!(
+                        "destination `{rel_path}` already exists (refusing to overwrite without authorization)"
+                    ));
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(stage_path);
+                    return Err(format!("create destination `{rel_path}`: {error}"));
+                }
+            };
+            let mut source = match fs::File::open(stage_path) {
+                Ok(file) => file,
+                Err(error) => {
+                    drop(dest_file);
+                    let _ = fs::remove_file(dest_path);
+                    let _ = fs::remove_file(stage_path);
+                    return Err(format!("open staging file: {error}"));
+                }
+            };
+            if let Err(error) = std::io::copy(&mut source, &mut dest_file) {
+                drop(source);
+                drop(dest_file);
+                let _ = fs::remove_file(dest_path);
+                let _ = fs::remove_file(stage_path);
+                return Err(format!("copy into `{rel_path}`: {error}"));
             }
-            if meta.is_dir() {
-                return Err(format!(
-                    "cannot restore file '{}': destination '{}' is a directory",
-                    rel_path,
-                    target.display()
-                ));
+            drop(source);
+            if let Err(error) = dest_file.sync_all() {
+                drop(dest_file);
+                let _ = fs::remove_file(dest_path);
+                let _ = fs::remove_file(stage_path);
+                return Err(format!("sync `{rel_path}`: {error}"));
+            }
+            drop(dest_file);
+            let _ = fs::remove_file(stage_path);
+            Ok(())
+        }
+    }
+}
+
+/// Apply the recorded POSIX mode and readonly attribute to a restored file.
+fn apply_compact_file_permissions(
+    dest_path: &Path,
+    entry: &AnchorManifestEntry,
+    vault_readonly: bool,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(bits) = entry.posix_mode_bits {
+            let mut permissions = fs::metadata(dest_path)
+                .map_err(|error| format!("stat {}: {error}", dest_path.display()))?
+                .permissions();
+            permissions.set_mode(bits & 0o777);
+            fs::set_permissions(dest_path, permissions)
+                .map_err(|error| format!("set mode on {}: {error}", dest_path.display()))?;
+        }
+    }
+    if entry.mode == EntryMode::ReadOnly || vault_readonly {
+        let mut permissions = fs::metadata(dest_path)
+            .map_err(|error| format!("stat {}: {error}", dest_path.display()))?
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(dest_path, permissions)
+            .map_err(|error| format!("set readonly on {}: {error}", dest_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Re-verify a restored destination file against the manifest metadata.
+fn verify_restored_compact_file(
+    dest_path: &Path,
+    entry: &AnchorManifestEntry,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dest_path)
+        .map_err(|error| format!("stat {}: {error}", dest_path.display()))?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "restored path `{}` is not a regular file",
+            entry.path
+        ));
+    }
+    if meta.len() != entry.size_bytes {
+        return Err(format!(
+            "readback length mismatch at `{}`: expected {} bytes, got {}",
+            entry.path,
+            entry.size_bytes,
+            meta.len()
+        ));
+    }
+    let reader = fs::File::open(dest_path)
+        .map_err(|error| format!("readback open {}: {error}", dest_path.display()))?;
+    let actual_revision = ContentRevision::of_reader(reader)
+        .map_err(|error| format!("readback {}: {error}", dest_path.display()))?;
+    match &entry.revision {
+        Some(expected) if &actual_revision != expected => {
+            return Err(format!(
+                "readback revision mismatch at `{}`: expected {}, got {}",
+                entry.path, expected.0, actual_revision.0
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Normalize and validate a caller-supplied restore scope.
+fn normalize_restore_scope(scope: &RestoreScope) -> Result<RestoreScope, String> {
+    match scope {
+        RestoreScope::FullTree => Ok(RestoreScope::FullTree),
+        RestoreScope::Subtree { prefix } => {
+            if prefix.trim().is_empty() {
+                return Err("restore subtree prefix must not be empty".to_string());
+            }
+            if prefix.chars().any(char::is_control) {
+                return Err(
+                    "restore subtree prefix must not contain control characters".to_string()
+                );
+            }
+            if prefix.starts_with('/') || prefix.contains("//") {
+                return Err("restore subtree prefix must be a normalized relative path".to_string());
+            }
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err("restore subtree prefix must not be empty".to_string());
+            }
+            validate_compact_rel_path(trimmed)?;
+            Ok(RestoreScope::Subtree {
+                prefix: trimmed.to_string(),
+            })
+        }
+        RestoreScope::SelectedPaths { paths } => {
+            if paths.is_empty() {
+                return Err("restore selected paths must not be empty".to_string());
+            }
+            for p in paths {
+                if p.trim().is_empty() {
+                    return Err("restore selected path must not be empty".to_string());
+                }
+                if p.chars().any(char::is_control) {
+                    return Err(
+                        "restore selected path must not contain control characters".to_string()
+                    );
+                }
+                if p.starts_with('/') || p.ends_with('/') {
+                    return Err(
+                        "restore selected path must be a normalized relative path".to_string()
+                    );
+                }
+                validate_compact_rel_path(p)?;
+            }
+            Ok(RestoreScope::SelectedPaths {
+                paths: paths.clone(),
+            })
+        }
+    }
+}
+
+/// Validate that `scope` matches at least one path in `all_paths`.
+fn validate_scope_against_paths(scope: &RestoreScope, all_paths: &[&str]) -> Result<(), String> {
+    match scope {
+        RestoreScope::FullTree => Ok(()),
+        RestoreScope::Subtree { .. } => {
+            if !all_paths.iter().any(|p| scope.matches(p)) {
+                return Err("restore subtree scope matches no checkpoint paths".to_string());
             }
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "cannot inspect destination '{}': {error}",
-            target.display()
-        )),
-    }
-}
-
-/// Sibling temporary staging path for one streamed restore file.
-fn compact_stage_path(dest_path: &Path) -> PathBuf {
-    let name = dest_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "entry".to_string());
-    dest_path.with_file_name(format!(".{name}.diffspan_restore.tmp"))
-}
-
-/// Whether a compact manifest entry already matches the destination state.
-fn compact_entry_matches_observed(entry: &AnchorManifestEntry, observed: &TargetEntry) -> bool {
-    match entry.kind {
-        SnapshotEntryKind::File => entry.revision.is_some() && entry.revision == observed.revision,
-        SnapshotEntryKind::Directory => observed.is_dir,
-        SnapshotEntryKind::Symlink => {
-            observed.is_link
-                && observed.link_target.is_some()
-                && observed.link_target == entry.link_target
+        RestoreScope::SelectedPaths { paths } => {
+            for p in paths {
+                let prefix = format!("{p}/");
+                if !all_paths
+                    .iter()
+                    .any(|e| *e == p.as_str() || e.starts_with(&prefix))
+                {
+                    return Err(format!(
+                        "restore selected path matches no checkpoint path: {p}"
+                    ));
+                }
+            }
+            Ok(())
         }
-    }
-}
-
-/// Whether the destination holds a newer edit than the compact manifest entry.
-fn compact_is_newer_edit(entry: &AnchorManifestEntry, observed: &TargetEntry) -> bool {
-    match (entry.modified_unix_seconds, observed.modified_unix_seconds) {
-        (Some(snap), Some(dest)) => dest > snap,
-        _ => false,
     }
 }
 
@@ -1027,6 +1286,9 @@ pub struct UnifiedTimeMachine {
     /// Monotonic sequence used to mint unique entry identifiers.
     #[serde(default)]
     next_sequence: u64,
+    /// Checkpoint identifiers explicitly revoked by the caller.
+    #[serde(default)]
+    revoked_checkpoint_ids: BTreeSet<String>,
 }
 
 impl UnifiedTimeMachine {
@@ -1061,6 +1323,68 @@ impl UnifiedTimeMachine {
     #[must_use]
     pub fn entries(&self) -> &[UnifiedTimelineEntry] {
         &self.entries
+    }
+
+    /// Relative slash-normalized file paths captured by `checkpoint_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the anchor identifier is invalid or the anchor
+    /// payload cannot be loaded.
+    pub fn checkpoint_files(&self, checkpoint_id: &str) -> Result<Vec<String>, String> {
+        let anchor = self.load_anchor(checkpoint_id)?;
+        let mut paths: Vec<String> = match anchor {
+            LoadedAnchor::Compact(manifest) => manifest
+                .entries
+                .into_iter()
+                .filter(|entry| entry.kind == SnapshotEntryKind::File)
+                .map(|entry| entry.path)
+                .collect(),
+            LoadedAnchor::Legacy(snapshot) => snapshot
+                .entries
+                .into_iter()
+                .filter(|entry| entry.kind == SnapshotEntryKind::File)
+                .map(|entry| entry.path)
+                .collect(),
+        };
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Revoke `checkpoint_id` from protection summaries and the backing vault.
+    ///
+    /// Returns `Ok(true)` when the checkpoint transitioned from active to
+    /// revoked and `Ok(false)` when it was already revoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identifier is invalid, the anchor or vault
+    /// point cannot be loaded, or persistence fails.
+    pub fn revoke_checkpoint(&mut self, checkpoint_id: &str) -> Result<bool, String> {
+        validate_anchor_id(checkpoint_id)?;
+        let loaded = self.load_anchor(checkpoint_id)?;
+        let mut was_already_revoked = self.is_checkpoint_revoked(checkpoint_id, &loaded);
+        if let LoadedAnchor::Compact(mut manifest) = loaded {
+            let vault = HistoryVault::open(self.vault_path(), CHUNK_SIZE_DEFAULT)?;
+            let point = vault.load_restore_point(&manifest.vault_snapshot_id)?;
+            was_already_revoked |= point.revoked;
+            vault.revoke_snapshot(&manifest.vault_snapshot_id)?;
+            manifest.revoked = true;
+            atomic_write_json(&self.snapshot_path(checkpoint_id)?, &manifest)?;
+        }
+        self.revoked_checkpoint_ids
+            .insert(checkpoint_id.to_string());
+        self.save_atomic()?;
+        Ok(!was_already_revoked)
+    }
+
+    /// Whether `checkpoint_id` is revoked according to local state or anchor.
+    fn is_checkpoint_revoked(&self, checkpoint_id: &str, loaded: &LoadedAnchor) -> bool {
+        if self.revoked_checkpoint_ids.contains(checkpoint_id) {
+            return true;
+        }
+        matches!(loaded, LoadedAnchor::Compact(manifest) if manifest.revoked)
     }
 
     /// Filesystem path of one snapshot blob under `anchors/<id>.json`.
@@ -1241,6 +1565,7 @@ impl UnifiedTimeMachine {
             complete: true,
             vault_snapshot_id: id.clone(),
             entries: manifest_entries,
+            revoked: false,
         };
         let blob_path = self.snapshot_path(&id)?;
         atomic_write_json(&blob_path, &manifest)?;
@@ -1325,8 +1650,11 @@ impl UnifiedTimeMachine {
             if entry.kind == TimelineKind::QuarantineReceipt {
                 continue;
             }
+            if self.revoked_checkpoint_ids.contains(&entry.id) {
+                continue;
+            }
             let complete = match self.load_anchor(&entry.id) {
-                Ok(LoadedAnchor::Compact(manifest)) => manifest.complete,
+                Ok(LoadedAnchor::Compact(manifest)) => !manifest.revoked && manifest.complete,
                 Ok(LoadedAnchor::Legacy(snapshot)) => snapshot.complete,
                 Err(_) => false,
             };
@@ -1352,8 +1680,9 @@ impl UnifiedTimeMachine {
 
     /// Preview restoring `checkpoint_id` into `dest_root` without writing.
     ///
-    /// Compact manifests compare metadata only (zero file bytes loaded);
-    /// legacy [`TreeSnapshot`] blobs build a real [`TargetState`] and run
+    /// Compact manifests verify every selected file against the vault and
+    /// compute planned writes from observed destination revisions; legacy
+    /// [`TreeSnapshot`] blobs build a real [`TargetState`] and run
     /// [`crate::tree_restore_engine::preview_restore`] in full-tree scope.
     /// Existing destination files sharing a relative path are reported as
     /// `conflict_paths`, including newer-edit overwrite blocks. Disk
@@ -1369,14 +1698,89 @@ impl UnifiedTimeMachine {
         dest_root: &Path,
         available_disk_bytes: Option<u64>,
     ) -> Result<CheckpointRestorePreview, String> {
-        match self.load_anchor(checkpoint_id)? {
-            LoadedAnchor::Compact(manifest) => self.preview_compact_manifest(
+        self.preview_checkpoint_restore_with_scope(
+            checkpoint_id,
+            dest_root,
+            &RestoreScope::FullTree,
+            None,
+            available_disk_bytes,
+        )
+    }
+
+    /// Scoped restore preview for `checkpoint_id` into `dest_root`.
+    ///
+    /// `scope` restricts the previewed entries and `authorization` supplies
+    /// explicit per-path overwrite approvals. Compact manifests verify every
+    /// selected file against the vault by streaming chunks into
+    /// [`std::io::sink`] with bounded memory; legacy snapshots delegate to
+    /// [`crate::tree_restore_engine::preview_restore`]. Integrity tamper and
+    /// blocking conditions are surfaced as errors or `blocking_reasons`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint id is invalid, missing, or revoked,
+    /// when the scope cannot be normalized or matched, when the destination
+    /// contains unsafe links, or when integrity verification fails.
+    pub fn preview_checkpoint_restore_with_scope(
+        &self,
+        checkpoint_id: &str,
+        dest_root: &Path,
+        scope: &RestoreScope,
+        authorization: Option<&RestoreAuthorization>,
+        available_disk_bytes: Option<u64>,
+    ) -> Result<CheckpointRestorePreview, String> {
+        let loaded = self.load_anchor(checkpoint_id)?;
+        if self.is_checkpoint_revoked(checkpoint_id, &loaded) {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` has been revoked and cannot restore"
+            ));
+        }
+        let normalized_scope = normalize_restore_scope(scope)?;
+        let auth = authorization.cloned().unwrap_or_default();
+        match loaded {
+            LoadedAnchor::Compact(manifest) => self.preview_compact_manifest_with_scope(
                 checkpoint_id,
                 &manifest,
                 dest_root,
+                &normalized_scope,
+                &auth,
                 available_disk_bytes,
             ),
             LoadedAnchor::Legacy(snapshot) => {
+                if !snapshot.complete {
+                    return Err(format!(
+                        "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+                    ));
+                }
+                let all_paths: Vec<&str> = snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                validate_scope_against_paths(&normalized_scope, &all_paths)?;
+                let selected_entries: Vec<_> = snapshot
+                    .entries
+                    .iter()
+                    .filter(|entry| normalized_scope.matches(&entry.path))
+                    .collect();
+                for entry in &selected_entries {
+                    validate_compact_rel_path(&entry.path)?;
+                    ensure_no_symlink_or_reparse_ancestors(dest_root, &entry.path)?;
+                }
+                if dest_root.exists() {
+                    let meta = fs::symlink_metadata(dest_root).map_err(|error| {
+                        format!(
+                            "failed to inspect destination root `{}`: {error}",
+                            dest_root.display()
+                        )
+                    })?;
+                    if is_link_or_reparse(&meta) || !meta.is_dir() {
+                        return Err(format!(
+                            "destination root `{}` must be a regular directory",
+                            dest_root.display()
+                        ));
+                    }
+                }
                 let target = if dest_root.exists() {
                     destination_state(dest_root)
                 } else {
@@ -1385,161 +1789,424 @@ impl UnifiedTimeMachine {
                         entries: Vec::new(),
                     }
                 };
-                let report = match preview_restore(
-                    &snapshot,
-                    &target,
-                    &RestoreScope::FullTree,
-                    &RestoreAuthorization::default(),
-                ) {
-                    Ok(report) => Some(report),
-                    Err(PreviewError::EmptyScope) => None,
+                let report = match preview_restore(&snapshot, &target, &normalized_scope, &auth) {
+                    Ok(report) => report,
                     Err(PreviewError::IncompleteSnapshot) => {
                         return Err(format!(
                             "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
                         ));
                     }
+                    Err(PreviewError::EmptyScope) => {
+                        if !matches!(normalized_scope, RestoreScope::FullTree) {
+                            return Err(format!(
+                                "checkpoint `{checkpoint_id}` restore scope selects no entries"
+                            ));
+                        }
+                        return Ok(CheckpointRestorePreview {
+                            checkpoint_id: checkpoint_id.to_string(),
+                            file_count: 0,
+                            required_bytes: 0,
+                            available_disk_bytes,
+                            disk_space_sufficient: available_disk_bytes.map(|_| true),
+                            conflict_paths: Vec::new(),
+                            can_restore_to_new_dir: false,
+                            format: "legacy".to_string(),
+                            scope: Some(normalized_scope),
+                            blocked: false,
+                            blocking_reasons: Vec::new(),
+                            already_present: Vec::new(),
+                            planned_paths: Vec::new(),
+                        });
+                    }
                 };
-                let snapshot_file_paths: BTreeSet<String> = snapshot
-                    .entries
+                if report.blocking_reasons.iter().any(|reason| {
+                    reason.contains("manifest digest mismatch")
+                        || reason.contains("manifest content mismatch")
+                }) {
+                    return Err(format!(
+                        "checkpoint `{checkpoint_id}` integrity check failed: {}",
+                        report.blocking_reasons.join("; ")
+                    ));
+                }
+                let selected_file_paths: BTreeSet<String> = selected_entries
                     .iter()
                     .filter(|entry| entry.kind == SnapshotEntryKind::File)
                     .map(|entry| entry.path.clone())
                     .collect();
-                let mut conflict_paths: BTreeSet<String> = target
-                    .entries
+                let mut blocking_reasons = report.blocking_reasons;
+                let mut conflict_paths: BTreeSet<String> = report
+                    .overwrite_blocks
                     .iter()
-                    .filter(|observed| {
-                        !observed.is_dir && snapshot_file_paths.contains(&observed.path)
-                    })
-                    .map(|observed| observed.path.clone())
+                    .map(|block| block.path.clone())
                     .collect();
-                if let Some(report) = &report {
-                    for block in &report.overwrite_blocks {
-                        conflict_paths.insert(block.path.clone());
+                for entry in &selected_entries {
+                    if entry.kind != SnapshotEntryKind::File {
+                        continue;
+                    }
+                    let dest_path = dest_root.join(&entry.path);
+                    if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+                        if diff_local::is_cloud_placeholder(&meta) {
+                            conflict_paths.insert(entry.path.clone());
+                            blocking_reasons.push(format!(
+                                "destination `{}` is a dehydrated cloud placeholder and will not be opened",
+                                entry.path
+                            ));
+                        } else if is_link_or_reparse(&meta) || meta.is_dir() {
+                            conflict_paths.insert(entry.path.clone());
+                            blocking_reasons.push(format!(
+                                "destination `{}` is a directory, symlink, or reparse point",
+                                entry.path
+                            ));
+                        }
                     }
                 }
-                let required_bytes = report.as_ref().map_or(0, |report| report.required_bytes);
+                let blocked = !blocking_reasons.is_empty() || !conflict_paths.is_empty();
+                let planned_paths: Vec<String> = report
+                    .planned_entries
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect();
+                let already_present = report.already_present;
+                let required_bytes = report.required_bytes;
                 let disk_space_sufficient =
                     available_disk_bytes.map(|available| available >= required_bytes);
                 Ok(CheckpointRestorePreview {
                     checkpoint_id: checkpoint_id.to_string(),
-                    file_count: snapshot_file_paths.len(),
+                    file_count: selected_file_paths.len(),
                     required_bytes,
                     available_disk_bytes,
                     disk_space_sufficient,
                     conflict_paths: conflict_paths.into_iter().collect(),
-                    can_restore_to_new_dir: snapshot.complete && !snapshot.entries.is_empty(),
+                    can_restore_to_new_dir: snapshot.complete && !selected_entries.is_empty(),
+                    format: "legacy".to_string(),
+                    scope: Some(normalized_scope),
+                    blocked,
+                    blocking_reasons,
+                    already_present,
+                    planned_paths,
                 })
             }
         }
     }
 
-    /// Metadata-only preview for a compact [`AnchorManifest`].
-    fn preview_compact_manifest(
+    /// Scoped metadata-only preview for a compact [`AnchorManifest`].
+    ///
+    /// Verifies every selected file against the vault by streaming chunks into
+    /// [`std::io::sink`] with bounded memory, then compares observed
+    /// destination revisions before planning writes or conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest is incomplete or revoked, when the
+    /// vault restore point is incomplete or revoked, when the scope cannot be
+    /// matched, when path validation fails, or when vault verification fails.
+    fn preview_compact_manifest_with_scope(
         &self,
         checkpoint_id: &str,
         manifest: &AnchorManifest,
         dest_root: &Path,
+        scope: &RestoreScope,
+        authorization: &RestoreAuthorization,
         available_disk_bytes: Option<u64>,
     ) -> Result<CheckpointRestorePreview, String> {
-        if !manifest.complete {
+        if !manifest.complete || manifest.revoked {
             return Err(format!(
-                "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+                "checkpoint `{checkpoint_id}` snapshot is incomplete or revoked and cannot restore"
             ));
         }
-        let target = if dest_root.exists() {
-            destination_state(dest_root)
-        } else {
-            TargetState {
-                root: dest_root.to_path_buf(),
-                entries: Vec::new(),
+        let vault = HistoryVault::open(self.vault_path(), CHUNK_SIZE_DEFAULT)?;
+        let point = vault.load_restore_point(&manifest.vault_snapshot_id)?;
+        if !point.complete || point.revoked {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` vault restore point is incomplete or revoked"
+            ));
+        }
+        verify_compact_manifest_vault_bijection(checkpoint_id, manifest, &point)?;
+        let all_paths: Vec<&str> = manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        validate_scope_against_paths(scope, &all_paths)?;
+        let selected_entries: Vec<&AnchorManifestEntry> = manifest
+            .entries
+            .iter()
+            .filter(|entry| scope.matches(&entry.path))
+            .collect();
+        if dest_root.exists() {
+            let meta = fs::symlink_metadata(dest_root).map_err(|error| {
+                format!(
+                    "failed to inspect destination root `{}`: {error}",
+                    dest_root.display()
+                )
+            })?;
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "destination root `{}` must be a regular directory",
+                    dest_root.display()
+                ));
             }
-        };
-        let target_by_path: BTreeMap<&str, &TargetEntry> = target
+        }
+        let vault_by_path: BTreeMap<&str, &SnapshotFileEntry> = point
             .entries
             .iter()
-            .map(|observed| (observed.path.as_str(), observed))
+            .map(|entry| (entry.rel_path.as_str(), entry))
             .collect();
-        let snapshot_file_paths: BTreeSet<String> = manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == SnapshotEntryKind::File)
-            .map(|entry| entry.path.clone())
-            .collect();
+        let mut conflict_paths: BTreeSet<String> = BTreeSet::new();
+        let mut blocking_reasons: Vec<String> = Vec::new();
+        let mut already_present: Vec<String> = Vec::new();
+        let mut planned_paths: Vec<String> = Vec::new();
         let mut required_bytes: u64 = 0;
-        let mut overwrite_block_paths: BTreeSet<String> = BTreeSet::new();
-        for entry in &manifest.entries {
-            if entry.kind == SnapshotEntryKind::File && entry.revision.is_none() {
-                // Missing original: excluded from executable bytes, mirroring
-                // `preview_restore`.
+        let mut file_count: usize = 0;
+        for entry in &selected_entries {
+            let segments = validate_compact_rel_path(&entry.path)?;
+            ensure_no_symlink_or_reparse_ancestors(dest_root, &entry.path)?;
+            if entry.kind == SnapshotEntryKind::Symlink {
+                return Err(format!(
+                    "compact manifest symlink entry `{}` is not restorable",
+                    entry.path
+                ));
+            }
+            if entry.kind != SnapshotEntryKind::File {
                 continue;
             }
-            match target_by_path.get(entry.path.as_str()) {
-                None => {
-                    if entry.kind == SnapshotEntryKind::File {
-                        required_bytes = required_bytes.saturating_add(entry.size_bytes);
+            file_count += 1;
+            let vault_entry = vault_by_path.get(entry.path.as_str()).ok_or_else(|| {
+                format!(
+                    "compact manifest entry `{}` is missing from the vault restore point",
+                    entry.path
+                )
+            })?;
+            if vault_entry.kind != StoredEntryKind::RegularFile {
+                return Err(format!(
+                    "compact manifest entry `{}` is not a regular file in the vault",
+                    entry.path
+                ));
+            }
+            if vault_entry.byte_len != entry.size_bytes
+                || entry.revision != vault_entry.content_revision
+            {
+                return Err(format!(
+                    "compact manifest entry `{}` does not match vault metadata",
+                    entry.path
+                ));
+            }
+            let _verified =
+                vault.stream_entry_chunks_to_writer(vault_entry, &mut std::io::sink())?;
+            let dest_path = join_compact_segments(dest_root, &segments);
+            match fs::symlink_metadata(&dest_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    required_bytes = required_bytes.saturating_add(entry.size_bytes);
+                    planned_paths.push(entry.path.clone());
+                }
+                Ok(meta) => {
+                    if diff_local::is_cloud_placeholder(&meta) {
+                        conflict_paths.insert(entry.path.clone());
+                        blocking_reasons.push(format!(
+                            "destination `{}` is a dehydrated cloud placeholder and will not be opened",
+                            entry.path
+                        ));
+                    } else if is_link_or_reparse(&meta) || meta.is_dir() {
+                        conflict_paths.insert(entry.path.clone());
+                        blocking_reasons.push(format!(
+                            "destination `{}` is a directory, symlink, or reparse point",
+                            entry.path
+                        ));
+                    } else {
+                        let file = fs::File::open(&dest_path).map_err(|error| {
+                            format!(
+                                "failed to open destination `{}`: {error}",
+                                dest_path.display()
+                            )
+                        })?;
+                        let observed_rev = ContentRevision::of_reader(file).map_err(|error| {
+                            format!(
+                                "failed to hash destination `{}`: {error}",
+                                dest_path.display()
+                            )
+                        })?;
+                        if entry.revision.as_ref() == Some(&observed_rev)
+                            && meta.len() == entry.size_bytes
+                        {
+                            already_present.push(entry.path.clone());
+                        } else if authorization
+                            .is_overwrite_authorized(&entry.path, Some(&observed_rev))
+                        {
+                            required_bytes = required_bytes.saturating_add(entry.size_bytes);
+                            planned_paths.push(entry.path.clone());
+                        } else {
+                            conflict_paths.insert(entry.path.clone());
+                            blocking_reasons.push(format!(
+                                "overwrite requires explicit per-path target revision authorization: {}",
+                                entry.path
+                            ));
+                        }
                     }
                 }
-                Some(observed) => {
-                    if compact_entry_matches_observed(entry, observed) {
-                        continue;
-                    }
-                    if compact_is_newer_edit(entry, observed) {
-                        overwrite_block_paths.insert(entry.path.clone());
-                        continue;
-                    }
-                    if entry.kind == SnapshotEntryKind::File {
-                        required_bytes = required_bytes.saturating_add(entry.size_bytes);
-                    }
+                Err(error) => {
+                    return Err(format!(
+                        "failed to inspect destination `{}`: {error}",
+                        dest_path.display()
+                    ));
                 }
             }
         }
-        let mut conflict_paths: BTreeSet<String> = target
-            .entries
-            .iter()
-            .filter(|observed| !observed.is_dir && snapshot_file_paths.contains(&observed.path))
-            .map(|observed| observed.path.clone())
-            .collect();
-        conflict_paths.extend(overwrite_block_paths);
         let disk_space_sufficient =
             available_disk_bytes.map(|available| available >= required_bytes);
         Ok(CheckpointRestorePreview {
             checkpoint_id: checkpoint_id.to_string(),
-            file_count: snapshot_file_paths.len(),
+            file_count,
             required_bytes,
             available_disk_bytes,
             disk_space_sufficient,
             conflict_paths: conflict_paths.into_iter().collect(),
-            can_restore_to_new_dir: manifest.complete && !manifest.entries.is_empty(),
+            can_restore_to_new_dir: manifest.complete
+                && !manifest.revoked
+                && !selected_entries.is_empty(),
+            format: "compact".to_string(),
+            scope: Some(scope.clone()),
+            blocked: !blocking_reasons.is_empty(),
+            blocking_reasons,
+            already_present,
+            planned_paths,
         })
     }
 
     /// Execute a restore of `checkpoint_id` into `dest_root`.
     ///
-    /// Compact manifests stream each verified vault file chunk-by-chunk into a
-    /// sibling `.tmp` staging file, atomically rename it into place, and then
-    /// re-read the destination with [`ContentRevision::of_reader`] to verify
-    /// exact digest and byte length. Legacy [`TreeSnapshot`] blobs delegate to
+    /// Delegates to [`Self::restore_checkpoint_with_scope`] with
+    /// [`RestoreScope::FullTree`] and no overwrite authorization. Compact
+    /// manifests stream each verified vault file chunk-by-chunk into a
+    /// uniquely named staging file, publish it atomically without overwriting
+    /// existing destinations, and re-read the destination with
+    /// [`ContentRevision::of_reader`] to verify exact digest and byte length.
+    /// Legacy [`TreeSnapshot`] blobs delegate to
     /// [`crate::tree_restore_engine::execute_staged_restore`] plus a bytewise
     /// readback.
     ///
     /// # Errors
     ///
     /// Returns an error when the checkpoint snapshot is missing/corrupt or
-    /// incomplete, the vault snapshot is not restorable, a path/symlink safety
-    /// check fails, a chunk fails verification, a write fails, completion is
-    /// not verified, or final readback differs.
+    /// incomplete, the checkpoint is revoked, the vault snapshot is not
+    /// restorable, a path/symlink safety check fails, a chunk fails
+    /// verification, a write fails, completion is not verified, or final
+    /// readback differs.
     pub fn restore_checkpoint_to_dir(
         &self,
         checkpoint_id: &str,
         dest_root: &Path,
     ) -> Result<RestoreOutcome, String> {
-        match self.load_anchor(checkpoint_id)? {
-            LoadedAnchor::Compact(manifest) => {
-                self.restore_compact_anchor(checkpoint_id, &manifest, dest_root)
-            }
+        self.restore_checkpoint_with_scope(checkpoint_id, dest_root, &RestoreScope::FullTree, None)
+    }
+
+    /// Execute a restore of one selected relative path from `checkpoint_id`
+    /// into `dest_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as
+    /// [`Self::restore_checkpoint_with_scope`].
+    pub fn restore_checkpoint_file(
+        &self,
+        checkpoint_id: &str,
+        rel_path: &str,
+        dest_root: &Path,
+        authorization: Option<&RestoreAuthorization>,
+    ) -> Result<RestoreOutcome, String> {
+        if rel_path.trim().is_empty()
+            || rel_path.chars().any(char::is_control)
+            || rel_path.starts_with('/')
+            || rel_path.ends_with('/')
+            || validate_compact_rel_path(rel_path).is_err()
+        {
+            return Err(format!(
+                "invalid_scope: invalid single-file path `{rel_path}`"
+            ));
+        }
+        validate_anchor_id(checkpoint_id)?;
+        let loaded = self.load_anchor(checkpoint_id)?;
+        if self.is_checkpoint_revoked(checkpoint_id, &loaded) {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` has been revoked and cannot restore"
+            ));
+        }
+        let files = self.checkpoint_files(checkpoint_id)?;
+        if !files.iter().any(|f| f.as_str() == rel_path) {
+            return Err(
+                "invalid_scope: restore_checkpoint_file requires an exact file path, not a directory prefix"
+                    .to_string(),
+            );
+        }
+        self.restore_checkpoint_with_scope(
+            checkpoint_id,
+            dest_root,
+            &RestoreScope::SelectedPaths {
+                paths: vec![rel_path.to_string()],
+            },
+            authorization,
+        )
+    }
+
+    /// Execute a scoped restore of `checkpoint_id` into `dest_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint id is invalid, the checkpoint is
+    /// missing, revoked or incomplete, the scope matches no entries, a
+    /// path/symlink safety check fails, a vault chunk fails verification, a
+    /// write fails, completion is not verified, or final readback differs.
+    pub fn restore_checkpoint_with_scope(
+        &self,
+        checkpoint_id: &str,
+        dest_root: &Path,
+        scope: &RestoreScope,
+        authorization: Option<&RestoreAuthorization>,
+    ) -> Result<RestoreOutcome, String> {
+        validate_anchor_id(checkpoint_id)?;
+        let loaded = self.load_anchor(checkpoint_id)?;
+        if self.is_checkpoint_revoked(checkpoint_id, &loaded) {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` has been revoked and cannot restore"
+            ));
+        }
+        let normalized_scope = normalize_restore_scope(scope)?;
+        let auth = authorization.cloned().unwrap_or_default();
+        match loaded {
+            LoadedAnchor::Compact(manifest) => self.restore_compact_anchor_with_scope(
+                checkpoint_id,
+                &manifest,
+                dest_root,
+                &normalized_scope,
+                &auth,
+            ),
             LoadedAnchor::Legacy(snapshot) => {
-                validate_anchor_id(checkpoint_id)?;
+                if !snapshot.complete {
+                    return Err(format!(
+                        "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
+                    ));
+                }
+                let all_paths: Vec<&str> = snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                validate_scope_against_paths(&normalized_scope, &all_paths)?;
+                let dest_invalid = fs::symlink_metadata(dest_root)
+                    .map(|meta| is_link_or_reparse(&meta) || !meta.is_dir())
+                    .unwrap_or(false);
+                if dest_invalid {
+                    return Err(format!(
+                        "restore destination `{}` is not a regular directory",
+                        dest_root.display()
+                    ));
+                }
+                for entry in &snapshot.entries {
+                    if !normalized_scope.matches(&entry.path) {
+                        continue;
+                    }
+                    validate_compact_rel_path(&entry.path)?;
+                    ensure_no_symlink_or_reparse_ancestors(dest_root, &entry.path)?;
+                }
                 let checkpoint_dir = self
                     .state_dir
                     .join(RESTORE_CHECKPOINTS_DIR_NAME)
@@ -1548,8 +2215,8 @@ impl UnifiedTimeMachine {
                     &snapshot,
                     dest_root,
                     &checkpoint_dir,
-                    &RestoreScope::FullTree,
-                    &RestoreAuthorization::default(),
+                    &normalized_scope,
+                    &auth,
                     &FaultInjection::default(),
                 )
                 .map_err(|error| format!("restore checkpoint `{checkpoint_id}` failed: {error}"))?;
@@ -1559,7 +2226,9 @@ impl UnifiedTimeMachine {
                     ));
                 }
                 for entry in &snapshot.entries {
-                    if entry.kind != SnapshotEntryKind::File {
+                    if entry.kind != SnapshotEntryKind::File
+                        || !normalized_scope.matches(&entry.path)
+                    {
                         continue;
                     }
                     let Some(expected) = entry.content.as_deref() else {
@@ -1576,39 +2245,65 @@ impl UnifiedTimeMachine {
                         ));
                     }
                 }
+                let _ = fs::remove_file(
+                    checkpoint_dir.join(crate::tree_restore_engine::CHECKPOINT_FILE_NAME),
+                );
                 Ok(outcome)
             }
         }
     }
 
-    /// Streaming restore for a compact [`AnchorManifest`].
-    fn restore_compact_anchor(
+    /// Streaming scoped restore for a compact [`AnchorManifest`].
+    fn restore_compact_anchor_with_scope(
         &self,
         checkpoint_id: &str,
         manifest: &AnchorManifest,
         dest_root: &Path,
+        scope: &RestoreScope,
+        authorization: &RestoreAuthorization,
     ) -> Result<RestoreOutcome, String> {
-        validate_anchor_id(checkpoint_id)?;
         if !manifest.complete {
             return Err(format!(
                 "checkpoint `{checkpoint_id}` snapshot is incomplete and cannot restore"
             ));
         }
-        if manifest.entries.is_empty() {
+        if manifest.revoked {
+            return Err(format!(
+                "checkpoint `{checkpoint_id}` has been revoked and cannot restore"
+            ));
+        }
+        let all_paths: Vec<&str> = manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        validate_scope_against_paths(scope, &all_paths)?;
+        let selected_entries: Vec<&AnchorManifestEntry> = manifest
+            .entries
+            .iter()
+            .filter(|entry| scope.matches(&entry.path))
+            .collect();
+        if selected_entries.is_empty() {
             return Err(format!(
                 "restore checkpoint `{checkpoint_id}` failed: scope matches no snapshot entries"
             ));
         }
-        let checkpoint_dir = self
-            .state_dir
-            .join(RESTORE_CHECKPOINTS_DIR_NAME)
-            .join(checkpoint_id);
         let vault = HistoryVault::open(self.vault_path(), CHUNK_SIZE_DEFAULT)?;
         let point = vault.load_restore_point(&manifest.vault_snapshot_id)?;
-        if !vault.is_restorable(&manifest.vault_snapshot_id)? {
+        if !point.complete || point.revoked {
             return Err(format!(
                 "restore checkpoint `{checkpoint_id}` snapshot is not restorable \
-                 (incomplete, revoked, or missing/corrupted chunks)"
+                 (incomplete or revoked)"
+            ));
+        }
+        verify_compact_manifest_vault_bijection(checkpoint_id, manifest, &point)?;
+        let dest_invalid = fs::symlink_metadata(dest_root)
+            .map(|meta| is_link_or_reparse(&meta) || !meta.is_dir())
+            .unwrap_or(false);
+        if dest_invalid {
+            return Err(format!(
+                "restore destination `{}` is not a regular directory",
+                dest_root.display()
             ));
         }
         let vault_by_path: BTreeMap<&str, &SnapshotFileEntry> = point
@@ -1617,31 +2312,39 @@ impl UnifiedTimeMachine {
             .map(|entry| (entry.rel_path.as_str(), entry))
             .collect();
 
-        // Phase zero: validate every relative path and pre-check existing
-        // destination components/symlinks before writing anything.
-        let mut path_segments: Vec<Vec<String>> = Vec::with_capacity(manifest.entries.len());
-        for entry in &manifest.entries {
+        // Phase zero: 100% read-only. Never create a directory or write a byte
+        // in `dest_root` until every selected entry passes preflight.
+        enum CompactPlanAction {
+            Create,
+            SkipAlreadyPresent,
+            AuthorizedReplace,
+            EnsureDir,
+        }
+        struct CompactPlanItem<'a> {
+            entry: &'a AnchorManifestEntry,
+            segments: Vec<String>,
+            vault_entry: Option<&'a SnapshotFileEntry>,
+            action: CompactPlanAction,
+        }
+        let mut plan: Vec<CompactPlanItem<'_>> = Vec::with_capacity(selected_entries.len());
+        for &entry in &selected_entries {
             let segments = validate_compact_rel_path(&entry.path)?;
-            path_segments.push(segments);
-        }
-        for (entry, segments) in manifest.entries.iter().zip(&path_segments) {
-            preflight_compact_destination(dest_root, entry, segments)?;
-        }
-
-        // Phase one: stream each regular file into a sibling staging file,
-        // verify via destination readback and atomically rename into place.
-        let mut verified_entries: Vec<String> = Vec::with_capacity(manifest.entries.len());
-        for (entry, segments) in manifest.entries.iter().zip(&path_segments) {
+            ensure_no_symlink_or_reparse_ancestors(dest_root, &entry.path)?;
+            preflight_compact_destination(dest_root, entry, &segments)?;
             match entry.kind {
-                SnapshotEntryKind::Directory => {
-                    ensure_compact_dir_chain(dest_root, segments)?;
-                    verified_entries.push(entry.path.clone());
-                }
                 SnapshotEntryKind::Symlink => {
                     return Err(format!(
                         "restore checkpoint entry `{}` is a symlink reference and cannot be restored",
                         entry.path
                     ));
+                }
+                SnapshotEntryKind::Directory => {
+                    plan.push(CompactPlanItem {
+                        entry,
+                        segments,
+                        vault_entry: None,
+                        action: CompactPlanAction::EnsureDir,
+                    });
                 }
                 SnapshotEntryKind::File => {
                     let Some(vault_entry) = vault_by_path.get(entry.path.as_str()).copied() else {
@@ -1666,16 +2369,121 @@ impl UnifiedTimeMachine {
                             entry.path, manifest.vault_snapshot_id
                         ));
                     }
-                    let parent_segments = &segments[..segments.len().saturating_sub(1)];
-                    ensure_compact_dir_chain(dest_root, parent_segments)?;
-                    let dest_path = join_compact_segments(dest_root, segments);
-                    ensure_compact_destination_regular(&dest_path, &entry.path)?;
-                    let stage_path = compact_stage_path(&dest_path);
-                    let _ = fs::remove_file(&stage_path);
-                    {
-                        let mut stage_file = fs::File::create(&stage_path).map_err(|error| {
-                            format!("create staging file {}: {error}", stage_path.display())
+                    vault
+                        .stream_entry_chunks_to_writer(vault_entry, &mut std::io::sink())
+                        .map_err(|error| {
+                            format!(
+                                "restore checkpoint `{checkpoint_id}` entry `{}` failed verification: {error}",
+                                entry.path
+                            )
                         })?;
+                    let dest_path = join_compact_segments(dest_root, &segments);
+                    let action = match fs::symlink_metadata(&dest_path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            CompactPlanAction::Create
+                        }
+                        Ok(meta) => {
+                            if is_link_or_reparse(&meta) || meta.is_dir() {
+                                return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` is not a regular file",
+                                    entry.path
+                                ));
+                            }
+                            if diff_local::is_cloud_placeholder(&meta) {
+                                return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` is a cloud placeholder; refusing to hydrate it during restore",
+                                    entry.path
+                                ));
+                            }
+                            let reader = fs::File::open(&dest_path).map_err(|error| {
+                                format!("inspect destination `{}`: {error}", dest_path.display())
+                            })?;
+                            let observed_rev =
+                                ContentRevision::of_reader(reader).map_err(|error| {
+                                    format!(
+                                        "inspect destination `{}`: {error}",
+                                        dest_path.display()
+                                    )
+                                })?;
+                            if entry.revision.as_ref() == Some(&observed_rev)
+                                && meta.len() == entry.size_bytes
+                            {
+                                CompactPlanAction::SkipAlreadyPresent
+                            } else if authorization
+                                .is_overwrite_authorized(&entry.path, Some(&observed_rev))
+                            {
+                                CompactPlanAction::AuthorizedReplace
+                            } else {
+                                return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` differs and lacks explicit target-revision overwrite authorization",
+                                    entry.path
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "inspect destination `{}`: {error}",
+                                dest_path.display()
+                            ));
+                        }
+                    };
+                    plan.push(CompactPlanItem {
+                        entry,
+                        segments,
+                        vault_entry: Some(vault_entry),
+                        action,
+                    });
+                }
+            }
+        }
+
+        // Phase one: stream verified payloads into unique staging files and
+        // publish them atomically.
+        let checkpoint_dir = self
+            .state_dir
+            .join(RESTORE_CHECKPOINTS_DIR_NAME)
+            .join(checkpoint_id);
+        let mut verified_entries: Vec<String> = Vec::new();
+        let mut skipped_already_present: Vec<String> = Vec::new();
+        let planned_file_paths: Vec<String> = plan
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.action,
+                    CompactPlanAction::Create | CompactPlanAction::AuthorizedReplace
+                )
+            })
+            .map(|item| item.entry.path.clone())
+            .collect();
+        let phase_one_result = (|| -> Result<(), String> {
+            for CompactPlanItem {
+                entry,
+                segments,
+                vault_entry,
+                action,
+            } in plan
+            {
+                match action {
+                    CompactPlanAction::EnsureDir => {
+                        ensure_compact_dir_chain(dest_root, &segments)?;
+                    }
+                    CompactPlanAction::SkipAlreadyPresent => {
+                        skipped_already_present.push(entry.path.clone());
+                    }
+                    CompactPlanAction::Create => {
+                        let Some(vault_entry) = vault_entry else {
+                            return Err(format!(
+                            "restore checkpoint `{checkpoint_id}` entry `{}` has no vault payload",
+                            entry.path
+                        ));
+                        };
+                        let parent_segments = &segments[..segments.len().saturating_sub(1)];
+                        ensure_compact_dir_chain(dest_root, parent_segments)?;
+                        let dest_path = join_compact_segments(dest_root, &segments);
+                        let (stage_path, mut stage_file) = create_unique_stage_file(&dest_path)
+                            .map_err(|error| {
+                                format!("create staging file for `{}`: {error}", entry.path)
+                            })?;
                         if let Err(error) =
                             vault.stream_entry_chunks_to_writer(vault_entry, &mut stage_file)
                         {
@@ -1686,80 +2494,156 @@ impl UnifiedTimeMachine {
                                 entry.path
                             ));
                         }
-                        if let Err(error) = stage_file.flush() {
+                        if let Err(error) = stage_file.sync_all() {
                             drop(stage_file);
                             let _ = fs::remove_file(&stage_path);
                             return Err(format!(
-                                "flush staging file {}: {error}",
+                                "sync staging file {}: {error}",
                                 stage_path.display()
                             ));
                         }
+                        drop(stage_file);
+                        publish_compact_stage_no_overwrite(&stage_path, &dest_path, &entry.path)?;
+                        verify_restored_compact_file(&dest_path, entry)?;
+                        apply_compact_file_permissions(&dest_path, entry, vault_entry.readonly)?;
+                        verified_entries.push(entry.path.clone());
                     }
-                    if entry.mode == EntryMode::ReadOnly || vault_entry.readonly {
-                        let mut permissions = fs::metadata(&stage_path)
-                            .map_err(|error| {
-                                format!("stat staging {}: {error}", stage_path.display())
-                            })?
-                            .permissions();
-                        permissions.set_readonly(true);
-                        fs::set_permissions(&stage_path, permissions).map_err(|error| {
-                            let _ = fs::remove_file(&stage_path);
-                            format!("set readonly on staging {}: {error}", stage_path.display())
-                        })?;
-                    }
-                    // Clear a readonly destination attribute so the atomic
-                    // replace can succeed on Windows.
-                    if let Ok(meta) = fs::symlink_metadata(&dest_path) {
-                        if !is_link_or_reparse(&meta) && meta.permissions().readonly() {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let mut permissions = meta.permissions();
-                                permissions.set_mode(permissions.mode() | 0o200);
-                                let _ = fs::set_permissions(&dest_path, permissions);
-                            }
-                            #[cfg(windows)]
-                            #[allow(clippy::permissions_set_readonly_false)]
-                            {
-                                let mut permissions = meta.permissions();
-                                permissions.set_readonly(false);
-                                let _ = fs::set_permissions(&dest_path, permissions);
-                            }
-                        }
-                    }
-                    fs::rename(&stage_path, &dest_path).map_err(|error| {
-                        let _ = fs::remove_file(&stage_path);
-                        format!(
-                            "rename {} -> {}: {error}",
-                            stage_path.display(),
-                            dest_path.display()
-                        )
-                    })?;
-                    let verify_reader = fs::File::open(&dest_path).map_err(|error| {
-                        format!("readback open {}: {error}", dest_path.display())
-                    })?;
-                    let actual_revision = ContentRevision::of_reader(verify_reader)
-                        .map_err(|error| format!("readback {}: {error}", dest_path.display()))?;
-                    let actual_len = fs::metadata(&dest_path)
-                        .map_err(|error| format!("stat {}: {error}", dest_path.display()))?
-                        .len();
-                    if actual_len != entry.size_bytes {
-                        return Err(format!(
-                            "readback length mismatch at `{}`: expected {} bytes, got {actual_len}",
-                            entry.path, entry.size_bytes
-                        ));
-                    }
-                    if let Some(expected) = &entry.revision {
-                        if &actual_revision != expected {
+                    CompactPlanAction::AuthorizedReplace => {
+                        let Some(vault_entry) = vault_entry else {
                             return Err(format!(
-                                "readback revision mismatch at `{}`: expected {}, got {}",
-                                entry.path, expected.0, actual_revision.0
+                            "restore checkpoint `{checkpoint_id}` entry `{}` has no vault payload",
+                            entry.path
+                        ));
+                        };
+                        let parent_segments = &segments[..segments.len().saturating_sub(1)];
+                        ensure_compact_dir_chain(dest_root, parent_segments)?;
+                        let dest_path = join_compact_segments(dest_root, &segments);
+                        let (stage_path, mut stage_file) = create_unique_stage_file(&dest_path)
+                            .map_err(|error| {
+                                format!("create staging file for `{}`: {error}", entry.path)
+                            })?;
+                        if let Err(error) =
+                            vault.stream_entry_chunks_to_writer(vault_entry, &mut stage_file)
+                        {
+                            drop(stage_file);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(format!(
+                                "restore checkpoint `{checkpoint_id}` entry `{}` failed: {error}",
+                                entry.path
                             ));
                         }
+                        if let Err(error) = stage_file.sync_all() {
+                            drop(stage_file);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(format!(
+                                "sync staging file {}: {error}",
+                                stage_path.display()
+                            ));
+                        }
+                        drop(stage_file);
+
+                        // Drift re-check immediately before replacing `dest_path`.
+                        match fs::symlink_metadata(&dest_path) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                publish_compact_stage_no_overwrite(
+                                    &stage_path,
+                                    &dest_path,
+                                    &entry.path,
+                                )?;
+                            }
+                            Ok(meta) => {
+                                if is_link_or_reparse(&meta) || meta.is_dir() {
+                                    let _ = fs::remove_file(&stage_path);
+                                    return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` is not a regular file",
+                                    entry.path
+                                ));
+                                }
+                                if diff_local::is_cloud_placeholder(&meta) {
+                                    let _ = fs::remove_file(&stage_path);
+                                    return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` is a cloud placeholder; refusing to hydrate it during restore",
+                                    entry.path
+                                ));
+                                }
+                                let reader = fs::File::open(&dest_path).map_err(|error| {
+                                    let _ = fs::remove_file(&stage_path);
+                                    format!(
+                                        "inspect destination `{}`: {error}",
+                                        dest_path.display()
+                                    )
+                                })?;
+                                let current_rev =
+                                    ContentRevision::of_reader(reader).map_err(|error| {
+                                        let _ = fs::remove_file(&stage_path);
+                                        format!(
+                                            "inspect destination `{}`: {error}",
+                                            dest_path.display()
+                                        )
+                                    })?;
+                                if !authorization
+                                    .is_overwrite_authorized(&entry.path, Some(&current_rev))
+                                {
+                                    let _ = fs::remove_file(&stage_path);
+                                    return Err(format!(
+                                    "restore checkpoint `{checkpoint_id}` blocked: destination `{}` drifted from authorized revision",
+                                    entry.path
+                                ));
+                                }
+                                let original_permissions = meta.permissions();
+                                let was_readonly = original_permissions.readonly();
+                                let clear_result: std::io::Result<()> = if was_readonly {
+                                    clear_compact_readonly_for_replace(&dest_path, &meta)
+                                } else {
+                                    Ok(())
+                                };
+                                if let Err(error) = clear_result {
+                                    let _ = fs::remove_file(&stage_path);
+                                    return Err(format!(
+                                        "clear read-only attribute on `{}`: {error}",
+                                        dest_path.display()
+                                    ));
+                                }
+                                if let Err(error) = fs::rename(&stage_path, &dest_path) {
+                                    let _ = fs::remove_file(&stage_path);
+                                    if was_readonly && fs::symlink_metadata(&dest_path).is_ok() {
+                                        let _ =
+                                            fs::set_permissions(&dest_path, original_permissions);
+                                    }
+                                    return Err(format!(
+                                        "rename {} -> {}: {error}",
+                                        stage_path.display(),
+                                        dest_path.display()
+                                    ));
+                                }
+                            }
+                            Err(error) => {
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(format!(
+                                    "inspect destination `{}`: {error}",
+                                    dest_path.display()
+                                ));
+                            }
+                        }
+                        verify_restored_compact_file(&dest_path, entry)?;
+                        apply_compact_file_permissions(&dest_path, entry, vault_entry.readonly)?;
+                        verified_entries.push(entry.path.clone());
                     }
-                    verified_entries.push(entry.path.clone());
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = phase_one_result {
+            let unresolved: Vec<String> = planned_file_paths
+                .iter()
+                .filter(|p| !verified_entries.contains(*p))
+                .cloned()
+                .collect();
+            return Err(format!(
+                "{err} (partial_changed=[{}] unresolved=[{}])",
+                verified_entries.join(","),
+                unresolved.join(",")
+            ));
         }
 
         Ok(RestoreOutcome {
@@ -1767,7 +2651,7 @@ impl UnifiedTimeMachine {
             snapshot_generation: manifest.generation,
             verified_complete: true,
             verified_entries,
-            skipped_already_present: Vec::new(),
+            skipped_already_present,
             missing_originals: Vec::new(),
             degraded_links: Vec::new(),
             destination_root: dest_root.to_path_buf(),
@@ -2988,7 +3872,8 @@ mod tests {
             conflict_preview.conflict_paths,
             vec!["nested/readme.txt".to_string()]
         );
-        assert_eq!(conflict_preview.required_bytes, expected_total);
+        assert_eq!(conflict_preview.required_bytes, big_len as u64);
+        assert!(conflict_preview.blocked);
         assert!(conflict_preview.can_restore_to_new_dir);
 
         // Restore streams every file back byte-for-byte.

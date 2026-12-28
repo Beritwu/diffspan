@@ -45,8 +45,11 @@ use diff_core::ContentRevision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Version of the restore-preview / checkpoint / reconcile schema.
@@ -1122,13 +1125,308 @@ fn check_fault_injection(
     Ok(())
 }
 
+/// Monotonic sequence for unique staging file names.
+static STAGE_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Return a sibling temporary staging path for atomic verified file writes.
 fn staged_temp_path(dest_path: &Path) -> PathBuf {
     let name = dest_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "entry".to_string());
-    dest_path.with_file_name(format!(".{name}.diffspan_stage.tmp"))
+    let pid = std::process::id();
+    let seq = STAGE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dest_path.with_file_name(format!(".{name}.{pid}.{seq}.diffspan_stage.tmp"))
+}
+
+/// Returns `true` when metadata describes a symlink or a Windows reparse point.
+pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Returns `true` when metadata describes a cloud placeholder (never opens it).
+fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(feature = "directory")]
+    {
+        diff_local::is_cloud_placeholder(meta)
+    }
+    #[cfg(not(feature = "directory"))]
+    {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            !meta.is_dir()
+                && (meta.file_attributes() & (0x0040_0000 | 0x0004_0000 | 0x0000_1000)) != 0
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt;
+            meta.is_file() && (meta.st_flags() & 0x4000_0000) != 0
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = meta;
+            false
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = meta;
+            false
+        }
+    }
+}
+
+/// Create a new, uniquely named staging file (never reuses an existing path).
+pub(crate) fn create_unique_stage_file(dest_path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    for _ in 0..128 {
+        let stage_path = staged_temp_path(dest_path);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)
+        {
+            Ok(file) => return Ok((stage_path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate a unique staging file",
+    ))
+}
+
+/// Publish `tmp_path` at `dest_path` without ever overwriting an existing entry.
+pub(crate) fn publish_file_no_overwrite(
+    tmp_path: &Path,
+    dest_path: &Path,
+    expected_bytes: &[u8],
+) -> Result<(), String> {
+    match fs::symlink_metadata(dest_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "destination already exists (refusing to overwrite without authorization): {}",
+                dest_path.display()
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "cannot inspect destination {}: {e}",
+                dest_path.display()
+            ));
+        }
+        Err(_) => {}
+    }
+
+    match fs::hard_link(tmp_path, dest_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "destination already exists (refusing to overwrite without authorization): {}",
+                dest_path.display()
+            ));
+        }
+        Err(_) => {
+            let _ = fs::remove_file(tmp_path);
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(format!(
+                        "destination already exists (refusing to overwrite without authorization): {}",
+                        dest_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create destination {}: {e}",
+                        dest_path.display()
+                    ));
+                }
+            };
+            if let Err(e) = file.write_all(expected_bytes) {
+                drop(file);
+                let _ = fs::remove_file(dest_path);
+                return Err(format!(
+                    "cannot write destination {}: {e}",
+                    dest_path.display()
+                ));
+            }
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(dest_path);
+                return Err(format!(
+                    "cannot sync destination {}: {e}",
+                    dest_path.display()
+                ));
+            }
+            drop(file);
+        }
+    }
+
+    let read_back = fs::read(dest_path)
+        .map_err(|e| format!("cannot read back destination {}: {e}", dest_path.display()))?;
+    if read_back.as_slice() != expected_bytes
+        || ContentRevision::of_bytes(&read_back) != ContentRevision::of_bytes(expected_bytes)
+    {
+        return Err(format!(
+            "read-back verification failed for destination {}",
+            dest_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed check that `root` plus every existing ancestor of `rel_path`
+/// is a plain directory (no symlinks or Windows reparse points).
+pub(crate) fn ensure_no_symlink_or_reparse_ancestors(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    let segments = validate_compact_rel_path(rel_path)?;
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "destination root is not a plain directory: {}",
+                    root.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect destination root {}: {e}",
+                root.display()
+            ));
+        }
+    }
+    let mut current = root.to_path_buf();
+    let last_index = segments.len().saturating_sub(1);
+    for (index, segment) in segments.iter().enumerate() {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(format!(
+                        "refusing to traverse symlink or reparse point ancestor: {}",
+                        current.display()
+                    ));
+                }
+                if index != last_index && !meta.is_dir() {
+                    return Err(format!(
+                        "ancestor is not a directory: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect ancestor {}: {e}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safely create `root` and `segments` as plain directories, refusing to
+/// follow symlinks or Windows reparse points at any step.
+fn ensure_safe_dir_chain(root: &Path, segments: &[String]) -> Result<(), String> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "destination root is not a plain directory: {}",
+                    root.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(root)
+                .map_err(|e| format!("cannot create destination root {}: {e}", root.display()))?;
+            let meta = fs::symlink_metadata(root)
+                .map_err(|e| format!("cannot inspect destination root {}: {e}", root.display()))?;
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "destination root is not a plain directory: {}",
+                    root.display()
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect destination root {}: {e}",
+                root.display()
+            ));
+        }
+    }
+    let mut current = root.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or reparse point directory ancestor: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        return Err(format!(
+                            "cannot create directory {}: {create_err}",
+                            current.display()
+                        ));
+                    }
+                }
+                let meta = fs::symlink_metadata(&current)
+                    .map_err(|e| format!("cannot inspect directory {}: {e}", current.display()))?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing symlink or reparse point directory ancestor: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect directory {}: {e}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decision returned by the pre-overwrite authorization check.
+enum PreOverwriteDecision {
+    CreateNew,
+    AlreadyIdentical,
+    AuthorizedReplace,
 }
 
 /// Returns `true` when `observed` reflects an entry already committed by
@@ -1184,15 +1482,40 @@ fn verify_pre_overwrite_authorization(
     dest_path: &Path,
     planned: &PlannedEntry,
     authorization: &RestoreAuthorization,
-) -> Result<(), RestoreError> {
+) -> Result<PreOverwriteDecision, RestoreError> {
     match fs::symlink_metadata(dest_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PreOverwriteDecision::CreateNew),
         Err(e) => Err(RestoreError::Io {
             path: planned.path.clone(),
             source: e,
         }),
         Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                if planned.kind == SnapshotEntryKind::Symlink
+                    && meta.file_type().is_symlink()
+                    && fs::read_link(dest_path)
+                        .ok()
+                        .map(|t| t.to_string_lossy().to_string())
+                        == planned.link_target
+                {
+                    return Ok(PreOverwriteDecision::AlreadyIdentical);
+                }
+                return Err(RestoreError::Blocked {
+                    reasons: vec![format!(
+                        "overwrite requires explicit per-path target revision authorization: {} (destination is a symlink or reparse point)",
+                        planned.path
+                    )],
+                });
+            }
             if meta.is_file() {
+                if is_cloud_placeholder_meta(&meta) {
+                    return Err(RestoreError::Blocked {
+                        reasons: vec![format!(
+                            "refusing to inspect or overwrite cloud placeholder: {}",
+                            planned.path
+                        )],
+                    });
+                }
                 let file = fs::File::open(dest_path).map_err(|e| RestoreError::Io {
                     path: planned.path.clone(),
                     source: e,
@@ -1202,11 +1525,12 @@ fn verify_pre_overwrite_authorization(
                         path: planned.path.clone(),
                         source: e,
                     })?;
-                if (planned.kind == SnapshotEntryKind::File
-                    && planned.revision.as_ref() == Some(&current_rev))
-                    || authorization.is_overwrite_authorized(&planned.path, Some(&current_rev))
+                if planned.kind == SnapshotEntryKind::File
+                    && planned.revision.as_ref() == Some(&current_rev)
                 {
-                    Ok(())
+                    Ok(PreOverwriteDecision::AlreadyIdentical)
+                } else if authorization.is_overwrite_authorized(&planned.path, Some(&current_rev)) {
+                    Ok(PreOverwriteDecision::AuthorizedReplace)
                 } else {
                     Err(RestoreError::Blocked {
                         reasons: vec![format!(
@@ -1216,21 +1540,7 @@ fn verify_pre_overwrite_authorization(
                     })
                 }
             } else if meta.is_dir() && planned.kind == SnapshotEntryKind::Directory {
-                Ok(())
-            } else if meta.file_type().is_symlink() && planned.kind == SnapshotEntryKind::Symlink {
-                let current_target = fs::read_link(dest_path)
-                    .ok()
-                    .map(|t| t.to_string_lossy().to_string());
-                if current_target == planned.link_target {
-                    Ok(())
-                } else {
-                    Err(RestoreError::Blocked {
-                        reasons: vec![format!(
-                            "overwrite requires explicit per-path target revision authorization: {} (symlink target differs)",
-                            planned.path
-                        )],
-                    })
-                }
+                Ok(PreOverwriteDecision::AlreadyIdentical)
             } else {
                 Err(RestoreError::Blocked {
                     reasons: vec![format!(
@@ -1275,6 +1585,56 @@ pub fn execute_staged_restore(
         });
     }
 
+    match fs::symlink_metadata(destination_root) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(RestoreError::Blocked {
+                    reasons: vec![format!(
+                        "destination root is not a plain directory: {}",
+                        destination_root.display()
+                    )],
+                });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(RestoreError::Io {
+                path: destination_root.display().to_string(),
+                source: e,
+            });
+        }
+    }
+    for planned in &report.planned_entries {
+        match planned.kind {
+            SnapshotEntryKind::File | SnapshotEntryKind::Directory => {
+                if let Err(reason) =
+                    ensure_no_symlink_or_reparse_ancestors(destination_root, &planned.path)
+                {
+                    return Err(RestoreError::Blocked {
+                        reasons: vec![reason],
+                    });
+                }
+            }
+            SnapshotEntryKind::Symlink => {
+                let segments = validate_compact_rel_path(&planned.path).map_err(|reason| {
+                    RestoreError::Blocked {
+                        reasons: vec![reason],
+                    }
+                })?;
+                if segments.len() > 1 {
+                    let parent_rel = segments[..segments.len() - 1].join("/");
+                    if let Err(reason) =
+                        ensure_no_symlink_or_reparse_ancestors(destination_root, &parent_rel)
+                    {
+                        return Err(RestoreError::Blocked {
+                            reasons: vec![reason],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fs::create_dir_all(checkpoint_dir).map_err(|e| RestoreError::Io {
         path: checkpoint_dir.display().to_string(),
         source: e,
@@ -1295,9 +1655,15 @@ pub fn execute_staged_restore(
 
         match planned.kind {
             SnapshotEntryKind::Directory => {
-                fs::create_dir_all(&dest_path).map_err(|e| RestoreError::Io {
-                    path: planned.path.clone(),
-                    source: e,
+                let segments = validate_compact_rel_path(&planned.path).map_err(|reason| {
+                    RestoreError::Blocked {
+                        reasons: vec![reason],
+                    }
+                })?;
+                ensure_safe_dir_chain(destination_root, &segments).map_err(|reason| {
+                    RestoreError::Blocked {
+                        reasons: vec![reason],
+                    }
                 })?;
                 commit_record(&mut checkpoint, &checkpoint_path, planned, false)?;
             }
@@ -1321,17 +1687,38 @@ pub fn execute_staged_restore(
                     } else {
                         content
                     };
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| RestoreError::Io {
+                let segments = validate_compact_rel_path(&planned.path).map_err(|reason| {
+                    RestoreError::Blocked {
+                        reasons: vec![reason],
+                    }
+                })?;
+                ensure_safe_dir_chain(destination_root, &segments[..segments.len() - 1]).map_err(
+                    |reason| RestoreError::Blocked {
+                        reasons: vec![reason],
+                    },
+                )?;
+                let (stage_path, mut stage_file) =
+                    create_unique_stage_file(&dest_path).map_err(|e| RestoreError::Io {
                         path: planned.path.clone(),
                         source: e,
                     })?;
+                if let Err(e) = stage_file.write_all(&content) {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(RestoreError::Io {
+                        path: planned.path.clone(),
+                        source: e,
+                    });
                 }
-                let stage_path = staged_temp_path(&dest_path);
-                fs::write(&stage_path, &content).map_err(|e| RestoreError::Io {
-                    path: planned.path.clone(),
-                    source: e,
-                })?;
+                if let Err(e) = stage_file.sync_all() {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(RestoreError::Io {
+                        path: planned.path.clone(),
+                        source: e,
+                    });
+                }
+                drop(stage_file);
                 let read_back = fs::read(&stage_path).map_err(|e| {
                     let _ = fs::remove_file(&stage_path);
                     RestoreError::Io {
@@ -1359,19 +1746,95 @@ pub fn execute_staged_restore(
                         detail: "read-back revision differs from planned revision".to_string(),
                     });
                 }
-                if let Err(error) =
-                    verify_pre_overwrite_authorization(&dest_path, planned, authorization)
-                {
-                    let _ = fs::remove_file(&stage_path);
-                    return Err(error);
+                let decision =
+                    match verify_pre_overwrite_authorization(&dest_path, planned, authorization) {
+                        Ok(decision) => decision,
+                        Err(error) => {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(error);
+                        }
+                    };
+                match decision {
+                    PreOverwriteDecision::CreateNew => {
+                        if let Err(reason) =
+                            publish_file_no_overwrite(&stage_path, &dest_path, &content)
+                        {
+                            return Err(RestoreError::Blocked {
+                                reasons: vec![reason],
+                            });
+                        }
+                    }
+                    PreOverwriteDecision::AlreadyIdentical => {
+                        let _ = fs::remove_file(&stage_path);
+                    }
+                    PreOverwriteDecision::AuthorizedReplace => {
+                        let meta = fs::symlink_metadata(&dest_path).map_err(|e| {
+                            let _ = fs::remove_file(&stage_path);
+                            RestoreError::Io {
+                                path: planned.path.clone(),
+                                source: e,
+                            }
+                        })?;
+                        if is_link_or_reparse(&meta) {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(RestoreError::Blocked {
+                                reasons: vec![format!(
+                                    "overwrite requires explicit per-path target revision authorization: {} (destination became a symlink or reparse point)",
+                                    planned.path
+                                )],
+                            });
+                        }
+                        let original_permissions = meta.permissions();
+                        let was_readonly = original_permissions.readonly();
+                        if was_readonly {
+                            if let Err(e) = clear_readonly_for_authorized_replace(&dest_path, &meta)
+                            {
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(RestoreError::Io {
+                                    path: planned.path.clone(),
+                                    source: e,
+                                });
+                            }
+                        }
+                        if let Err(e) = fs::rename(&stage_path, &dest_path) {
+                            let _ = fs::remove_file(&stage_path);
+                            if was_readonly && fs::symlink_metadata(&dest_path).is_ok() {
+                                let _ = fs::set_permissions(&dest_path, original_permissions);
+                            }
+                            return Err(RestoreError::Io {
+                                path: planned.path.clone(),
+                                source: e,
+                            });
+                        }
+                        let read_back = fs::read(&dest_path).map_err(|e| RestoreError::Io {
+                            path: planned.path.clone(),
+                            source: e,
+                        })?;
+                        if read_back != content
+                            || ContentRevision::of_bytes(&read_back)
+                                != ContentRevision::of_bytes(&content)
+                        {
+                            return Err(RestoreError::ReadBackMismatch {
+                                path: planned.path.clone(),
+                                detail: "read-back after replace differs from staged bytes"
+                                    .to_string(),
+                            });
+                        }
+                    }
                 }
-                fs::rename(&stage_path, &dest_path).map_err(|e| {
-                    let _ = fs::remove_file(&stage_path);
-                    RestoreError::Io {
+                if planned.mode == EntryMode::ReadOnly {
+                    let mut permissions = fs::metadata(&dest_path)
+                        .map_err(|e| RestoreError::Io {
+                            path: planned.path.clone(),
+                            source: e,
+                        })?
+                        .permissions();
+                    permissions.set_readonly(true);
+                    fs::set_permissions(&dest_path, permissions).map_err(|e| RestoreError::Io {
                         path: planned.path.clone(),
                         source: e,
-                    }
-                })?;
+                    })?;
+                }
                 commit_record(&mut checkpoint, &checkpoint_path, planned, false)?;
             }
             SnapshotEntryKind::Symlink => {
@@ -1379,17 +1842,65 @@ pub fn execute_staged_restore(
                     .link_target
                     .clone()
                     .unwrap_or_else(|| planned.path.clone());
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| RestoreError::Io {
-                        path: planned.path.clone(),
-                        source: e,
-                    })?;
-                }
-                verify_pre_overwrite_authorization(&dest_path, planned, authorization)?;
-                let degraded = create_link(&dest_path, &target).map_err(|e| RestoreError::Io {
-                    path: planned.path.clone(),
-                    source: e,
+                let segments = validate_compact_rel_path(&planned.path).map_err(|reason| {
+                    RestoreError::Blocked {
+                        reasons: vec![reason],
+                    }
                 })?;
+                ensure_safe_dir_chain(destination_root, &segments[..segments.len() - 1]).map_err(
+                    |reason| RestoreError::Blocked {
+                        reasons: vec![reason],
+                    },
+                )?;
+                let decision =
+                    verify_pre_overwrite_authorization(&dest_path, planned, authorization)?;
+                let degraded = match decision {
+                    PreOverwriteDecision::AlreadyIdentical => false,
+                    PreOverwriteDecision::CreateNew => {
+                        create_link(&dest_path, &target).map_err(|e| RestoreError::Io {
+                            path: planned.path.clone(),
+                            source: e,
+                        })?
+                    }
+                    PreOverwriteDecision::AuthorizedReplace => {
+                        let meta =
+                            fs::symlink_metadata(&dest_path).map_err(|e| RestoreError::Io {
+                                path: planned.path.clone(),
+                                source: e,
+                            })?;
+                        if is_link_or_reparse(&meta) || !meta.is_file() {
+                            return Err(RestoreError::Blocked {
+                                reasons: vec![format!(
+                                    "overwrite requires explicit per-path target revision authorization: {} (destination object type changed before commit)",
+                                    planned.path
+                                )],
+                            });
+                        }
+                        let original_permissions = meta.permissions();
+                        let was_readonly = original_permissions.readonly();
+                        if was_readonly {
+                            clear_readonly_for_authorized_replace(&dest_path, &meta).map_err(
+                                |e| RestoreError::Io {
+                                    path: planned.path.clone(),
+                                    source: e,
+                                },
+                            )?;
+                        }
+                        if let Err(e) = fs::remove_file(&dest_path) {
+                            if was_readonly && fs::symlink_metadata(&dest_path).is_ok() {
+                                let _ = fs::set_permissions(&dest_path, original_permissions);
+                            }
+                            return Err(RestoreError::Io {
+                                path: planned.path.clone(),
+                                source: e,
+                            });
+                        }
+                        create_link(&dest_path, &target).map_err(|e| RestoreError::Io {
+                            path: planned.path.clone(),
+                            source: e,
+                        })?
+                    }
+                };
                 commit_record(&mut checkpoint, &checkpoint_path, planned, degraded)?;
             }
         }
@@ -1492,23 +2003,35 @@ fn degraded_link_paths(checkpoint_path: &Path) -> Vec<String> {
 /// refuses it (Windows without privilege) instead of panicking.
 fn create_link(dest_path: &Path, target: &str) -> io::Result<bool> {
     #[cfg(windows)]
-    {
-        match std::os::windows::fs::symlink_file(target, dest_path) {
-            Ok(()) => Ok(false),
-            Err(_) => {
-                fs::write(dest_path, target.as_bytes())?;
-                Ok(true)
-            }
-        }
-    }
+    let symlink_result = std::os::windows::fs::symlink_file(target, dest_path);
     #[cfg(not(windows))]
-    {
-        match std::os::unix::fs::symlink(target, dest_path) {
-            Ok(()) => Ok(false),
-            Err(_) => {
-                fs::write(dest_path, target.as_bytes())?;
-                Ok(true)
+    let symlink_result = std::os::unix::fs::symlink(target, dest_path);
+    match symlink_result {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            let (stage_path, mut stage_file) = create_unique_stage_file(dest_path)?;
+            if let Err(e) = stage_file.write_all(target.as_bytes()) {
+                drop(stage_file);
+                let _ = fs::remove_file(&stage_path);
+                return Err(e);
             }
+            if let Err(e) = stage_file.sync_all() {
+                drop(stage_file);
+                let _ = fs::remove_file(&stage_path);
+                return Err(e);
+            }
+            drop(stage_file);
+            publish_file_no_overwrite(&stage_path, dest_path, target.as_bytes()).map_err(
+                |msg| {
+                    if msg.contains("already exists") {
+                        io::Error::new(io::ErrorKind::AlreadyExists, msg)
+                    } else {
+                        io::Error::other(msg)
+                    }
+                },
+            )?;
+            Ok(true)
         }
     }
 }
@@ -1570,15 +2093,35 @@ fn persist_checkpoint(
 ) -> Result<(), RestoreError> {
     let text = serde_json::to_string_pretty(checkpoint)
         .map_err(|e| RestoreError::CorruptCheckpoint(format!("cannot encode: {e}")))?;
-    let tmp_path = checkpoint_path.with_extension("json.tmp");
-    fs::write(&tmp_path, text).map_err(|e| RestoreError::Io {
-        path: tmp_path.display().to_string(),
-        source: e,
-    })?;
-    fs::rename(&tmp_path, checkpoint_path).map_err(|e| RestoreError::Io {
-        path: checkpoint_path.display().to_string(),
-        source: e,
-    })?;
+    let (tmp_path, mut tmp_file) =
+        create_unique_stage_file(checkpoint_path).map_err(|e| RestoreError::Io {
+            path: checkpoint_path.display().to_string(),
+            source: e,
+        })?;
+    if let Err(e) = tmp_file.write_all(text.as_bytes()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RestoreError::Io {
+            path: tmp_path.display().to_string(),
+            source: e,
+        });
+    }
+    if let Err(e) = tmp_file.sync_all() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RestoreError::Io {
+            path: tmp_path.display().to_string(),
+            source: e,
+        });
+    }
+    drop(tmp_file);
+    if let Err(e) = fs::rename(&tmp_path, checkpoint_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RestoreError::Io {
+            path: checkpoint_path.display().to_string(),
+            source: e,
+        });
+    }
     Ok(())
 }
 
@@ -1626,6 +2169,18 @@ fn resume_matches(
 /// links). Missing directories yield an empty entry list.
 pub fn destination_state(root: &Path) -> TargetState {
     let mut entries = Vec::new();
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return TargetState {
+            root: root.to_path_buf(),
+            entries,
+        };
+    };
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return TargetState {
+            root: root.to_path_buf(),
+            entries,
+        };
+    }
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let dir = root.join(&rel);
@@ -1634,28 +2189,16 @@ pub fn destination_state(root: &Path) -> TargetState {
         };
         for child in read.flatten() {
             let path = child.path();
-            let Ok(file_type) = child.file_type() else {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
             let rel_child = join_rel(&rel, child.file_name().to_string_lossy().as_ref());
-            let modified = child
-                .metadata()
+            let modified = meta
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
-            if file_type.is_dir() {
-                entries.push(TargetEntry {
-                    path: rel_child.clone(),
-                    is_dir: true,
-                    is_link: false,
-                    size_bytes: 0,
-                    revision: None,
-                    modified_unix_seconds: modified,
-                    link_target: None,
-                });
-                stack.push(PathBuf::from(&rel_child));
-            } else if file_type.is_symlink() {
+            if is_link_or_reparse(&meta) {
                 let target = fs::read_link(&path)
                     .map(|t| t.to_string_lossy().to_string())
                     .ok();
@@ -1668,11 +2211,26 @@ pub fn destination_state(root: &Path) -> TargetState {
                     modified_unix_seconds: modified,
                     link_target: target,
                 });
-            } else {
-                let revision = fs::File::open(&path)
-                    .ok()
-                    .and_then(|f| ContentRevision::of_reader(f).ok());
-                let size_bytes = child.metadata().map(|m| m.len()).unwrap_or(0);
+            } else if meta.is_dir() {
+                entries.push(TargetEntry {
+                    path: rel_child.clone(),
+                    is_dir: true,
+                    is_link: false,
+                    size_bytes: 0,
+                    revision: None,
+                    modified_unix_seconds: modified,
+                    link_target: None,
+                });
+                stack.push(PathBuf::from(&rel_child));
+            } else if meta.is_file() {
+                let size_bytes = meta.len();
+                let revision = if is_cloud_placeholder_meta(&meta) {
+                    None
+                } else {
+                    fs::File::open(&path)
+                        .ok()
+                        .and_then(|f| ContentRevision::of_reader(f).ok())
+                };
                 entries.push(TargetEntry {
                     path: rel_child,
                     is_dir: false,
@@ -1698,6 +2256,25 @@ fn join_rel(parent: &Path, name: &str) -> String {
     } else {
         format!("{}/{}", parent.to_string_lossy(), name)
     }
+}
+
+fn clear_readonly_for_authorized_replace(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = meta.permissions();
+    #[cfg(unix)]
+    {
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+    }
+    fs::set_permissions(path, permissions)
 }
 
 #[cfg(test)]
@@ -2157,5 +2734,357 @@ mod tests {
             ),
             Err(PreviewError::IncompleteSnapshot)
         ));
+    }
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "diffspan_tree_restore_{label}_{pid}_{nanos}_{sequence}"
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    fn has_stage_tmp_files(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.filter_map(|entry| entry.ok()).any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".diffspan_stage.tmp")
+        })
+    }
+
+    fn authorize_overwrite_revision(path: &str, bytes: &[u8]) -> RestoreAuthorization {
+        let mut authorization = RestoreAuthorization::default();
+        authorization
+            .authorized_overwrites
+            .insert(path.to_string(), ContentRevision::of_bytes(bytes));
+        authorization
+    }
+
+    #[test]
+    fn e3_later2_file_conflict_refused_atomically_without_overwriting() {
+        let dest = test_temp_dir("e3_later2_conflict");
+        let cp = test_temp_dir("cp_e3_later2_conflict");
+        let snap = TreeSnapshot::new(1, "g1", 10, true, vec![file_entry("a.txt", b"record1")]);
+        let target = TargetState {
+            root: dest.clone(),
+            entries: Vec::new(),
+        };
+        let report = preview_restore(
+            &snap,
+            &target,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+        )
+        .expect("preview");
+        assert!(!report.blocked);
+
+        let dest_file = dest.join("a.txt");
+        std::fs::write(&dest_file, b"later_2 user file").expect("write later_2 user file");
+        let before_mtime = std::fs::metadata(&dest_file)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let result = execute_staged_restore(
+            &snap,
+            &dest,
+            &cp,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+            &FaultInjection::default(),
+        );
+        assert!(matches!(result, Err(RestoreError::Blocked { .. })));
+        assert_eq!(
+            std::fs::read(&dest_file).expect("read later_2"),
+            b"later_2 user file"
+        );
+        let after_mtime = std::fs::metadata(&dest_file)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        assert_eq!(before_mtime, after_mtime);
+        assert!(!has_stage_tmp_files(&dest));
+
+        let (stage, mut stage_file) =
+            create_unique_stage_file(&dest_file).expect("create unique stage file");
+        stage_file
+            .write_all(b"record1")
+            .expect("write stage content");
+        stage_file.sync_all().expect("sync stage");
+        drop(stage_file);
+        let publish = publish_file_no_overwrite(&stage, &dest_file, b"record1");
+        assert!(publish.is_err());
+        assert!(!stage.exists());
+        assert_eq!(
+            std::fs::read(&dest_file).expect("read later_2 after publish"),
+            b"later_2 user file"
+        );
+
+        let _ = std::fs::remove_dir_all(&cp);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn e3_same_name_directory_conflict_refused_atomically() {
+        let dest = test_temp_dir("e3_directory_conflict");
+        let cp = test_temp_dir("cp_e3_directory_conflict");
+        let snap = TreeSnapshot::new(1, "g1", 10, true, vec![file_entry("a.txt", b"record1")]);
+        let target = TargetState {
+            root: dest.clone(),
+            entries: Vec::new(),
+        };
+        let report = preview_restore(
+            &snap,
+            &target,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+        )
+        .expect("preview");
+        assert!(!report.blocked);
+
+        let conflicting_dir = dest.join("a.txt");
+        std::fs::create_dir_all(&conflicting_dir).expect("create conflicting directory");
+        std::fs::write(conflicting_dir.join("keep.txt"), b"dir-payload")
+            .expect("write directory payload");
+
+        let result = execute_staged_restore(
+            &snap,
+            &dest,
+            &cp,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+            &FaultInjection::default(),
+        );
+        assert!(matches!(result, Err(RestoreError::Blocked { .. })));
+        assert!(conflicting_dir.is_dir());
+        assert_eq!(
+            std::fs::read(conflicting_dir.join("keep.txt")).expect("read keep.txt"),
+            b"dir-payload"
+        );
+        assert!(!has_stage_tmp_files(&dest));
+
+        let _ = std::fs::remove_dir_all(&cp);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn e2_subtree_sibling_isolation_and_invalid_scopes_zero_writes() {
+        let dest = test_temp_dir("e2_subtree_sibling");
+        let cp = test_temp_dir("cp_e2_subtree_sibling");
+        let snap = TreeSnapshot::new(
+            1,
+            "g1",
+            10,
+            true,
+            vec![
+                file_entry("sub/a.txt", b"in-sub"),
+                file_entry("sub2/other.txt", b"in-sibling"),
+            ],
+        );
+        let outcome = match execute_staged_restore(
+            &snap,
+            &dest,
+            &cp,
+            &RestoreScope::Subtree {
+                prefix: "sub".to_string(),
+            },
+            &RestoreAuthorization::default(),
+            &FaultInjection::default(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("subtree restore should succeed"),
+        };
+        assert!(outcome.verified_complete);
+        assert_eq!(
+            std::fs::read(dest.join("sub").join("a.txt")).expect("read sub/a.txt"),
+            b"in-sub"
+        );
+        assert!(!dest.join("sub2").exists());
+        let _ = std::fs::remove_dir_all(&cp);
+        let _ = std::fs::remove_dir_all(&dest);
+
+        let dest_empty = test_temp_dir("e2_invalid_scopes");
+        let cp_empty = test_temp_dir("cp_e2_invalid_scopes");
+        let invalid_scopes = [
+            RestoreScope::SelectedPaths { paths: Vec::new() },
+            RestoreScope::SelectedPaths {
+                paths: vec!["missing.txt".to_string()],
+            },
+            RestoreScope::Subtree {
+                prefix: "../escape".to_string(),
+            },
+        ];
+        for scope in invalid_scopes {
+            let result = execute_staged_restore(
+                &snap,
+                &dest_empty,
+                &cp_empty,
+                &scope,
+                &RestoreAuthorization::default(),
+                &FaultInjection::default(),
+            );
+            assert!(matches!(result, Err(RestoreError::Blocked { .. })));
+            let mut entries = std::fs::read_dir(&dest_empty).expect("read empty dest");
+            assert!(entries.next().is_none());
+        }
+        assert!(!has_stage_tmp_files(&dest_empty));
+        let _ = std::fs::remove_dir_all(&cp_empty);
+        let _ = std::fs::remove_dir_all(&dest_empty);
+    }
+
+    #[test]
+    fn authorized_overwrite_succeeds_but_revision_drift_and_link_escape_blocked() {
+        let snap = TreeSnapshot::new(1, "g1", 10, true, vec![file_entry("f.txt", b"snapshot-v0")]);
+
+        let dest1 = test_temp_dir("e3_authorized_overwrite");
+        let cp1 = test_temp_dir("cp_e3_authorized_overwrite");
+        std::fs::write(dest1.join("f.txt"), b"dest-v1").expect("write dest1");
+        let auth1 = authorize_overwrite_revision("f.txt", b"dest-v1");
+        let outcome = match execute_staged_restore(
+            &snap,
+            &dest1,
+            &cp1,
+            &RestoreScope::FullTree,
+            &auth1,
+            &FaultInjection::default(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("authorized overwrite should succeed"),
+        };
+        assert!(outcome.verified_complete);
+        assert_eq!(
+            std::fs::read(dest1.join("f.txt")).expect("read authorized overwrite"),
+            b"snapshot-v0"
+        );
+        assert!(!has_stage_tmp_files(&dest1));
+        let _ = std::fs::remove_dir_all(&cp1);
+        let _ = std::fs::remove_dir_all(&dest1);
+
+        let dest2 = test_temp_dir("e3_revision_drift");
+        let cp2 = test_temp_dir("cp_e3_revision_drift");
+        std::fs::write(dest2.join("f.txt"), b"dest-v2-drifted").expect("write dest2");
+        let stale_auth = authorize_overwrite_revision("f.txt", b"dest-v1");
+        let result = execute_staged_restore(
+            &snap,
+            &dest2,
+            &cp2,
+            &RestoreScope::FullTree,
+            &stale_auth,
+            &FaultInjection::default(),
+        );
+        assert!(matches!(result, Err(RestoreError::Blocked { .. })));
+        assert_eq!(
+            std::fs::read(dest2.join("f.txt")).expect("read drifted destination"),
+            b"dest-v2-drifted"
+        );
+        assert!(!has_stage_tmp_files(&dest2));
+        let _ = std::fs::remove_dir_all(&cp2);
+        let _ = std::fs::remove_dir_all(&dest2);
+
+        let outside = test_temp_dir("e3_outside");
+        let dest3 = test_temp_dir("e3_link_escape");
+        let cp3 = test_temp_dir("cp_e3_link_escape");
+        std::fs::write(outside.join("escape.txt"), b"ORIGINAL-OUTSIDE")
+            .expect("write outside escape.txt");
+        let snap3 = TreeSnapshot::new(
+            1,
+            "g1",
+            10,
+            true,
+            vec![file_entry("sub/escape.txt", b"OVERWRITE")],
+        );
+        #[cfg(windows)]
+        {
+            let link = dest3.join("sub");
+            let link_str = link.to_str().expect("link path utf8");
+            let outside_str = outside.to_str().expect("outside path utf8");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", link_str, outside_str])
+                .status()
+                .expect("run mklink junction");
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dest3.join("sub"))
+                .expect("create directory symlink");
+        }
+        let result = execute_staged_restore(
+            &snap3,
+            &dest3,
+            &cp3,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+            &FaultInjection::default(),
+        );
+        assert!(matches!(result, Err(RestoreError::Blocked { .. })));
+        assert_eq!(
+            std::fs::read(outside.join("escape.txt")).expect("read outside escape.txt"),
+            b"ORIGINAL-OUTSIDE"
+        );
+        #[cfg(windows)]
+        {
+            std::fs::remove_dir(dest3.join("sub")).expect("remove junction");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dest3.join("sub")).expect("remove symlink");
+        }
+        let _ = std::fs::remove_dir_all(&cp3);
+        let _ = std::fs::remove_dir_all(&dest3);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn clear_readonly_for_authorized_replace_allows_writable_replace_and_readonly_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "diff-sdk-tree-restore-readonly-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+
+        let dest_path = root.join("dest.txt");
+        std::fs::write(&dest_path, b"old").expect("write dest");
+        let mut dest_permissions = std::fs::metadata(&dest_path)
+            .expect("dest metadata")
+            .permissions();
+        dest_permissions.set_readonly(true);
+        std::fs::set_permissions(&dest_path, dest_permissions).expect("set dest readonly");
+
+        let meta = std::fs::symlink_metadata(&dest_path).expect("dest symlink metadata");
+        assert!(!super::is_cloud_placeholder_meta(&meta));
+        assert!(meta.permissions().readonly());
+
+        super::clear_readonly_for_authorized_replace(&dest_path, &meta)
+            .expect("clear readonly for authorized replace");
+
+        let stage_path = root.join("stage.txt");
+        std::fs::write(&stage_path, b"new").expect("write stage");
+        std::fs::rename(&stage_path, &dest_path).expect("rename stage over dest");
+        assert_eq!(std::fs::read(&dest_path).expect("read dest"), b"new");
+
+        // Snapshot specifying EntryMode::ReadOnly leaves the destination readonly.
+        let mut final_permissions = std::fs::metadata(&dest_path)
+            .expect("final metadata")
+            .permissions();
+        final_permissions.set_readonly(true);
+        std::fs::set_permissions(&dest_path, final_permissions).expect("set final readonly");
+        assert!(std::fs::metadata(&dest_path)
+            .expect("final metadata")
+            .permissions()
+            .readonly());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

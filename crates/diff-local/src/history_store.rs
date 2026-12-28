@@ -24,12 +24,15 @@
 //!   and reports `bytes_reclaimed = 0`.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use diff_core::ContentRevision;
 use serde::{Deserialize, Serialize};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default target chunk size, in bytes, used when opening a vault with the
 /// standard chunking layout. Sizes of at least 1024 bytes select FastCDC
@@ -313,6 +316,12 @@ impl HistoryVault {
                 source_path.display()
             ));
         }
+        if crate::is_cloud_placeholder(&meta) {
+            return Err(format!(
+                "source path {} is a dehydrated cloud placeholder and will not be opened",
+                source_path.display()
+            ));
+        }
         let mut file = fs::File::open(source_path)
             .map_err(|e| format!("cannot open source file {}: {e}", source_path.display()))?;
         let mut hasher = blake3::Hasher::new();
@@ -525,8 +534,9 @@ impl HistoryVault {
         // any file/directory is created.
         let path_segments = validate_restore_paths(&point.entries)?;
         preflight_existing_restore_paths(target_dir, &point.entries, &path_segments)?;
-        // Phase one: verify every chunk before touching the target directory.
-        let mut assembled: Vec<(usize, Vec<u8>)> = Vec::new();
+        // Phase one: verify every chunk and every existing destination before
+        // touching the target directory.
+        let mut assembled: Vec<(usize, Vec<u8>, bool)> = Vec::new();
         for (index, entry) in point.entries.iter().enumerate() {
             if entry.kind != StoredEntryKind::RegularFile {
                 continue;
@@ -541,18 +551,78 @@ impl HistoryVault {
                     entry.rel_path, entry.byte_len
                 ));
             }
-            assembled.push((index, data));
+            let actual_rev = ContentRevision::of_bytes(&data);
+            match &entry.content_revision {
+                Some(recorded) if recorded == &actual_rev => {}
+                _ => {
+                    return Err(format!(
+                        "assembled content of '{}' does not match recorded content_revision",
+                        entry.rel_path
+                    ));
+                }
+            }
+            let target = join_validated_segments(target_dir, &path_segments[index]);
+            let skip = match fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    if is_link_or_reparse(&meta) || meta.is_dir() {
+                        return Err(format!(
+                            "refusing to restore file '{}': destination '{}' is a symlink, reparse point, or directory",
+                            entry.rel_path,
+                            target.display()
+                        ));
+                    }
+                    if crate::is_cloud_placeholder(&meta) {
+                        return Err(format!(
+                            "refusing to restore file '{}': destination '{}' is a cloud placeholder; refusing to hydrate or overwrite it",
+                            entry.rel_path,
+                            target.display()
+                        ));
+                    }
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "refusing to restore file '{}': destination '{}' is not a regular file",
+                            entry.rel_path,
+                            target.display()
+                        ));
+                    }
+                    let existing = fs::read(&target).map_err(|error| {
+                        format!(
+                            "cannot read existing destination '{}': {error}",
+                            target.display()
+                        )
+                    })?;
+                    if existing == data && ContentRevision::of_bytes(&existing) == actual_rev {
+                        true
+                    } else {
+                        return Err(format!(
+                            "refusing to overwrite existing file '{}' with different content",
+                            entry.rel_path
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect restore target '{}': {error}",
+                        target.display()
+                    ));
+                }
+            };
+            assembled.push((index, data, skip));
         }
         // Phase two: write into the target directory with checked, symlink-free
         // directory creation and destination verification.
         let mut written = 0usize;
-        for (index, data) in &assembled {
+        for (index, data, skip) in &assembled {
+            if *skip {
+                continue;
+            }
             let entry = &point.entries[*index];
             let segments = &path_segments[*index];
             ensure_restore_dir_chain(target_dir, &segments[..segments.len() - 1])?;
             let target = join_validated_segments(target_dir, segments);
             ensure_restore_destination_is_regular(&target, &entry.rel_path)?;
-            fs::write(&target, data)
+            publish_bytes_no_overwrite(&target, data)
                 .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
             written += 1;
         }
@@ -778,7 +848,7 @@ impl HistoryVault {
         let path = self.manifest_path(&point.snapshot_id)?;
         let mode = chunking_mode_for_size(self.chunk_size);
         let raw = encode_restore_point_with_mode(point, Some(&mode));
-        fs::write(&path, raw.as_bytes())
+        write_atomic_bytes(&path, raw.as_bytes())
             .map_err(|e| format!("cannot write manifest {}: {e}", path.display()))?;
         Ok(())
     }
@@ -819,6 +889,13 @@ impl HistoryVault {
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
             let file_type = meta.file_type();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                if (meta.file_attributes() & 0x400) != 0 && (meta.file_attributes() & 0x10) != 0 {
+                    continue;
+                }
+            }
             if file_type.is_symlink() {
                 let target = fs::read_link(&path)
                     .map_err(|e| format!("cannot read symlink {}: {e}", path.display()))?;
@@ -832,6 +909,8 @@ impl HistoryVault {
                     chunk_ids: Vec::new(),
                     readonly: false,
                 });
+            } else if is_link_or_reparse(&meta) {
+                continue;
             } else if file_type.is_dir() {
                 self.collect_children(&path, &rel, out)?;
                 if dir_is_empty(&path) {
@@ -905,9 +984,28 @@ impl HistoryVault {
     fn store_chunk(&self, chunk: &[u8], ids: &mut Vec<ContentRevision>) -> Result<(), String> {
         let rev = ContentRevision::of_bytes(chunk);
         let path = self.chunk_file_path(&rev)?;
-        if !path.exists() {
-            fs::write(&path, chunk)
-                .map_err(|e| format!("cannot write chunk {}: {e}", path.display()))?;
+        if fs::symlink_metadata(&path).is_ok() {
+            if !fs::read(&path)
+                .ok()
+                .is_some_and(|b| ContentRevision::of_bytes(&b) == rev)
+            {
+                write_atomic_bytes(&path, chunk)
+                    .map_err(|e| format!("cannot write chunk {}: {e}", path.display()))?;
+            }
+        } else {
+            match publish_bytes_no_overwrite(&path, chunk) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !fs::read(&path)
+                        .ok()
+                        .is_some_and(|b| ContentRevision::of_bytes(&b) == rev)
+                    {
+                        write_atomic_bytes(&path, chunk)
+                            .map_err(|e| format!("cannot write chunk {}: {e}", path.display()))?;
+                    }
+                }
+                Err(e) => return Err(format!("cannot write chunk {}: {e}", path.display())),
+            }
         }
         ids.push(rev);
         Ok(())
@@ -1065,6 +1163,23 @@ fn preflight_existing_restore_paths(
     entries: &[SnapshotFileEntry],
     path_segments: &[Vec<String>],
 ) -> Result<(), String> {
+    match fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to restore into '{}': target root is a symlink, reparse point, or not a directory",
+                    target_dir.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect restore target directory '{}': {error}",
+                target_dir.display()
+            ));
+        }
+    }
     for (entry, segments) in entries.iter().zip(path_segments) {
         // SymlinkRef entries are metadata only and are never recreated.
         if matches!(entry.kind, StoredEntryKind::SymlinkRef { .. }) {
@@ -1099,6 +1214,13 @@ fn preflight_existing_restore_paths(
                                     current.display()
                                 ));
                             }
+                            StoredEntryKind::RegularFile if crate::is_cloud_placeholder(&meta) => {
+                                return Err(format!(
+                                    "cannot restore file '{}': destination '{}' is a cloud placeholder",
+                                    entry.rel_path,
+                                    current.display()
+                                ));
+                            }
                             StoredEntryKind::EmptyDirectory if !meta.is_dir() => {
                                 return Err(format!(
                                     "cannot restore directory '{}': destination '{}' is not a directory",
@@ -1119,6 +1241,114 @@ fn preflight_existing_restore_paths(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn create_unique_sibling_temp(parent: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".diffspan_tmp_{pid}_{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted unique temporary file names",
+    ))
+}
+
+/// Publish `data` to `dest` without ever overwriting an existing destination.
+pub fn publish_bytes_no_overwrite(dest: &Path, data: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
+    }
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if is_link_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "destination parent is not a real directory",
+        ));
+    }
+    let (tmp_path, mut file) = create_unique_sibling_temp(parent)?;
+    let write_result = match file.write_all(data) {
+        Ok(()) => file.sync_all(),
+        Err(error) => Err(error),
+    };
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    match fs::hard_link(&tmp_path, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            let mut dest_file = OpenOptions::new().write(true).create_new(true).open(dest)?;
+            let write_result = match dest_file.write_all(data) {
+                Ok(()) => dest_file.sync_all(),
+                Err(error) => Err(error),
+            };
+            drop(dest_file);
+            if let Err(error) = write_result {
+                let _ = fs::remove_file(dest);
+                return Err(error);
+            }
+        }
+    }
+    let read_back = fs::read(dest)?;
+    if read_back != data || ContentRevision::of_bytes(&read_back) != ContentRevision::of_bytes(data)
+    {
+        return Err(io::Error::other(
+            "read-back verification mismatch after publish",
+        ));
+    }
+    Ok(())
+}
+
+fn write_atomic_bytes(dest: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let (tmp_path, mut file) = create_unique_sibling_temp(parent)?;
+    let write_result = match file.write_all(data) {
+        Ok(()) => file.sync_all(),
+        Err(error) => Err(error),
+    };
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
     Ok(())
 }
@@ -2145,6 +2375,233 @@ mod tests {
         assert!(vault
             .store_bytes_snapshot_single("bad/id", 55, "ok.txt", b"x", false)
             .is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn publish_bytes_no_overwrite_refuses_existing_file_and_directory() {
+        let base = temp_root("publish");
+        let dest = base.join("payload.bin");
+        publish_bytes_no_overwrite(&dest, b"hello").expect("publish new file");
+        assert_eq!(fs::read(&dest).expect("read payload"), b"hello".to_vec());
+
+        let mut leftover = 0usize;
+        for entry in fs::read_dir(&base).expect("read base") {
+            let entry = entry.expect("base entry");
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".diffspan_tmp_")
+            {
+                leftover += 1;
+            }
+        }
+        assert_eq!(leftover, 0);
+
+        let err = publish_bytes_no_overwrite(&dest, b"changed").expect_err("refuse existing file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&dest).expect("read payload after refusal"),
+            b"hello".to_vec()
+        );
+
+        let existing_dir = base.join("existing_dir");
+        fs::create_dir_all(&existing_dir).expect("create existing dir");
+        let err = publish_bytes_no_overwrite(&existing_dir, b"x").expect_err("refuse existing dir");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(existing_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_snapshot_to_detects_whole_file_revision_tamper_and_refuses_overwrite() {
+        let base = temp_root("restore_tamper");
+        let source = base.join("source");
+        let vault_root = base.join("vault");
+        let target = base.join("target");
+        fs::create_dir_all(&source).expect("create source");
+        fs::write(source.join("a.txt"), b"alpha").expect("write a");
+        fs::write(source.join("b.txt"), b"beta").expect("write b");
+        let vault = HistoryVault::open(&vault_root, 4).expect("open vault");
+        vault
+            .create_full_snapshot("snap", 100, &source, true)
+            .expect("snapshot");
+        let original_text =
+            fs::read_to_string(manifest_file(&vault_root, "snap")).expect("read manifest");
+
+        // (a) Whole-file content revision that disagrees with the stored chunks.
+        let mut tampered = decode_restore_point(&original_text).expect("decode manifest");
+        tampered.entries[0].content_revision = Some(ContentRevision::of_bytes(b"wrong"));
+        tampered.manifest_digest = vault
+            .digest_entries(&tampered.entries)
+            .expect("recompute digest");
+        overwrite_manifest(&vault_root, "snap", &tampered);
+        assert!(vault.restore_snapshot_to("snap", &target).is_err());
+        assert!(!target.exists());
+
+        // (b) Truncated byte_len with a valid recomputed manifest digest.
+        let mut tampered = decode_restore_point(&original_text).expect("decode manifest");
+        tampered.entries[0].byte_len = tampered.entries[0].byte_len.saturating_sub(1);
+        tampered.manifest_digest = vault
+            .digest_entries(&tampered.entries)
+            .expect("recompute digest");
+        overwrite_manifest(&vault_root, "snap", &tampered);
+        assert!(vault.restore_snapshot_to("snap", &target).is_err());
+        assert!(!target.exists());
+
+        // (c) Missing chunk payload.
+        let original = decode_restore_point(&original_text).expect("decode manifest");
+        overwrite_manifest(&vault_root, "snap", &original);
+        let chunk_path = fs::read_dir(vault_root.join("chunks"))
+            .expect("read chunks")
+            .map(|entry| entry.expect("chunk entry").path())
+            .next()
+            .expect("at least one chunk");
+        let chunk_bytes = fs::read(&chunk_path).expect("read chunk");
+        fs::remove_file(&chunk_path).expect("remove chunk");
+        assert!(vault.restore_snapshot_to("snap", &target).is_err());
+        fs::write(&chunk_path, &chunk_bytes).expect("restore chunk");
+
+        // (d) Refuses to overwrite an existing differing file.
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target).expect("create target");
+        fs::write(target.join("a.txt"), b"different").expect("write existing target file");
+        assert!(vault.restore_snapshot_to("snap", &target).is_err());
+        assert_eq!(
+            fs::read(target.join("a.txt")).expect("read a"),
+            b"different".to_vec()
+        );
+        assert!(!target.join("b.txt").exists());
+
+        // (e) Idempotent restore into a fresh directory skips identical files.
+        let target2 = base.join("target2");
+        let written = vault
+            .restore_snapshot_to("snap", &target2)
+            .expect("restore fresh target");
+        assert_eq!(written, 2);
+        let a_path = target2.join("a.txt");
+        let modified = fs::metadata(&a_path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let written_again = vault
+            .restore_snapshot_to("snap", &target2)
+            .expect("restore idempotently");
+        assert_eq!(written_again, 0);
+        assert_eq!(
+            fs::metadata(&a_path)
+                .expect("metadata")
+                .modified()
+                .expect("mtime"),
+            modified
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_chunk_and_save_manifest_atomic_idempotent() {
+        let base = temp_root("atomic");
+        let source = base.join("source");
+        let vault_root = base.join("vault");
+        fs::create_dir_all(&source).expect("create source");
+        fs::write(source.join("shared.bin"), b"AAAABBBB").expect("write source file");
+        let vault = HistoryVault::open(&vault_root, 4).expect("open vault");
+        vault
+            .create_full_snapshot("one", 10, &source, true)
+            .expect("first snapshot");
+        vault
+            .create_full_snapshot("two", 20, &source, true)
+            .expect("second snapshot");
+
+        let mut chunk_contents: Vec<Vec<u8>> = fs::read_dir(vault_root.join("chunks"))
+            .expect("read chunks dir")
+            .map(|entry| entry.expect("chunk entry"))
+            .map(|entry| fs::read(entry.path()).expect("read chunk file"))
+            .collect();
+        chunk_contents.sort();
+        assert_eq!(chunk_contents, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+
+        let count_temp = |dir: &Path| -> usize {
+            fs::read_dir(dir)
+                .expect("read dir")
+                .map(|entry| entry.expect("dir entry"))
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".diffspan_tmp_")
+                })
+                .count()
+        };
+        assert_eq!(count_temp(&vault_root.join("chunks")), 0);
+        assert_eq!(count_temp(&vault_root.join("manifests")), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_children_skips_reparse_junction_and_symlink_not_followed() {
+        let base = temp_root("reparse");
+        let source = base.join("source");
+        let outside = base.join("outside");
+        let vault_root = base.join("vault");
+        fs::create_dir_all(&source).expect("create source");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(outside.join("secret.txt"), b"secret").expect("write secret");
+        fs::write(source.join("ok.txt"), b"ok").expect("write ok");
+        let vault = HistoryVault::open(&vault_root, CHUNK_SIZE_DEFAULT).expect("open vault");
+
+        #[cfg(windows)]
+        {
+            let junc = source.join("junc");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&outside)
+                .status()
+                .expect("spawn mklink");
+            assert!(status.success(), "mklink /J failed");
+            vault
+                .create_full_snapshot("snap", 100, &source, true)
+                .expect("snapshot");
+            let point = decode_restore_point(
+                &fs::read_to_string(manifest_file(&vault_root, "snap")).expect("read manifest"),
+            )
+            .expect("decode manifest");
+            for entry in &point.entries {
+                assert!(!entry.rel_path.contains("secret.txt"));
+                assert!(!entry.rel_path.contains("junc"));
+            }
+            fs::remove_dir(&junc).expect("remove junction");
+        }
+
+        #[cfg(unix)]
+        {
+            let link_dir = source.join("link_dir");
+            std::os::unix::fs::symlink(&outside, &link_dir).expect("create symlink");
+            vault
+                .create_full_snapshot("snap", 100, &source, true)
+                .expect("snapshot");
+            let point = decode_restore_point(
+                &fs::read_to_string(manifest_file(&vault_root, "snap")).expect("read manifest"),
+            )
+            .expect("decode manifest");
+            for entry in &point.entries {
+                assert!(!entry.rel_path.contains("secret.txt"));
+            }
+            let link_entry = point
+                .entries
+                .iter()
+                .find(|entry| entry.rel_path == "link_dir")
+                .expect("link entry");
+            assert!(matches!(
+                link_entry.kind,
+                StoredEntryKind::SymlinkRef { .. }
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
