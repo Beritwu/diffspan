@@ -210,9 +210,43 @@ fn is_within(rel: &str, prefix: &str) -> bool {
 /// True when `rel` matches any excluded prefix. Matching is exact-segment:
 /// `ignored` excludes `ignored` and `ignored/x` but not `ignored2`.
 fn is_excluded(rel: &str, prefixes: &[String]) -> bool {
-    prefixes
-        .iter()
-        .any(|prefix| is_within(rel, prefix.trim_matches('/')))
+    let rel_norm = rel.replace('\\', "/");
+    let rel_trim = rel_norm.trim_matches('/');
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    prefixes.iter().any(|prefix| {
+        let prefix_norm = prefix.replace('\\', "/");
+        let prefix_trim = prefix_norm.trim_matches('/');
+        if prefix_trim.is_empty() {
+            return false;
+        }
+        let matches_exact = if case_insensitive {
+            rel_trim.eq_ignore_ascii_case(prefix_trim)
+        } else {
+            rel_trim == prefix_trim
+        };
+        if matches_exact {
+            return true;
+        }
+        let Some(head) = rel_trim.get(..prefix_trim.len()) else {
+            return false;
+        };
+        let head_matches = if case_insensitive {
+            head.eq_ignore_ascii_case(prefix_trim)
+        } else {
+            head == prefix_trim
+        };
+        head_matches && rel_trim.as_bytes().get(prefix_trim.len()) == Some(&b'/')
+    })
+}
+
+/// Verification strategy used when polling [`LiveOsDirectoryWatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchVerifyMode {
+    /// Routine low-overhead scan that reuses cached digest when size + mtime stamp matches.
+    IncrementalStamp,
+    /// Explicit verification that recomputes file content hash even when size + mtime match (catches G19 rewrites).
+    ForceHashVerify,
 }
 
 /// Hard recursion depth cap for directory walks so even exotic directory
@@ -1227,6 +1261,7 @@ impl LiveOsDirectoryWatcher {
             &BTreeMap::new(),
             &[],
             now_unix_nanos(),
+            WatchVerifyMode::IncrementalStamp,
         );
         subscription.known_revisions = walk
             .entries
@@ -1574,7 +1609,20 @@ impl LiveOsDirectoryWatcher {
     /// Returns [`WatchError::Paused`] while paused or [`WatchError::Stopped`]
     /// after [`LiveOsDirectoryWatcher::stop`].
     pub fn poll_once(&mut self) -> Result<Vec<ReconciledWatchChange>, WatchError> {
-        self.poll_once_with_unreadable(&[])
+        self.poll_once_with_mode(WatchVerifyMode::IncrementalStamp)
+    }
+
+    /// Poll the real OS directory once using the requested verification mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchError::Paused`] while paused or [`WatchError::Stopped`]
+    /// after [`LiveOsDirectoryWatcher::stop`].
+    pub fn poll_once_with_mode(
+        &mut self,
+        mode: WatchVerifyMode,
+    ) -> Result<Vec<ReconciledWatchChange>, WatchError> {
+        self.poll_once_with_mode_and_unreadable(mode, &[])
     }
 
     /// Like [`LiveOsDirectoryWatcher::poll_once`], while treating the named
@@ -1589,6 +1637,25 @@ impl LiveOsDirectoryWatcher {
         &mut self,
         simulated_unreadable_dirs: &[&str],
     ) -> Result<Vec<ReconciledWatchChange>, WatchError> {
+        self.poll_once_with_mode_and_unreadable(
+            WatchVerifyMode::IncrementalStamp,
+            simulated_unreadable_dirs,
+        )
+    }
+
+    /// Like [`LiveOsDirectoryWatcher::poll_once_with_mode`], while treating the
+    /// named relative directories as unreadable so no-false-delete behavior can
+    /// be exercised deterministically on all platforms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchError::Paused`] while paused or [`WatchError::Stopped`]
+    /// after [`LiveOsDirectoryWatcher::stop`].
+    pub fn poll_once_with_mode_and_unreadable(
+        &mut self,
+        mode: WatchVerifyMode,
+        simulated_unreadable_dirs: &[&str],
+    ) -> Result<Vec<ReconciledWatchChange>, WatchError> {
         let simulated: Vec<String> = simulated_unreadable_dirs
             .iter()
             .map(|d| normalize_rel(d))
@@ -1598,7 +1665,7 @@ impl LiveOsDirectoryWatcher {
             .core
             .lock()
             .map_err(|_| WatchError::Io("watcher state lock poisoned".to_string()))?;
-        poll_core_once(&mut guard, &simulated)
+        poll_core_once(&mut guard, &simulated, mode)
     }
 
     /// Start a background OS polling thread that emits reconciled change
@@ -1642,7 +1709,11 @@ impl LiveOsDirectoryWatcher {
                             match core.lock() {
                                 Ok(mut guard) => {
                                     if guard.subscription.state == WatchState::Active {
-                                        Some(poll_core_once(&mut guard, &[]))
+                                        Some(poll_core_once(
+                                            &mut guard,
+                                            &[],
+                                            WatchVerifyMode::IncrementalStamp,
+                                        ))
                                     } else {
                                         None
                                     }
@@ -1772,6 +1843,7 @@ impl LiveOsDirectoryWatcher {
             &guard.disk_snapshots,
             &[],
             now_unix_nanos(),
+            WatchVerifyMode::IncrementalStamp,
         );
         guard.disk_snapshots = walk.entries;
         // The catch-up rescan above already reconciled the pause window; drop
@@ -1908,6 +1980,7 @@ fn walk_live_disk(
     previous_stamps: &BTreeMap<String, DiskEntrySnapshot>,
     simulated_unreadable: &[String],
     scan_now_nanos: Option<i128>,
+    verify_mode: WatchVerifyMode,
 ) -> LiveDiskWalk {
     let mut walk = LiveDiskWalk {
         entries: BTreeMap::new(),
@@ -1921,6 +1994,7 @@ fn walk_live_disk(
         previous_stamps,
         simulated_unreadable,
         scan_now_nanos,
+        verify_mode,
         0,
         &mut walk,
     );
@@ -1935,6 +2009,7 @@ fn walk_live_dir(
     previous_stamps: &BTreeMap<String, DiskEntrySnapshot>,
     simulated_unreadable: &[String],
     scan_now_nanos: Option<i128>,
+    verify_mode: WatchVerifyMode,
     depth: usize,
     out: &mut LiveDiskWalk,
 ) {
@@ -1944,7 +2019,8 @@ fn walk_live_dir(
     }
     let entries = match fs::read_dir(abs) {
         Ok(entries) => entries,
-        Err(_) => {
+        Err(err) => {
+            let _is_locked = crate::is_file_locked_or_sharing_error(&err);
             out.unreadable_dirs.push(rel.to_string());
             return;
         }
@@ -1974,7 +2050,12 @@ fn walk_live_dir(
         let meta = match fs::symlink_metadata(&child_abs) {
             Ok(meta) => meta,
             Err(err) => {
-                out.unreadable_files.push((child_rel, err.to_string()));
+                let reason = if crate::is_file_locked_or_sharing_error(&err) {
+                    format!("file locked or sharing contention: {err}")
+                } else {
+                    err.to_string()
+                };
+                out.unreadable_files.push((child_rel, reason));
                 continue;
             }
         };
@@ -2006,19 +2087,21 @@ fn walk_live_dir(
                 previous_stamps,
                 simulated_unreadable,
                 scan_now_nanos,
+                verify_mode,
                 depth + 1,
                 out,
             );
         } else if meta.is_file() {
             let size_bytes = meta.len();
             let modified_nanos = stamp_modified_nanos(&meta);
-            let can_reuse = matches!(
-                (previous_stamps.get(&child_rel), modified_nanos, scan_now_nanos),
-                (Some(prev), Some(cur_mtime), Some(now_ns))
-                    if prev.size_bytes == size_bytes
-                        && prev.modified_nanos == Some(cur_mtime)
-                        && now_ns.saturating_sub(cur_mtime) > RACY_MTIME_WINDOW_NANOS
-            );
+            let can_reuse = verify_mode == WatchVerifyMode::IncrementalStamp
+                && matches!(
+                    (previous_stamps.get(&child_rel), modified_nanos, scan_now_nanos),
+                    (Some(prev), Some(cur_mtime), Some(now_ns))
+                        if prev.size_bytes == size_bytes
+                            && prev.modified_nanos == Some(cur_mtime)
+                            && now_ns.saturating_sub(cur_mtime) > RACY_MTIME_WINDOW_NANOS
+                );
             if can_reuse {
                 if let Some(prev) = previous_stamps.get(&child_rel) {
                     out.entries.insert(child_rel, prev.clone());
@@ -2028,7 +2111,12 @@ fn walk_live_dir(
             let rev = match fs::File::open(&child_abs).and_then(ContentRevision::of_reader) {
                 Ok(rev) => rev,
                 Err(err) => {
-                    out.unreadable_files.push((child_rel, err.to_string()));
+                    let reason = if crate::is_file_locked_or_sharing_error(&err) {
+                        format!("file locked or sharing contention: {err}")
+                    } else {
+                        err.to_string()
+                    };
+                    out.unreadable_files.push((child_rel, reason));
                     continue;
                 }
             };
@@ -2084,22 +2172,76 @@ fn open_os_watch(root: &Path) -> Result<OpenedOsWatch, WatchError> {
 }
 
 /// Strip a Windows verbatim path prefix (`\\?\` or `//?/`) after separator
-/// normalization so lexically identical paths compare equal.
-fn strip_verbatim_prefix(normalized: &str) -> &str {
+/// normalization so lexically identical paths compare equal. UNC verbatim
+/// prefixes (`//?/UNC/`) are rewritten to a normal UNC path (`//server/share`).
+fn strip_verbatim_prefix(normalized: &str) -> String {
+    if let Some(head) = normalized.get(..8) {
+        if head.eq_ignore_ascii_case("//?/unc/") {
+            return format!("//{}", &normalized[8..]);
+        }
+    }
     normalized
-        .strip_prefix("//?/UNC/")
-        .unwrap_or_else(|| normalized.strip_prefix("//?/").unwrap_or(normalized))
+        .strip_prefix("//?/")
+        .unwrap_or(normalized)
+        .to_string()
+}
+
+/// Remove the macOS `/private` alias prefix from `/private/var`, `/private/tmp`,
+/// and `/private/etc` paths unconditionally.
+///
+/// This helper is pure and platform-agnostic; only
+/// [`strip_macos_private_alias`] gates it to macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn strip_macos_private_alias_unconditional(normalized: &str) -> &str {
+    const ALIASES: [&str; 3] = ["/private/var", "/private/tmp", "/private/etc"];
+    for alias in ALIASES {
+        if normalized == alias
+            || normalized
+                .strip_prefix(alias)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return &normalized["/private".len()..];
+        }
+    }
+    normalized
+}
+
+/// Remove the macOS `/private` alias prefix from `/private/var`, `/private/tmp`,
+/// and `/private/etc` paths on macOS only.
+///
+/// On non-macOS targets the input is returned unchanged so alias folding never
+/// affects path identity on those platforms.
+#[cfg(target_os = "macos")]
+fn strip_macos_private_alias(normalized: &str) -> &str {
+    strip_macos_private_alias_unconditional(normalized)
+}
+
+/// Remove the macOS `/private` alias prefix from `/private/var`, `/private/tmp`,
+/// and `/private/etc` paths on macOS only.
+///
+/// On non-macOS targets the input is returned unchanged so alias folding never
+/// affects path identity on those platforms.
+#[cfg(not(target_os = "macos"))]
+fn strip_macos_private_alias(normalized: &str) -> &str {
+    normalized
+}
+
+fn normalize_lexical_path(path: &Path) -> String {
+    let replaced = path.to_string_lossy().replace('\\', "/");
+    let stripped = strip_verbatim_prefix(&replaced);
+    strip_macos_private_alias(&stripped).to_string()
 }
 
 /// Lexically relativize `path` against `root` after separator normalization,
-/// tolerating Windows verbatim prefixes and drive/directory case differences.
+/// tolerating Windows verbatim prefixes, macOS `/private` aliases, and
+/// Windows/macOS directory case differences.
 fn lexical_rel_from_root(root: &Path, path: &Path) -> Option<PathBuf> {
-    let root_norm = strip_verbatim_prefix(&root.to_string_lossy().replace('\\', "/")).to_string();
-    let path_norm = strip_verbatim_prefix(&path.to_string_lossy().replace('\\', "/")).to_string();
+    let root_norm = normalize_lexical_path(root);
+    let path_norm = normalize_lexical_path(path);
     let root_trim = root_norm.trim_end_matches('/');
     let prefix_len = root_trim.len();
     let path_prefix = path_norm.get(..prefix_len)?;
-    let boundary_matches = if cfg!(windows) {
+    let boundary_matches = if cfg!(any(windows, target_os = "macos")) {
         path_prefix.eq_ignore_ascii_case(root_trim)
     } else {
         path_prefix == root_trim
@@ -2312,6 +2454,7 @@ fn translate_notify_event(
 fn poll_core_once(
     core: &mut LiveWatchCore,
     simulated_unreadable: &[String],
+    verify_mode: WatchVerifyMode,
 ) -> Result<Vec<ReconciledWatchChange>, WatchError> {
     match core.subscription.state {
         WatchState::Active => {}
@@ -2330,6 +2473,7 @@ fn poll_core_once(
         &core.disk_snapshots,
         simulated_unreadable,
         now_unix_nanos(),
+        verify_mode,
     );
 
     // Drain the bounded OS watcher channel without ever blocking, then
@@ -3149,5 +3293,291 @@ mod tests {
             .gap_markers()
             .iter()
             .any(|marker| marker.contains("overflow")));
+    }
+
+    #[test]
+    fn poll_force_hash_verify_detects_same_size_same_mtime_rewrite() {
+        let root = std::env::temp_dir().join(format!(
+            "diffspan-watch-g19-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create g19 watch root");
+        let path = root.join("g19.txt");
+        std::fs::write(&path, b"AlphaToken1234").expect("write initial g19 content");
+        let one_hour_ago = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .expect("one hour ago");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open g19 for initial mtime update")
+            .set_modified(one_hour_ago)
+            .expect("set initial g19 mtime");
+
+        let mut watcher = LiveOsDirectoryWatcher::with_subscription_id(
+            "g19-verify-mode-test",
+            &root,
+            Vec::new(),
+            None,
+        )
+        .expect("initialize g19 watcher");
+
+        std::fs::write(&path, b"OmegaToken1234").expect("overwrite g19 content");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open g19 for mtime restore")
+            .set_modified(one_hour_ago)
+            .expect("restore g19 mtime");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let guard = watcher.core.lock().expect("lock watcher core");
+            if let Some(rx) = guard.notify_rx.as_ref() {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+
+        let incremental = watcher
+            .poll_once_with_mode(WatchVerifyMode::IncrementalStamp)
+            .expect("poll incremental stamp");
+        assert!(
+            incremental.is_empty(),
+            "IncrementalStamp must reuse cached digest when size + mtime match, got {incremental:?}"
+        );
+
+        let forced = watcher
+            .poll_once_with_mode(WatchVerifyMode::ForceHashVerify)
+            .expect("poll force hash verify");
+        assert_eq!(
+            forced.len(),
+            1,
+            "expected exactly one force-verified change, got {forced:?}"
+        );
+        assert_eq!(forced[0].rel_path, "g19.txt");
+        assert_eq!(forced[0].kind, ObservedChangeKind::Updated);
+        assert_eq!(
+            forced[0].revision,
+            Some(ContentRevision::of_bytes(b"OmegaToken1234"))
+        );
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_unc_and_drive_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix("//?/UNC/srv/share/a.txt"),
+            "//srv/share/a.txt"
+        );
+        assert_eq!(
+            strip_verbatim_prefix("//?/unc/srv/share/a.txt"),
+            "//srv/share/a.txt"
+        );
+        assert_eq!(strip_verbatim_prefix("//?/C:/temp/a.txt"), "C:/temp/a.txt");
+        assert_eq!(strip_verbatim_prefix("/tmp/a.txt"), "/tmp/a.txt");
+    }
+
+    #[test]
+    fn lexical_rel_from_root_handles_unc_private_alias_and_case() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            lexical_rel_from_root(
+                Path::new("//?/unc/srv/share/root"),
+                Path::new("//?/UNC/srv/share/root/a.txt")
+            ),
+            Some(PathBuf::from("a.txt"))
+        );
+        let private_alias_expected = if cfg!(target_os = "macos") {
+            Some(PathBuf::from("a.txt"))
+        } else {
+            None
+        };
+        assert_eq!(
+            lexical_rel_from_root(
+                Path::new("/private/var/folders/work"),
+                Path::new("/var/folders/work/a.txt")
+            ),
+            private_alias_expected
+        );
+        assert_eq!(
+            lexical_rel_from_root(
+                Path::new("/var/folders/work"),
+                Path::new("/private/var/folders/work/a.txt")
+            ),
+            private_alias_expected
+        );
+        assert_eq!(
+            lexical_rel_from_root(Path::new("/private/tmp"), Path::new("/private/tmp/a.txt")),
+            Some(PathBuf::from("a.txt"))
+        );
+        assert_eq!(
+            lexical_rel_from_root(Path::new("/private/etc"), Path::new("/private/etc/hosts")),
+            Some(PathBuf::from("hosts"))
+        );
+
+        let root = Path::new("/Users/Shared/Root");
+        let path = Path::new("/users/shared/root/File.txt");
+        let expected = if cfg!(any(windows, target_os = "macos")) {
+            Some(PathBuf::from("File.txt"))
+        } else {
+            None
+        };
+        assert_eq!(lexical_rel_from_root(root, path), expected);
+    }
+
+    #[test]
+    fn is_excluded_normalizes_separators_and_respects_platform_case() {
+        let prefixes = vec![
+            "ignored".to_string(),
+            "Build/Out".to_string(),
+            "cache\\nested".to_string(),
+            "/slash/".to_string(),
+        ];
+        assert!(is_excluded("ignored", &prefixes));
+        assert!(is_excluded("ignored/x", &prefixes));
+        assert!(!is_excluded("ignored2", &prefixes));
+        assert!(is_excluded("ignored\\x", &prefixes));
+        assert!(is_excluded("/ignored/x/", &prefixes));
+        assert!(is_excluded("cache/nested/file.txt", &prefixes));
+        assert!(is_excluded("cache\\nested\\file.txt", &prefixes));
+        assert!(is_excluded("slash/file.txt", &prefixes));
+
+        let case_prefixes = vec!["Build/Out".to_string()];
+        let exact_prefixes = vec!["ignored".to_string()];
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(is_excluded("build/out/file.txt", &case_prefixes));
+            assert!(is_excluded("IGNORED", &exact_prefixes));
+        } else {
+            assert!(!is_excluded("build/out/file.txt", &case_prefixes));
+            assert!(!is_excluded("IGNORED", &exact_prefixes));
+        }
+    }
+
+    #[test]
+    fn strip_macos_private_alias_is_strictly_gated_to_macos() {
+        assert_eq!(
+            strip_macos_private_alias_unconditional("/private/var/folders/work"),
+            "/var/folders/work"
+        );
+        assert_eq!(
+            strip_macos_private_alias_unconditional("/private/tmp/a.txt"),
+            "/tmp/a.txt"
+        );
+        assert_eq!(
+            strip_macos_private_alias_unconditional("/private/etc/hosts"),
+            "/etc/hosts"
+        );
+        assert_eq!(
+            strip_macos_private_alias_unconditional("/private/foo"),
+            "/private/foo"
+        );
+        assert_eq!(
+            strip_macos_private_alias_unconditional("/private/variable"),
+            "/private/variable"
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(strip_macos_private_alias("/private/foo"), "/private/foo");
+            assert_eq!(
+                strip_macos_private_alias("/private/var/folders/work"),
+                "/private/var/folders/work"
+            );
+            assert_eq!(
+                lexical_rel_from_root(
+                    std::path::Path::new("/private/foo"),
+                    std::path::Path::new("/private/foo/a.txt")
+                ),
+                Some(std::path::PathBuf::from("a.txt"))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_watcher_locked_file_preserves_known_revision_and_emits_unknown_gap() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "diff-local-locked-file-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let tracked = root.join("tracked.txt");
+        std::fs::write(&tracked, b"version-1").expect("write initial tracked file");
+
+        let mut watcher = LiveOsDirectoryWatcher::with_subscription_id(
+            "locked-file-test",
+            &root,
+            Vec::new(),
+            None,
+        )
+        .expect("init watcher");
+
+        let _initial = watcher
+            .poll_once_with_mode(WatchVerifyMode::ForceHashVerify)
+            .expect("initial poll");
+        assert!(
+            watcher
+                .known_revisions()
+                .keys()
+                .any(|key| key.ends_with("tracked.txt")),
+            "tracked file should be known after the initial poll"
+        );
+
+        let exclusive_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&tracked)
+            .expect("open tracked file with exclusive share mode");
+        let locked_changes = watcher
+            .poll_once_with_mode(WatchVerifyMode::ForceHashVerify)
+            .expect("poll while locked");
+        let locked_debug = format!("{locked_changes:?}");
+        assert!(
+            locked_debug.contains("UnknownGap"),
+            "locked poll should emit UnknownGap, got: {locked_debug}"
+        );
+        assert!(
+            locked_debug.contains("locked") || locked_debug.contains("sharing"),
+            "UnknownGap reason should mention locked/sharing contention, got: {locked_debug}"
+        );
+        assert!(
+            !locked_debug.contains("Removed"),
+            "locked poll must not emit Removed, got: {locked_debug}"
+        );
+        assert!(
+            watcher
+                .known_revisions()
+                .keys()
+                .any(|key| key.ends_with("tracked.txt")),
+            "locked file must remain in known_revisions"
+        );
+
+        drop(exclusive_lock);
+        std::fs::write(&tracked, b"version-2-updated").expect("rewrite tracked file");
+        let updated_changes = watcher
+            .poll_once_with_mode(WatchVerifyMode::ForceHashVerify)
+            .expect("poll after unlock");
+        let updated_debug = format!("{updated_changes:?}");
+        assert!(
+            updated_debug.contains("Updated"),
+            "unlocked rewrite should emit Updated, got: {updated_debug}"
+        );
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

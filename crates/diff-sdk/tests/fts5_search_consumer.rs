@@ -68,23 +68,20 @@ fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
 fn write_cloud_placeholder(path: &Path, windows_payload: &[u8]) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let _ = windows_payload;
         let file = fs::File::create(path).expect("create sparse placeholder fixture");
         file.set_len(64 * 1024)
             .expect("extend sparse placeholder fixture");
         drop(file);
         let meta = fs::symlink_metadata(path).expect("stat placeholder fixture");
-        if !diff_local::is_cloud_placeholder(&meta) {
-            let _ = fs::remove_file(path);
-            eprintln!(
-                "skipping cloud-placeholder assertion: sparse files are not cloud placeholders on this platform"
-            );
-            return false;
-        }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o000))
-            .expect("chmod placeholder fixture");
-        true
+        assert!(
+            !diff_local::is_cloud_placeholder(&meta),
+            "a normal sparse zero-block file must not classify as a cloud placeholder"
+        );
+        assert!(diff_local::is_cloud_placeholder_attributes(0x0000_1000));
+        assert!(diff_local::is_macos_dataless_flags(diff_local::SF_DATALESS));
+        fs::remove_file(path).expect("remove sparse placeholder fixture");
+        false
     }
     #[cfg(windows)]
     {

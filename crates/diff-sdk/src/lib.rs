@@ -138,6 +138,9 @@ pub mod work_product_guard;
 pub mod workbench_hub;
 #[cfg(feature = "directory")]
 pub mod workspace_lifecycle;
+/// Workspace registry management, FTS5 synchronization, and commit guards.
+#[cfg(feature = "directory")]
+pub mod workspace_search_hub;
 /// Writeback transaction types and execution engine.
 pub mod writeback_transaction;
 

@@ -469,16 +469,27 @@ impl WorkspaceChangeIndex {
         emitted
     }
 
-    /// Remove a project's indexed files and recorded transitions.
+    /// Remove a project's indexed files and recorded transitions, propagating persistence errors.
     ///
     /// Returns `true` when any entry was removed from either collection.
-    pub fn remove_project(&mut self, project_id: &str) -> bool {
+    pub fn remove_project_persisted(&mut self, project_id: &str) -> Result<bool, String> {
         let removed_files = self.indexed_files.remove(project_id).is_some();
         let before = self.recorded_changes.len();
         self.recorded_changes
             .retain(|change| change.project_id != project_id);
         let removed_changes = self.recorded_changes.len() != before;
-        removed_files || removed_changes
+        let removed = removed_files || removed_changes;
+        if removed && !self.state_dir.as_os_str().is_empty() {
+            self.save_atomic()?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove a project's indexed files and recorded transitions.
+    ///
+    /// Returns `true` when any entry was removed from either collection.
+    pub fn remove_project(&mut self, project_id: &str) -> bool {
+        self.remove_project_persisted(project_id).unwrap_or(false)
     }
 
     /// Search recorded historical `old_value` transitions.

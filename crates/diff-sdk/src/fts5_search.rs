@@ -53,21 +53,145 @@ fn has_hard_excluded_rel(rel: &str) -> bool {
     rel.split('/').any(is_hard_excluded_seg)
 }
 
-#[cfg(feature = "directory")]
-fn is_excluded_rel(rel: &str, prefixes: &[String]) -> bool {
-    diff_local::watch_monitor::is_excluded_rel_path(rel, prefixes)
+fn normalize_exclusion_path(raw: &str) -> String {
+    let mut normalized = raw.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized.trim_matches('/').to_string()
 }
 
-#[cfg(not(feature = "directory"))]
-fn is_excluded_rel(rel: &str, prefixes: &[String]) -> bool {
-    let normalized = rel.replace('\\', "/").to_lowercase();
-    let normalized = normalized.trim_matches('/');
-    prefixes.iter().any(|prefix| {
-        let prefix = prefix.replace('\\', "/").to_lowercase();
-        let prefix = prefix.trim_matches('/');
-        !prefix.is_empty()
-            && (normalized == prefix || normalized.starts_with(&format!("{prefix}/")))
+fn exclusion_case_fold(value: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        value.to_lowercase()
+    } else {
+        value.to_string()
+    }
+}
+
+fn full_root_exclusion_pattern(pattern: &str) -> bool {
+    matches!(pattern, "." | "./" | "*" | "**" | "**/*")
+}
+
+/// Returns `true` when `patterns` contains a rule that excludes the whole root.
+pub(crate) fn is_full_root_excluded(patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| full_root_exclusion_pattern(pattern.trim()))
+}
+
+/// Returns `true` when `rel` is excluded by any of `patterns`.
+pub(crate) fn is_excluded_rel(rel: &str, patterns: &[String]) -> bool {
+    let rel_normalized = normalize_exclusion_path(rel);
+    if rel_normalized.is_empty() {
+        return false;
+    }
+    let rel_cmp = exclusion_case_fold(&rel_normalized);
+    let basename = rel_cmp.rsplit('/').next().unwrap_or(rel_cmp.as_str());
+    patterns.iter().any(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if full_root_exclusion_pattern(trimmed) {
+            return true;
+        }
+        let raw_norm = trimmed.replace('\\', "/");
+        let has_trailing_slash = raw_norm.ends_with('/');
+        let pattern = exclusion_case_fold(&normalize_exclusion_path(trimmed));
+        if pattern.is_empty() {
+            return false;
+        }
+        if pattern.contains('*') || pattern.contains('?') {
+            if pattern.contains('/') {
+                return wildcard_exclusion_match(&pattern, &rel_cmp);
+            }
+            return wildcard_exclusion_match(&pattern, &rel_cmp)
+                || wildcard_exclusion_match(&pattern, basename);
+        }
+        if has_trailing_slash {
+            return rel_cmp == pattern
+                || rel_cmp.starts_with(&format!("{pattern}/"))
+                || (!pattern.contains('/') && rel_cmp.contains(&format!("/{pattern}/")));
+        }
+        if pattern.starts_with('.') {
+            if pattern.contains('/') {
+                return rel_cmp == pattern || rel_cmp.starts_with(&format!("{pattern}/"));
+            }
+            return rel_cmp == pattern
+                || rel_cmp.starts_with(&format!("{pattern}/"))
+                || rel_cmp.contains(&format!("/{pattern}/"))
+                || (basename.len() > pattern.len() && basename.ends_with(&pattern));
+        }
+        rel_cmp == pattern || rel_cmp.starts_with(&format!("{pattern}/"))
     })
+}
+
+#[derive(Clone, Copy)]
+enum ExclusionGlobToken {
+    Literal(char),
+    Question,
+    Star,
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+fn exclusion_glob_tokens(pattern: &str) -> Vec<ExclusionGlobToken> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => {
+                if chars.peek() == Some(&'*') {
+                    chars.next();
+                    if chars.peek() == Some(&'/') {
+                        chars.next();
+                        tokens.push(ExclusionGlobToken::DoubleStarSlash);
+                    } else {
+                        tokens.push(ExclusionGlobToken::DoubleStar);
+                    }
+                } else {
+                    tokens.push(ExclusionGlobToken::Star);
+                }
+            }
+            '?' => tokens.push(ExclusionGlobToken::Question),
+            literal => tokens.push(ExclusionGlobToken::Literal(literal)),
+        }
+    }
+    tokens
+}
+
+fn wildcard_exclusion_match(pattern: &str, text: &str) -> bool {
+    let tokens = exclusion_glob_tokens(pattern);
+    let text: Vec<char> = text.chars().collect();
+    let token_count = tokens.len();
+    let text_len = text.len();
+    let mut dp = vec![vec![false; text_len + 1]; token_count + 1];
+    dp[0][0] = true;
+    for i in 1..=token_count {
+        dp[i][0] = matches!(
+            tokens[i - 1],
+            ExclusionGlobToken::Star
+                | ExclusionGlobToken::DoubleStar
+                | ExclusionGlobToken::DoubleStarSlash
+        ) && dp[i - 1][0];
+        let mut seen_prev = false;
+        for j in 1..=text_len {
+            seen_prev = seen_prev || dp[i - 1][j - 1];
+            dp[i][j] = match tokens[i - 1] {
+                ExclusionGlobToken::Star => dp[i - 1][j] || (dp[i][j - 1] && text[j - 1] != '/'),
+                ExclusionGlobToken::DoubleStar => dp[i - 1][j] || dp[i][j - 1],
+                ExclusionGlobToken::DoubleStarSlash => {
+                    dp[i - 1][j] || (text[j - 1] == '/' && seen_prev)
+                }
+                ExclusionGlobToken::Question => dp[i - 1][j - 1] && text[j - 1] != '/',
+                ExclusionGlobToken::Literal(expected) => {
+                    dp[i - 1][j - 1] && text[j - 1] == expected
+                }
+            };
+        }
+    }
+    dp[token_count][text_len]
 }
 
 fn is_under_any_prefix(path: &str, prefixes: &[String]) -> bool {
@@ -84,7 +208,7 @@ CREATE TABLE IF NOT EXISTS chunks_store (chunk_id INTEGER PRIMARY KEY AUTOINCREM
  rel_path TEXT NOT NULL, container_or_sheet TEXT NOT NULL, page_or_row TEXT NOT NULL,
  doc_kind TEXT NOT NULL, snippet TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
- chunk_id UNINDEXED, body, tokenize='unicode61');";
+ chunk_id UNINDEXED, body, tokenize='unicode61', prefix='2 3');";
 const SEARCH_SELECT_SQL: &str = "\
 SELECT cs.rel_path, cs.container_or_sheet, cs.page_or_row, cs.doc_kind, \
 ifnull(f.metadata_only, 0), bm25(fts_chunks), cs.snippet, ifnull(f.is_deleted, 0), \
@@ -100,6 +224,24 @@ pub enum FtsSyncMode {
     IncrementalStamp,
     /// Always recompute file BLAKE3 digest for regular files to detect same-size/same-mtime edits (G19).
     ForceHashVerify,
+}
+
+/// Options controlling FTS5 synchronization and watch-change application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtsSyncOptions {
+    /// Verification mode controlling whether matching `(size, mtime)` stamps skip re-hashing.
+    pub mode: FtsSyncMode,
+    /// Root-relative directory prefixes excluded from indexing and purged if previously indexed.
+    pub exclude_prefixes: Vec<String>,
+}
+
+impl Default for FtsSyncOptions {
+    fn default() -> Self {
+        Self {
+            mode: FtsSyncMode::ForceHashVerify,
+            exclude_prefixes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -206,23 +348,54 @@ impl Fts5WorkspaceIndex {
         exclude_prefixes: &[String],
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<IncrementalIndexStats, String> {
+        self.sync_directory_with_guard(
+            root,
+            &FtsSyncOptions {
+                mode,
+                exclude_prefixes: exclude_prefixes.to_vec(),
+            },
+            cancel,
+            None::<fn() -> Result<(), String>>,
+        )
+    }
+
+    /// Synchronize the index with `root` using `options`, enforcing excluded
+    /// prefixes and invoking `before_commit` inside the write transaction before
+    /// the commit is finalized.
+    ///
+    /// When all paths under `root` are excluded, directory traversal is skipped
+    /// and every previously indexed entry is physically purged.
+    pub fn sync_directory_with_guard<F>(
+        &mut self,
+        root: &Path,
+        options: &FtsSyncOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        before_commit: Option<F>,
+    ) -> Result<IncrementalIndexStats, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err("已取消索引同步".into());
         }
+        let mode = options.mode;
+        let exclude_prefixes = &options.exclude_prefixes;
         let existing = self.read_existing()?;
         let (mut files, mut stats) = (Vec::new(), zero_stats());
         let mut unverified_prefixes: Vec<String> = Vec::new();
         let mut unverified_paths: BTreeSet<String> = BTreeSet::new();
-        self.collect_dir_bounded(
-            root,
-            "",
-            0,
-            &mut files,
-            exclude_prefixes,
-            &mut unverified_prefixes,
-            &mut unverified_paths,
-            &mut stats,
-        )?;
+        if !is_full_root_excluded(exclude_prefixes) {
+            self.collect_dir_bounded(
+                root,
+                "",
+                0,
+                &mut files,
+                exclude_prefixes,
+                &mut unverified_prefixes,
+                &mut unverified_paths,
+                &mut stats,
+            )?;
+        }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let excluded_purges: Vec<String> = existing
             .keys()
@@ -280,7 +453,12 @@ impl Fts5WorkspaceIndex {
             } else {
                 let digest = match hash_file(&abs) {
                     Ok(digest) => digest,
-                    Err(_) => {
+                    Err(err) => {
+                        if is_file_locked_io_error(&err) {
+                            unverified_paths.insert(rel.clone());
+                            stats.skipped_unreadable_or_truncated += 1;
+                            continue;
+                        }
                         if fs::symlink_metadata(&abs)
                             .err()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -345,7 +523,14 @@ impl Fts5WorkspaceIndex {
             })
             .cloned()
             .collect();
-        self.commit_prepared(&prepared, &removed, &excluded_purges, &mut stats)?;
+        self.commit_prepared_with_guard(
+            &prepared,
+            &removed,
+            &excluded_purges,
+            &mut stats,
+            cancel,
+            before_commit,
+        )?;
         Ok(stats)
     }
     /// Search active indexed chunks for `query`, returning at most `limit` ranked hits.
@@ -410,13 +595,12 @@ impl Fts5WorkspaceIndex {
         limit: usize,
         mode: SearchMode,
     ) -> Result<Vec<Fts5SearchHit>, String> {
-        let tokens: Vec<String> = build_fts_tokens(query)
-            .split_whitespace()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect();
-        if tokens.is_empty() || limit == 0 {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let Some(match_query) = build_fts_match_query(query) else {
+            return Ok(Vec::new());
+        };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let filter = match mode {
             SearchMode::ActiveOnly => " AND ifnull(f.is_deleted, 0) = 0",
@@ -425,7 +609,7 @@ impl Fts5WorkspaceIndex {
         };
         let search_sql = format!("{SEARCH_SELECT_SQL}{filter}{SEARCH_ORDER_LIMIT_SQL}");
         let mut stmt = sql(self.conn.prepare(&search_sql))?;
-        let rows = sql(stmt.query_map(params![tokens.join(" AND "), limit], |row| {
+        let rows = sql(stmt.query_map(params![match_query, limit], |row| {
             let score: f64 = row.get(5)?;
             Ok(Fts5SearchHit {
                 content_revision: row.get(8)?,
@@ -491,7 +675,7 @@ impl Fts5WorkspaceIndex {
                 }
             }
         }
-        let stats = self.apply_path_sets_with_options(
+        let stats = self.apply_path_sets_with_guard(
             root,
             &paths,
             &BTreeSet::new(),
@@ -499,6 +683,7 @@ impl Fts5WorkspaceIndex {
             mode,
             exclude_prefixes,
             cancel,
+            None::<fn() -> Result<(), String>>,
         )?;
         ledger.checkpoint(ledger.checkpoint_epoch + 1);
         Ok(stats)
@@ -510,34 +695,115 @@ impl Fts5WorkspaceIndex {
         root: &Path,
         changes: &[ReconciledWatchChange],
     ) -> Result<IncrementalIndexStats, String> {
-        let (mut upserts, mut removals) = (BTreeSet::new(), BTreeSet::new());
+        self.apply_watch_changes_with_options(root, changes, &FtsSyncOptions::default(), None)
+    }
+
+    /// Apply reconciled watch changes honoring FTS5 synchronization `options` and `cancel`.
+    #[cfg(feature = "directory")]
+    pub fn apply_watch_changes_with_options(
+        &mut self,
+        root: &Path,
+        changes: &[ReconciledWatchChange],
+        options: &FtsSyncOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<IncrementalIndexStats, String> {
+        self.apply_watch_changes_with_guard(
+            root,
+            changes,
+            options,
+            cancel,
+            None::<fn() -> Result<(), String>>,
+        )
+    }
+
+    /// Apply reconciled watch changes honoring FTS5 synchronization `options`,
+    /// `cancel`, and an optional `before_commit` guard executed before the
+    /// transaction is committed.
+    ///
+    /// A full-root exclusion or an `UnknownGap` entry falls back to
+    /// [`Self::sync_directory_with_guard`].
+    #[cfg(feature = "directory")]
+    pub fn apply_watch_changes_with_guard<F>(
+        &mut self,
+        root: &Path,
+        changes: &[ReconciledWatchChange],
+        options: &FtsSyncOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        before_commit: Option<F>,
+    ) -> Result<IncrementalIndexStats, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        if is_full_root_excluded(&options.exclude_prefixes) {
+            return self.sync_directory_with_guard(root, options, cancel, before_commit);
+        }
+        let mut upserts: BTreeSet<String> = BTreeSet::new();
+        let mut removals: BTreeSet<String> = BTreeSet::new();
+        let mut excluded_purges: Vec<String> = Vec::new();
         let mut has_unknown_gap = false;
         for change in changes {
             let rel = normalize_rel_path(&change.rel_path);
             match &change.kind {
-                ObservedChangeKind::Removed => removals.extend(rel),
-                ObservedChangeKind::Updated => upserts.extend(rel),
+                ObservedChangeKind::Removed => {
+                    if let Some(rel) = rel {
+                        if is_excluded_rel(&rel, &options.exclude_prefixes)
+                            || has_hard_excluded_rel(&rel)
+                        {
+                            excluded_purges.push(rel);
+                        } else {
+                            removals.insert(rel);
+                        }
+                    }
+                }
+                ObservedChangeKind::Updated => {
+                    if let Some(rel) = rel {
+                        if is_excluded_rel(&rel, &options.exclude_prefixes)
+                            || has_hard_excluded_rel(&rel)
+                        {
+                            excluded_purges.push(rel);
+                        } else {
+                            upserts.insert(rel);
+                        }
+                    }
+                }
                 ObservedChangeKind::MovedFrom { from } => {
-                    upserts.extend(rel);
-                    removals.extend(normalize_rel_path(from));
+                    if let Some(rel) = rel {
+                        if is_excluded_rel(&rel, &options.exclude_prefixes)
+                            || has_hard_excluded_rel(&rel)
+                        {
+                            excluded_purges.push(rel);
+                        } else {
+                            upserts.insert(rel);
+                        }
+                    }
+                    if let Some(from) = normalize_rel_path(from) {
+                        if is_excluded_rel(&from, &options.exclude_prefixes)
+                            || has_hard_excluded_rel(&from)
+                        {
+                            excluded_purges.push(from);
+                        } else {
+                            removals.insert(from);
+                        }
+                    }
                 }
                 ObservedChangeKind::UnknownGap { .. } => has_unknown_gap = true,
             }
         }
         if has_unknown_gap {
-            return self.sync_root_with_mode(root, FtsSyncMode::ForceHashVerify, None);
+            return self.sync_directory_with_guard(root, options, cancel, before_commit);
         }
         for p in &upserts {
             removals.remove(p);
         }
-        self.apply_path_sets_with_options(
+        self.apply_path_sets_with_guard(
             root,
             &upserts,
             &removals,
-            &[],
-            FtsSyncMode::ForceHashVerify,
-            &[],
-            None,
+            &excluded_purges,
+            options.mode,
+            &options.exclude_prefixes,
+            cancel,
+            before_commit,
         )
     }
     /// Sync the FTS5 index and mirror its entries into the index store at `store_dir`.
@@ -590,7 +856,7 @@ impl Fts5WorkspaceIndex {
     }
     #[cfg(feature = "directory")]
     #[allow(clippy::too_many_arguments)]
-    fn apply_path_sets_with_options(
+    fn apply_path_sets_with_guard<F>(
         &mut self,
         root: &Path,
         upserts: &BTreeSet<String>,
@@ -599,7 +865,11 @@ impl Fts5WorkspaceIndex {
         mode: FtsSyncMode,
         exclude_prefixes: &[String],
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<IncrementalIndexStats, String> {
+        before_commit: Option<F>,
+    ) -> Result<IncrementalIndexStats, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         enum SafePath {
             Valid(PathBuf),
             InvalidOrReparse,
@@ -861,7 +1131,13 @@ impl Fts5WorkspaceIndex {
                 }
                 let content_digest = match hash_file(abs) {
                     Ok(digest) => digest,
-                    Err(_) => {
+                    Err(err) => {
+                        if is_file_locked_io_error(&err) {
+                            unverified_paths.insert(rel.clone());
+                            unverified_prefixes.push(rel.clone());
+                            stats.skipped_unreadable_or_truncated += 1;
+                            continue;
+                        }
                         if fs::symlink_metadata(abs)
                             .err()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -935,17 +1211,31 @@ impl Fts5WorkspaceIndex {
                 !unverified_paths.contains(rel) && !is_under_any_prefix(rel, &unverified_prefixes)
             })
             .collect();
-        self.commit_prepared(&prepared, &to_remove, &excluded_purges, &mut stats)?;
+        self.commit_prepared_with_guard(
+            &prepared,
+            &to_remove,
+            &excluded_purges,
+            &mut stats,
+            cancel,
+            before_commit,
+        )?;
         Ok(stats)
     }
-    fn commit_prepared(
+    fn commit_prepared_with_guard<F>(
         &mut self,
         prepared: &[PreparedFile],
         removals: &[String],
         excluded_purges: &[String],
         stats: &mut IncrementalIndexStats,
-    ) -> Result<(), String> {
-        let tx = sql(self.conn.transaction())?;
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        before_commit: Option<F>,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        let tx = sql(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         for file in prepared {
             if file.stamp_only {
                 upsert_file(&tx, file)?;
@@ -991,6 +1281,16 @@ impl Fts5WorkspaceIndex {
                 params![rel_path, descendant_pattern],
             ))?;
             stats.removed_files += updated;
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            let _ = tx.rollback();
+            return Err("已取消索引同步".into());
+        }
+        if let Some(check) = before_commit {
+            if let Err(reason) = check() {
+                let _ = tx.rollback();
+                return Err(reason);
+            }
         }
         sql(tx.commit())
     }
@@ -1201,16 +1501,25 @@ fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
         const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
         const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        if meta.is_dir() {
+            return false;
+        }
         meta.file_attributes()
             & (FILE_ATTRIBUTE_OFFLINE
                 | FILE_ATTRIBUTE_RECALL_ON_OPEN
                 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
             != 0
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.is_file() && meta.len() > 0 && meta.blocks() == 0
+        use std::os::macos::fs::MetadataExt as _;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.is_file() && (meta.st_flags() & SF_DATALESS) != 0
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = meta;
+        false
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1249,9 +1558,34 @@ fn read_path_sync_row(conn: &Connection, rel_path: &str) -> Result<Option<PathSy
     }
 }
 
-fn fs_err<T>(res: std::io::Result<T>, path: &Path) -> Result<T, String> {
-    res.map_err(|e| format!("{}: {e}", path.display()))
+#[cfg(feature = "directory")]
+fn is_file_locked_io_error(err: &std::io::Error) -> bool {
+    diff_local::is_file_locked_or_sharing_error(err)
 }
+
+#[cfg(not(feature = "directory"))]
+fn is_file_locked_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    is_file_locked_raw_os_error(err.raw_os_error())
+}
+
+#[cfg(all(not(feature = "directory"), windows))]
+fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(32 | 33))
+}
+
+#[cfg(all(not(feature = "directory"), unix))]
+fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(11 | 35 | 16 | 26))
+}
+
+#[cfg(all(not(feature = "directory"), not(any(windows, unix))))]
+fn is_file_locked_raw_os_error(_raw: Option<i32>) -> bool {
+    false
+}
+
 fn zero_stats() -> IncrementalIndexStats {
     IncrementalIndexStats {
         scanned_files: 0,
@@ -1273,11 +1607,9 @@ fn file_stamp(meta: &fs::Metadata) -> (i64, Option<i64>) {
         modified.map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)),
     )
 }
-fn hash_file(path: &Path) -> Result<String, String> {
-    let file = fs_err(File::open(path), path)?;
-    ContentRevision::of_reader(file)
-        .map(|r| r.as_str().to_string())
-        .map_err(|e| format!("hash {}: {e}", path.display()))
+fn hash_file(path: &Path) -> Result<String, std::io::Error> {
+    let file = File::open(path)?;
+    ContentRevision::of_reader(file).map(|r| r.as_str().to_string())
 }
 fn delete_chunks(conn: &Connection, rel_path: &str) -> Result<(), String> {
     let fts_sql = "DELETE FROM fts_chunks WHERE chunk_id IN \
@@ -1520,23 +1852,20 @@ mod tests {
     fn write_cloud_placeholder(path: &Path, windows_payload: &[u8]) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
             let _ = windows_payload;
             let file = File::create(path).expect("create sparse placeholder fixture");
             file.set_len(64 * 1024)
                 .expect("extend sparse placeholder fixture");
             drop(file);
             let meta = fs::symlink_metadata(path).expect("stat placeholder fixture");
-            if !diff_local::is_cloud_placeholder(&meta) {
-                let _ = fs::remove_file(path);
-                eprintln!(
-                    "skipping cloud-placeholder assertion: sparse files are not cloud placeholders on this platform"
-                );
-                return false;
-            }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o000))
-                .expect("chmod placeholder fixture");
-            true
+            assert!(
+                !diff_local::is_cloud_placeholder(&meta),
+                "a normal sparse zero-block file must not classify as a cloud placeholder"
+            );
+            assert!(diff_local::is_cloud_placeholder_attributes(0x0000_1000));
+            assert!(diff_local::is_macos_dataless_flags(diff_local::SF_DATALESS));
+            fs::remove_file(path).expect("remove sparse placeholder fixture");
+            false
         }
         #[cfg(windows)]
         {
@@ -1650,5 +1979,302 @@ mod tests {
         );
         drop(index);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefix_query_and_legacy_schema_compat() {
+        let base = temp_root("fts5_prefix_query");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = base.join(".diffspan-fts").join("fts5.db");
+        std::fs::write(
+            root.join("auth.txt"),
+            b"authentication authorize auth_token",
+        )
+        .unwrap();
+        std::fs::write(root.join("cn.txt"), "差异计算引擎".as_bytes()).unwrap();
+        let mut index = Fts5WorkspaceIndex::open(&db_path).unwrap();
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+            .unwrap();
+
+        let auth_hits = index.search("auth*", 10).unwrap();
+        assert!(
+            auth_hits.iter().any(|hit| hit.rel_path == "auth.txt"),
+            "prefix query auth* must match authentication/authorize/auth_token"
+        );
+        let token_hits = index.search("auth_tok*", 10).unwrap();
+        assert!(
+            token_hits.iter().any(|hit| hit.rel_path == "auth.txt"),
+            "prefix query auth_tok* must match auth_token"
+        );
+        let cjk_hits = index.search("计算引擎", 10).unwrap();
+        assert!(
+            cjk_hits.iter().any(|hit| hit.rel_path == "cn.txt"),
+            "CJK query must match 差异计算引擎"
+        );
+        drop(index);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let legacy_base = temp_root("fts5_legacy_schema");
+        let legacy_root = legacy_base.join("root");
+        std::fs::create_dir_all(&legacy_root).unwrap();
+        let legacy_db = legacy_base.join(".diffspan-fts").join("fts5.db");
+        std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+        std::fs::write(
+            legacy_root.join("auth.txt"),
+            b"authentication authorize auth_token",
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts_chunks USING fts5(chunk_id UNINDEXED, body, tokenize='unicode61');",
+        )
+        .unwrap();
+        drop(conn);
+        let mut legacy = Fts5WorkspaceIndex::open(&legacy_db).unwrap();
+        legacy
+            .sync_root_with_mode(&legacy_root, FtsSyncMode::ForceHashVerify, None)
+            .unwrap();
+        let legacy_hits = legacy.search("auth*", 10).unwrap();
+        assert!(
+            legacy_hits.iter().any(|hit| hit.rel_path == "auth.txt"),
+            "legacy schema without prefix index must still serve auth* queries"
+        );
+        drop(legacy);
+        let _ = std::fs::remove_dir_all(&legacy_base);
+    }
+
+    #[test]
+    fn fts5_injection_and_empty_queries_are_safe() {
+        let base = temp_root("fts5_query_injection");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = base.join(".diffspan-fts").join("fts5.db");
+        std::fs::write(root.join("safe.txt"), b"alpha beta gamma body content").unwrap();
+        let mut index = Fts5WorkspaceIndex::open(&db_path).unwrap();
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+            .unwrap();
+
+        let adversarial_queries = [
+            "\"a\" OR b* NEAR/2 (body:^c) ***",
+            "AND",
+            "NOT",
+            "NEAR",
+            "***",
+            "",
+            "   ",
+            "()",
+        ];
+        for query in adversarial_queries {
+            if let Err(err) = index.search(query, 10) {
+                panic!("query {query:?} caused an error: {err}");
+            }
+        }
+        for query in ["", "   ", "***", "()"] {
+            let hits = index.search(query, 10).unwrap();
+            assert!(hits.is_empty(), "query {query:?} must return no hits");
+        }
+        drop(index);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn g19_incremental_stamp_vs_force_hash_verify() {
+        use std::time::{Duration, SystemTime};
+
+        let base = temp_root("fts5_g19_sdk");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = base.join(".diffspan-fts").join("fts5.db");
+        let file_path = root.join("g19.txt");
+        std::fs::write(&file_path, b"AlphaToken1234").unwrap();
+        let one_hour_ago = SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(one_hour_ago)
+            .unwrap();
+
+        let mut index = Fts5WorkspaceIndex::open(&db_path).unwrap();
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::IncrementalStamp, None)
+            .unwrap();
+        assert_eq!(index.search("Alpha*", 10).unwrap().len(), 1);
+        assert_eq!(index.search("Omega*", 10).unwrap().len(), 0);
+
+        std::fs::write(&file_path, b"OmegaToken1234").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(one_hour_ago)
+            .unwrap();
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::IncrementalStamp, None)
+            .unwrap();
+        assert_eq!(
+            index.search("Alpha*", 10).unwrap().len(),
+            1,
+            "IncrementalStamp must skip same-size same-mtime edits"
+        );
+        assert_eq!(index.search("Omega*", 10).unwrap().len(), 0);
+
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+            .unwrap();
+        assert_eq!(index.search("Alpha*", 10).unwrap().len(), 0);
+        assert_eq!(
+            index.search("Omega*", 10).unwrap().len(),
+            1,
+            "ForceHashVerify must detect same-size same-mtime edits"
+        );
+        drop(index);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_and_too_deep_files_preserved() {
+        let base = temp_root("fts5_preserve_unreadable_deep");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = base.join(".diffspan-fts").join("fts5.db");
+        let keep_path = root.join("keep.txt");
+        std::fs::write(&keep_path, b"LockedPreserveToken").unwrap();
+
+        let deep_components = MAX_WALK_DEPTH + 1;
+        let mut deep_dir = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        for _ in 0..deep_components {
+            deep_dir.push("a");
+        }
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        let deep_file = deep_dir.join("deep.txt");
+        std::fs::write(&deep_file, b"DeepOldToken").unwrap();
+        let deep_rel = format!("{}/deep.txt", vec!["a"; deep_components].join("/"));
+
+        let mut index = Fts5WorkspaceIndex::open(&db_path).unwrap();
+        index
+            .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+            .unwrap();
+
+        index
+            .conn
+            .execute(
+                "INSERT INTO indexed_files (rel_path, size_bytes, modified_nanos, content_digest, doc_kind, metadata_only, is_deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+                rusqlite::params![deep_rel, 12_i64, 0_i64, "deep-old-digest", "text"],
+            )
+            .unwrap();
+        index
+            .conn
+            .execute(
+                "INSERT INTO chunks_store (chunk_id, rel_path, container_or_sheet, page_or_row, doc_kind, snippet) VALUES (900001, ?1, '', '', 'text', 'DeepOldToken')",
+                rusqlite::params![deep_rel],
+            )
+            .unwrap();
+        index
+            .conn
+            .execute(
+                "INSERT INTO fts_chunks (chunk_id, body) VALUES (900001, 'DeepOldToken')",
+                rusqlite::params![],
+            )
+            .unwrap();
+
+        let stats;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let lock_handle = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&keep_path)
+                .unwrap();
+            stats = index
+                .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+                .unwrap();
+            drop(lock_handle);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&keep_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = index.sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None);
+            std::fs::set_permissions(&keep_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            stats = result.unwrap();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            stats = index
+                .sync_root_with_mode(&root, FtsSyncMode::ForceHashVerify, None)
+                .unwrap();
+        }
+
+        assert!(
+            stats.skipped_unreadable_or_truncated >= 1,
+            "expected skipped entries, got {stats:?}"
+        );
+        let keep_hits = index.search("LockedPreserveToken", 10).unwrap();
+        assert!(
+            keep_hits.iter().any(|hit| hit.rel_path == "keep.txt"),
+            "unreadable locked file must retain its previous index entry"
+        );
+        let deep_hits = index.search("DeepOldToken", 10).unwrap();
+        assert!(
+            deep_hits
+                .iter()
+                .any(|hit| hit.rel_path == deep_rel.as_str()),
+            "too-deep entry must be preserved"
+        );
+        let deep_count: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM indexed_files WHERE rel_path = ?1",
+                rusqlite::params![deep_rel],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deep_count, 1, "deep indexed_files row must remain");
+        drop(index);
+        let cleanup_root = std::fs::canonicalize(&root).unwrap_or(root);
+        let _ = std::fs::remove_dir_all(cleanup_root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn excluded_rel_handles_dot_prefixed_dirs_globs_and_extensions() {
+        let cache_dir = vec![".cache/".to_string()];
+        assert!(is_excluded_rel(".cache/a.txt", &cache_dir));
+        assert!(is_excluded_rel(".cache/sub/a.txt", &cache_dir));
+        assert!(is_excluded_rel("nested/.cache/b.txt", &cache_dir));
+        assert!(!is_excluded_rel("foo.cache", &cache_dir));
+        assert!(!is_excluded_rel(".cache2/a.txt", &cache_dir));
+        assert!(!is_excluded_rel("keep.txt", &cache_dir));
+
+        let ssh_dir = vec![".ssh/".to_string()];
+        assert!(is_excluded_rel(".ssh/id_rsa", &ssh_dir));
+        assert!(is_excluded_rel(".ssh/keys/prod", &ssh_dir));
+        assert!(!is_excluded_rel("readme.ssh", &ssh_dir));
+        assert!(!is_excluded_rel("keep.txt", &ssh_dir));
+
+        let secret_glob = vec!["*.secret".to_string()];
+        assert!(is_excluded_rel("top.secret", &secret_glob));
+        assert!(is_excluded_rel("sub/nested/api.secret", &secret_glob));
+        assert!(!is_excluded_rel("secret.txt", &secret_glob));
+
+        let log_ext = vec![".log".to_string()];
+        assert!(is_excluded_rel("app.log", &log_ext));
+        assert!(is_excluded_rel("dir/server.log", &log_ext));
+        assert!(is_excluded_rel(".log/entry.txt", &log_ext));
+        assert!(!is_excluded_rel("dir/app.txt", &log_ext));
+
+        let cache_no_slash = vec![".cache".to_string()];
+        assert!(is_excluded_rel(".cache/sub/a.txt", &cache_no_slash));
+        assert!(is_excluded_rel("nested/.cache/b.txt", &cache_no_slash));
+        assert!(is_excluded_rel("dump.cache", &cache_no_slash));
+        assert!(!is_excluded_rel("keep.txt", &cache_no_slash));
     }
 }

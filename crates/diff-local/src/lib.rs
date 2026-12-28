@@ -154,6 +154,124 @@ pub fn probe_volume_free_bytes(path: &std::path::Path) -> Option<u64> {
     fs2::available_space(path).ok()
 }
 
+/// Returns `true` when a Windows OS error code represents file lock or sharing contention.
+///
+/// Matches only `ERROR_SHARING_VIOLATION` (32) and `ERROR_LOCK_VIOLATION` (33).
+pub fn is_file_locked_or_sharing_os_code_for_windows(code: i32) -> bool {
+    matches!(code, 32 | 33)
+}
+
+/// Returns `true` when a Unix OS error code represents file lock or sharing contention.
+///
+/// Matches only `EAGAIN` (11), `EWOULDBLOCK` (35), `EBUSY` (16), and `ETXTBSY` (26).
+/// Unix codes 32 (`EPIPE`) and 33 (`EDOM`) are intentionally rejected.
+pub fn is_file_locked_or_sharing_os_code_for_unix(code: i32) -> bool {
+    matches!(code, 11 | 35 | 16 | 26)
+}
+
+/// Returns `true` when an OS error code represents file lock or sharing contention
+/// on the current target platform.
+#[cfg(windows)]
+pub fn is_file_locked_or_sharing_os_code(code: i32) -> bool {
+    is_file_locked_or_sharing_os_code_for_windows(code)
+}
+
+/// Returns `true` when an OS error code represents file lock or sharing contention
+/// on the current target platform.
+#[cfg(unix)]
+pub fn is_file_locked_or_sharing_os_code(code: i32) -> bool {
+    is_file_locked_or_sharing_os_code_for_unix(code)
+}
+
+/// Returns `true` when an OS error code represents file lock or sharing contention
+/// on the current target platform.
+#[cfg(not(any(windows, unix)))]
+pub fn is_file_locked_or_sharing_os_code(code: i32) -> bool {
+    let _ = code;
+    false
+}
+
+/// Returns `true` when an I/O error represents file lock or sharing contention.
+pub fn is_file_locked_or_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err
+            .raw_os_error()
+            .is_some_and(is_file_locked_or_sharing_os_code)
+}
+
+/// Probes whether `path` currently appears locked or subject to sharing contention.
+///
+/// On Windows this attempts a read-only open and inspects sharing failures. On
+/// Unix it additionally attempts a shared advisory lock and immediately releases
+/// it on success. Other platforms always report `false`.
+pub fn probe_file_lock_contention(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Err(e) => is_file_locked_or_sharing_error(&e),
+            Ok(_) => false,
+        }
+    }
+    #[cfg(unix)]
+    {
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Err(e) => is_file_locked_or_sharing_error(&e),
+            Ok(file) => match fs2::FileExt::try_lock_shared(&file) {
+                Err(e) => is_file_locked_or_sharing_error(&e),
+                Ok(()) => {
+                    let _ = fs2::FileExt::unlock(&file);
+                    false
+                }
+            },
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Normalizes a filesystem path into a comparison key.
+///
+/// Backslashes are converted to forward slashes, Windows verbatim prefixes are
+/// removed, duplicate separators are folded while preserving a leading UNC
+/// double slash, non-root trailing separators are removed, and the result is
+/// ASCII-lowercased on Windows and macOS.
+pub fn normalize_platform_path_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(b"//?/unc/") {
+        format!("//{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw
+    };
+
+    let is_unc = stripped.starts_with("//");
+    let mut collapsed = String::with_capacity(stripped.len());
+    for (index, ch) in stripped.chars().enumerate() {
+        if ch == '/' {
+            if (is_unc && index < 2) || !collapsed.ends_with('/') {
+                collapsed.push('/');
+            }
+        } else {
+            collapsed.push(ch);
+        }
+    }
+
+    let mut normalized = collapsed;
+    if normalized != "/" && normalized != "//" {
+        let trimmed_len = normalized.trim_end_matches('/').len();
+        normalized.truncate(trimmed_len);
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
 #[cfg(test)]
 mod cloud_placeholder_tests {
     use super::*;
@@ -277,5 +395,157 @@ mod cloud_placeholder_tests {
             matches!(free, Some(bytes) if bytes > 0),
             "temp dir volume should report some free bytes, got {free:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod platform_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn file_lock_error_codes_are_recognized() {
+        for code in [32, 33] {
+            assert!(
+                is_file_locked_or_sharing_os_code_for_windows(code),
+                "Windows OS code {code} should be classified as lock or sharing contention"
+            );
+        }
+        for code in [11, 35, 16, 26, 0, 2, 5] {
+            assert!(
+                !is_file_locked_or_sharing_os_code_for_windows(code),
+                "Windows OS code {code} should not be classified as lock or sharing contention"
+            );
+        }
+
+        for code in [11, 35, 16, 26] {
+            assert!(
+                is_file_locked_or_sharing_os_code_for_unix(code),
+                "Unix OS code {code} should be classified as lock or sharing contention"
+            );
+        }
+        for code in [32, 33, 0, 2, 5] {
+            assert!(
+                !is_file_locked_or_sharing_os_code_for_unix(code),
+                "Unix OS code {code} should not be classified as lock or sharing contention"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            for code in [32, 33] {
+                assert!(
+                    is_file_locked_or_sharing_os_code(code),
+                    "Windows OS code {code} should be classified as lock or sharing contention"
+                );
+                assert!(is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+            assert!(!is_file_locked_or_sharing_os_code(16));
+            assert!(!is_file_locked_or_sharing_error(
+                &std::io::Error::from_raw_os_error(16)
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            for code in [11, 35, 16, 26] {
+                assert!(
+                    is_file_locked_or_sharing_os_code(code),
+                    "Unix OS code {code} should be classified as lock or sharing contention"
+                );
+                assert!(is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+            for code in [32, 33] {
+                assert!(
+                    !is_file_locked_or_sharing_os_code(code),
+                    "Unix OS code {code} should not be classified as lock or sharing contention"
+                );
+                assert!(!is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+        }
+
+        let would_block = std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "simulated would-block condition",
+        );
+        assert!(is_file_locked_or_sharing_error(&would_block));
+
+        let not_found = std::io::Error::from_raw_os_error(2);
+        assert!(!is_file_locked_or_sharing_os_code(2));
+        assert!(!is_file_locked_or_sharing_error(&not_found));
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn probe_file_lock_contention_detects_real_lock_and_releases() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffspan-lock-contention-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("lock-target.txt");
+        std::fs::write(&path, b"lock contention fixture").expect("write fixture");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .expect("open fixture exclusively");
+            assert!(probe_file_lock_contention(&path));
+            drop(exclusive);
+            assert!(!probe_file_lock_contention(&path));
+        }
+
+        #[cfg(unix)]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open fixture");
+            fs2::FileExt::try_lock_exclusive(&file).expect("take exclusive lock");
+            assert!(probe_file_lock_contention(&path));
+            fs2::FileExt::unlock(&file).expect("release exclusive lock");
+            assert!(!probe_file_lock_contention(&path));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_platform_path_key_handles_unc_verbatim_and_root_paths() {
+        let unc =
+            normalize_platform_path_key(std::path::Path::new(r"\\?\UNC\Server\Share\Dir\\Sub\"));
+        let expected_unc = if cfg!(any(windows, target_os = "macos")) {
+            "//server/share/dir/sub"
+        } else {
+            "//Server/Share/Dir/Sub"
+        };
+        assert_eq!(unc, expected_unc);
+
+        let drive = normalize_platform_path_key(std::path::Path::new(r"\\?\C:\Dir\Sub\"));
+        let expected_drive = if cfg!(any(windows, target_os = "macos")) {
+            "c:/dir/sub"
+        } else {
+            "C:/Dir/Sub"
+        };
+        assert_eq!(drive, expected_drive);
+
+        assert_eq!(normalize_platform_path_key(std::path::Path::new("/")), "/");
     }
 }

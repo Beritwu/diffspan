@@ -514,6 +514,81 @@ fn flush_cjk(run: &mut Vec<char>, tokens: &mut Vec<String>) {
     }
     run.clear();
 }
+
+/// Builds a safe SQLite FTS5 `MATCH` query from raw user input.
+///
+/// Whitespace-separated tokens are converted into double-quoted terms:
+/// alphanumeric runs are lowercased and CJK runs emit unigrams plus adjacent
+/// bigrams. A trailing `*` becomes an FTS5 prefix query only on the last ASCII
+/// alphanumeric segment of its token. Returns `None` when no valid terms remain.
+pub fn build_fts_match_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_end_matches('*');
+        let wants_prefix = trimmed.len() < token.len();
+        let mut token_terms = Vec::new();
+        let mut last_ascii_term = None;
+        let mut word = String::new();
+        let mut cjk = Vec::new();
+
+        for ch in trimmed.chars() {
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                push_fts_word_segment(&mut word, &mut token_terms, &mut last_ascii_term);
+                cjk.push(ch);
+            } else if ch.is_alphanumeric() {
+                push_fts_cjk_segments(&mut cjk, &mut token_terms);
+                word.push(ch);
+            } else {
+                push_fts_word_segment(&mut word, &mut token_terms, &mut last_ascii_term);
+                push_fts_cjk_segments(&mut cjk, &mut token_terms);
+            }
+        }
+        push_fts_word_segment(&mut word, &mut token_terms, &mut last_ascii_term);
+        push_fts_cjk_segments(&mut cjk, &mut token_terms);
+
+        if let (true, Some(index)) = (
+            wants_prefix
+                && trimmed
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric()),
+            last_ascii_term,
+        ) {
+            token_terms[index].push('*');
+        }
+        terms.extend(token_terms);
+    }
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+fn push_fts_word_segment(
+    word: &mut String,
+    token_terms: &mut Vec<String>,
+    last_ascii_term: &mut Option<usize>,
+) {
+    if word.is_empty() {
+        return;
+    }
+    let lower = std::mem::take(word).to_lowercase();
+    let is_ascii = lower.chars().all(|c| c.is_ascii_alphanumeric());
+    token_terms.push(format!("\"{}\"", lower));
+    if is_ascii {
+        *last_ascii_term = Some(token_terms.len() - 1);
+    }
+}
+
+fn push_fts_cjk_segments(cjk: &mut Vec<char>, token_terms: &mut Vec<String>) {
+    token_terms.extend(cjk.iter().map(|ch| format!("\"{}\"", ch)));
+    for pair in cjk.windows(2) {
+        token_terms.push(format!("\"{}{}\"", pair[0], pair[1]));
+    }
+    cjk.clear();
+}
 fn chunk(container: &str, page: &str, kind: &str, text: &str) -> ExtractedChunk {
     ExtractedChunk {
         container_or_sheet: container.to_string(),
@@ -1543,5 +1618,54 @@ mod tests {
             .any(|reason| reason == "doc_parse_failed"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_fts_match_query_handles_prefix_terms() {
+        assert_eq!(
+            build_fts_match_query("auth*"),
+            Some("\"auth\"*".to_string())
+        );
+        assert_eq!(
+            build_fts_match_query("auth_tok*"),
+            Some("\"auth\" \"tok\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn build_fts_match_query_neutralizes_fts5_syntax() {
+        assert_eq!(
+            build_fts_match_query("\"a\" OR b* NEAR/2 (body:^c) ***"),
+            Some("\"a\" \"or\" \"b\"* \"near\" \"2\" \"body\" \"c\"".to_string())
+        );
+
+        for keyword in ["AND", "OR", "NOT", "NEAR"] {
+            assert_eq!(
+                build_fts_match_query(keyword),
+                Some(format!("\"{}\"", keyword.to_ascii_lowercase())),
+                "keyword {keyword} should be quoted"
+            );
+        }
+    }
+
+    #[test]
+    fn build_fts_match_query_supports_cjk_terms() {
+        let query = build_fts_match_query("计算引擎").expect("cjk query");
+        assert_eq!(
+            query,
+            "\"计\" \"算\" \"引\" \"擎\" \"计算\" \"算引\" \"引擎\""
+        );
+        assert!(!query.contains('*'));
+    }
+
+    #[test]
+    fn build_fts_match_query_rejects_empty_like_inputs() {
+        for input in ["", "   ", "***", "\"\"\"", "()^:"] {
+            assert_eq!(
+                build_fts_match_query(input),
+                None,
+                "input {input:?} should produce no query"
+            );
+        }
     }
 }

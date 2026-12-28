@@ -567,7 +567,7 @@ mod dir_impl {
     use diff_local::tree_similarity::{
         confirm_duplicate_trees, explain_fragment_similarity, TreeCandidate,
     };
-    use diff_local::watch_monitor::LiveOsDirectoryWatcher;
+    use diff_local::watch_monitor::{LiveOsDirectoryWatcher, WatchVerifyMode};
     use serde::Deserialize;
     use serde_json::{json, Value};
 
@@ -888,6 +888,8 @@ mod dir_impl {
         action: String,
         #[serde(default)]
         gap_note: Option<String>,
+        #[serde(default)]
+        verify_mode: Option<String>,
     }
 
     fn default_watch_action() -> String {
@@ -897,6 +899,20 @@ mod dir_impl {
     pub(super) fn run_watch_poll(payload: &Value) -> Result<Value, SdkError> {
         let req: WatchPollPayload =
             serde_json::from_value(payload.clone()).map_err(|e| bad_payload("watch_poll", e))?;
+        let (verify_mode, verify_mode_str) = match req.verify_mode.as_deref() {
+            None | Some("incremental_stamp") => {
+                (WatchVerifyMode::IncrementalStamp, "incremental_stamp")
+            }
+            Some("force_hash_verify") => (WatchVerifyMode::ForceHashVerify, "force_hash_verify"),
+            Some(other) => {
+                return Err(bad_payload(
+                    "watch_poll",
+                    format!(
+                        "unsupported verify_mode `{other}`; expected `incremental_stamp` or `force_hash_verify`"
+                    ),
+                ));
+            }
+        };
         let root = Path::new(&req.root);
         let cp = req.checkpoint_path.as_ref().map(PathBuf::from);
         let mut watcher = match &cp {
@@ -918,7 +934,9 @@ mod dir_impl {
                 Vec::new()
             }
             "poll" => {
-                let c = watcher.poll_once().map_err(|e| read_err("watch_poll", e))?;
+                let c = watcher
+                    .poll_once_with_mode(verify_mode)
+                    .map_err(|e| read_err("watch_poll", e))?;
                 if cp.is_some() {
                     watcher
                         .save_checkpoint()
@@ -956,6 +974,7 @@ mod dir_impl {
             "action": req.action,
             "state": watcher.state(),
             "changes": changes,
+            "verify_mode": verify_mode_str,
             "known_revisions": watcher.known_revisions(),
             "gap_markers": watcher.gap_markers(),
             "next_seq": watcher.next_seq(),
