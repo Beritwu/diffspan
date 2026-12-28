@@ -1484,17 +1484,15 @@ impl WorkspaceSearchHub {
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 #[cfg(test)]
@@ -1591,24 +1589,25 @@ mod tests {
         hub.sync_project("B", FtsSyncMode::IncrementalStamp)
             .unwrap();
 
-        // Pre-seed the dual-hash `\\?\` candidate db for A plus sidecars on both db paths.
+        // Pre-seed the primary db plus a dual-hash `\\?\` candidate db when present,
+        // with sidecars on every seeded db path. Windows temp roots yield a secondary
+        // verbatim candidate; Linux paths typically collapse to one candidate.
         let primary_a = fts5_db_path_for_root(&state_dir, &root_a);
         let candidates_a = fts5_candidate_db_paths_for_root(&state_dir, &root_a);
+        let twin_a = candidates_a.iter().find(|p| **p != primary_a).cloned();
+        #[cfg(windows)]
         assert!(
-            candidates_a.len() >= 2,
-            "expected dual-hash candidates for root_a, got {:?}",
+            twin_a.is_some(),
+            "expected a secondary dual-hash candidate db path for root_a, got {:?}",
             candidates_a
         );
-        let twin_a = candidates_a
-            .iter()
-            .find(|p| **p != primary_a)
-            .cloned()
-            .expect("expected a secondary candidate db path for root_a");
-        if let Some(parent) = twin_a.parent() {
-            fs::create_dir_all(parent).unwrap();
+        if let Some(twin_a) = &twin_a {
+            if let Some(parent) = twin_a.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(twin_a, b"stale-dual-hash-sqlite-canary").unwrap();
         }
-        fs::write(&twin_a, b"stale-dual-hash-sqlite-canary").unwrap();
-        for db_path in [&primary_a, &twin_a] {
+        for db_path in std::iter::once(&primary_a).chain(twin_a.iter()) {
             for suffix in ["-wal", "-shm", "-journal"] {
                 fs::write(sidecar(db_path, suffix), b"stale-sidecar-canary").unwrap();
             }
