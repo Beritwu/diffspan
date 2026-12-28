@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use diff_mcp::stdio_tools::{StdioToolServer, ToolProfile};
 use serde_json::Value;
 
-const USAGE: &str = "diffspan mcp --root <dir> [--root <dir> ...] [--state-dir <dir>] [--max-response-bytes <n>] [--sensitive-col <col>] [--tool-profile <high-leverage-5|high-leverage|legacy|full|ds-gateway>]";
+const USAGE: &str = "diffspan mcp --root <dir> [--root <dir> ...] [--state-dir <dir>] [--max-response-bytes <n>] [--sensitive-col <col>] [--tool-profile <high-leverage-5|high-leverage|legacy|full|ds-gateway>] [--profile <same>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
@@ -28,6 +28,11 @@ fn main() -> ExitCode {
         }
         if first == "--open" {
             return diff_cli::vault_cli::run_subcommand("open", &args[1..]);
+        }
+    }
+    if let Some(first) = args.first().map(String::as_str) {
+        if first == "storage" || first == "clean" {
+            return diff_cli::storage_cli::run_subcommand(first, &args[1..]);
         }
     }
     if args.first().map(String::as_str) == Some("mcp") {
@@ -239,10 +244,10 @@ fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
                 }
                 sensitive_columns.push(value.clone());
             }
-            "--tool-profile" => {
+            "--tool-profile" | "--profile" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
-                    return Err("diffspan mcp: missing value for `--tool-profile`".to_string());
+                    return Err(format!("diffspan mcp: missing value for `{arg}`"));
                 };
                 explicit_profile = Some(match value.as_str() {
                     "high-leverage-5" => ToolProfile::HighLeverage5,
@@ -252,7 +257,7 @@ fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
                     "ds-gateway" => ToolProfile::DsGateway,
                     other => {
                         return Err(format!(
-                            "diffspan mcp: invalid --tool-profile `{other}` (expected high-leverage-5, high-leverage, legacy, full, or ds-gateway)"
+                            "diffspan mcp: invalid --tool-profile/--profile `{other}` (expected high-leverage-5, high-leverage, legacy, full, or ds-gateway)"
                         ));
                     }
                 });

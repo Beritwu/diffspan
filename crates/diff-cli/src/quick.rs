@@ -1107,6 +1107,8 @@ diffspan — quick content comparison
 
 USAGE:
   diffspan <left> <right> [options]
+  diffspan storage [PATH] [--residuals] [--agent-dirs] [--worktrees] [--redact-paths] [--json]
+  diffspan clean --preview [PATH] [--residuals] [--agent-dirs] [--worktrees] [--redact-paths] [--json]
   diffspan mcp [--root <dir>] [--state-dir <dir>] [--max-response-bytes <n>] [--redact-column <col>]...
   diffspan vault <init|set|list|delete|open> [options]
   diffspan vault open <file.dsvault|.ds> [options]

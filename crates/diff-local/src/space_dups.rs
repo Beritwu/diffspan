@@ -1185,6 +1185,14 @@ pub fn scan_real_directory_for_workspace(root: &Path) -> (Vec<SpaceFileRecord>, 
     (records, complete)
 }
 
+/// Returns true when a slash- or backslash-separated relative path lives
+/// inside Git's internal `.git` metadata directory.
+fn is_git_internal_rel_path(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
+}
+
 /// Groups byte-identical files by tiered checks: size, optional content
 /// fingerprint hint, then byte-by-byte equality with a post-scan length
 /// stability check.
@@ -1195,7 +1203,9 @@ pub fn scan_real_directory_for_workspace(root: &Path) -> (Vec<SpaceFileRecord>, 
 /// sharing a [`PhysicalObjectId`] are hardlink aliases with zero reclaimable
 /// bytes, and hint-digest matches whose bytes differ are reported as
 /// [`DuplicateDisposition::SuspectedFingerprintCollision`] rather than
-/// reclaimable duplicates.
+/// reclaimable duplicates. Git internal metadata (any path with a `.git`
+/// segment, such as `.git/worktrees/<name>/ORIG_HEAD`) is excluded from
+/// duplicate candidates before content is read.
 pub fn discover_exact_duplicates<F>(
     records: &[SpaceFileRecord],
     mut read_bytes: F,
@@ -1207,6 +1217,9 @@ where
     let mut complete = true;
     let mut size_buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (idx, rec) in records.iter().enumerate() {
+        if is_git_internal_rel_path(&rec.rel_path) {
+            continue;
+        }
         if rec.unreadable || rec.symlink_loop {
             unverified.push(rec.rel_path.clone());
             complete = false;
@@ -1919,6 +1932,46 @@ mod tests {
         assert!(report.groups.is_empty());
         assert_eq!(report.unverified_or_drifted.len(), 1);
         assert!(report.unverified_or_drifted[0].contains("r/b.bin"));
+    }
+
+    #[test]
+    fn discover_exact_duplicates_excludes_git_internal_metadata() {
+        let records = vec![
+            rec(
+                ".git/worktrees/a/ORIG_HEAD",
+                1,
+                1,
+                8,
+                8,
+                false,
+                false,
+                false,
+            ),
+            rec(
+                ".git/worktrees/b/ORIG_HEAD",
+                1,
+                2,
+                8,
+                8,
+                false,
+                false,
+                false,
+            ),
+            rec("docs/a.txt", 1, 3, 8, 8, false, false, false),
+            rec("docs/b.txt", 1, 4, 8, 8, false, false, false),
+        ];
+        let report = discover_exact_duplicates(&records, |rel| {
+            assert!(!rel.contains(".git"), "must not read git metadata: {rel}");
+            Ok(b"12345678".to_vec())
+        });
+        assert!(report.complete);
+        assert_eq!(report.groups.len(), 1);
+        let members: Vec<&str> = report.groups[0]
+            .members
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(members, vec!["docs/a.txt", "docs/b.txt"]);
     }
 
     #[test]
