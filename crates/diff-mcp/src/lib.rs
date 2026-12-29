@@ -49,6 +49,8 @@ pub mod ds_gateway_redact;
 #[allow(clippy::result_large_err)]
 pub mod lean_render;
 #[allow(clippy::result_large_err)]
+pub mod p8a_tools;
+#[allow(clippy::result_large_err)]
 pub mod path_hints;
 #[allow(clippy::result_large_err)]
 pub mod session;

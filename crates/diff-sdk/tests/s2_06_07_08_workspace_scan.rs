@@ -1,4 +1,5 @@
 //! Stage 2 items 06, 07 and 08 integration coverage.
+#![cfg(feature = "directory")]
 //!
 //! Exercises the public `workspace_lifecycle` surface against real temporary
 //! directories: registry persistence and lifecycle, four-color classification,

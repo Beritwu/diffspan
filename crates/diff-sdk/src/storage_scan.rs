@@ -12,7 +12,7 @@
 //! duplicate hashing. Git worktree inspection uses read-only commands with
 //! `--no-optional-locks`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,8 +25,8 @@ use crate::app_residual::{
     TargetPlatform,
 };
 use crate::space_dups::{
-    compute_space_tree, discover_exact_duplicates, scan_real_directory_for_workspace,
-    SpaceFileRecord,
+    compute_space_tree, discover_exact_duplicates_streaming, scan_real_directory_for_workspace,
+    SpaceFileRecord, DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES,
 };
 use crate::work_product_guard::{
     is_agent_junk_dir_pair, is_agent_junk_dir_segment, is_organizer_protected_work_product,
@@ -220,6 +220,9 @@ pub struct WorktreeFinding {
     pub uncommitted_count: usize,
     /// Number of commits not reachable from the upstream, main ref, or remotes.
     pub unpushed_commits: u64,
+    /// Whether the unpushed commit count could be verified.
+    #[serde(default)]
+    pub unpushed_known: bool,
     /// Whether the worktree HEAD is merged into the main worktree HEAD.
     pub merged: bool,
     /// Whether removing this linked worktree is considered safe.
@@ -328,6 +331,12 @@ pub struct StorageScanReport {
     /// Optional app residual preview when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_preview: Option<ResidualPreviewSummary>,
+    /// Number of candidate targets skipped because they resolved outside the scanned root.
+    #[serde(default)]
+    pub skipped_out_of_scope: u64,
+    /// Whether worktree discovery and inspection completed within budget.
+    #[serde(default)]
+    pub worktrees_complete: bool,
 }
 
 impl StorageScanReport {
@@ -467,19 +476,112 @@ pub fn scan_storage_readonly(config: &StorageScanConfig) -> Result<StorageScanRe
     let (records, scan_complete) = scan_real_directory_for_workspace(root);
     let tree = compute_space_tree(&records);
 
+    // First pass: classify every record conservatively and identify every
+    // candidate clearable directory group.
+    let initial_classifications: Vec<(StorageBucket, String)> = records
+        .iter()
+        .map(|record| {
+            let (bucket, reason) = classify_rel_path(&record.rel_path);
+            (bucket, reason.to_string())
+        })
+        .collect();
+    let mut clearable_groups: BTreeSet<String> = BTreeSet::new();
+    for (record, (bucket, _)) in records.iter().zip(&initial_classifications) {
+        if *bucket == StorageBucket::Clearable {
+            if let Some(group_path) = finding_group_for(&record.rel_path, *bucket) {
+                clearable_groups.insert(group_path);
+            }
+        }
+    }
+
+    // Any clearable group that also contains protected or protected-by-policy
+    // content is locked as a mixed directory so the whole directory stays out
+    // of the clearable bucket and cleanup suggestions.
+    let mut locked_mixed_dirs: BTreeMap<String, StorageBucket> = BTreeMap::new();
+    for group_path in &clearable_groups {
+        let mut must_lock = false;
+        let mut has_keep_member = false;
+        for (record, (bucket, _)) in records.iter().zip(&initial_classifications) {
+            if !rel_path_in_dir(&record.rel_path, group_path) {
+                continue;
+            }
+            if *bucket == StorageBucket::Keep {
+                has_keep_member = true;
+            }
+            if *bucket != StorageBucket::Clearable
+                || is_organizer_protected_work_product(&record.rel_path)
+                || is_hard_protected_rel_path(&record.rel_path)
+                || is_chat_or_session_rel_path(&record.rel_path)
+                || record.unreadable
+                || record.symlink_loop
+            {
+                must_lock = true;
+            }
+        }
+        let audit = crate::work_product_guard::audit_candidate_directory_cleanup(
+            root,
+            &root.join(group_path),
+            &crate::work_product_guard::KeepRuleSet::default(),
+        );
+        if audit.protected_file_count > 0
+            || audit.symlink_or_reparse_count > 0
+            || !audit.traversal_complete
+        {
+            must_lock = true;
+        }
+        if must_lock {
+            let locked_bucket = if has_keep_member {
+                StorageBucket::Keep
+            } else {
+                StorageBucket::Work
+            };
+            locked_mixed_dirs.insert(group_path.clone(), locked_bucket);
+        }
+    }
+
     let mut buckets = BucketSummary::default();
     let mut finding_groups: BTreeMap<(String, StorageBucket), FindingAgg> = BTreeMap::new();
 
-    for record in &records {
-        let (bucket, reason) = classify_rel_path(&record.rel_path);
-        buckets.add(bucket, record.logical_bytes);
-        if config.include_agent_dirs {
-            if let Some(group_path) = finding_group_for(&record.rel_path, bucket) {
-                let key = (group_path, bucket);
+    // Second pass: every record inside a locked mixed directory is kept out
+    // of the clearable bucket and reported as one protected directory finding.
+    for (record, (initial_bucket, initial_reason)) in records.iter().zip(&initial_classifications) {
+        let initial_bucket = *initial_bucket;
+        if let Some((locked_dir, locked_bucket)) =
+            locked_dir_for_path(&locked_mixed_dirs, &record.rel_path)
+        {
+            let effective_bucket = if initial_bucket == StorageBucket::Clearable {
+                locked_bucket
+            } else {
+                initial_bucket
+            };
+            buckets.add(effective_bucket, record.logical_bytes);
+            if config.include_agent_dirs {
+                let key = (locked_dir, locked_bucket);
                 let agg = finding_groups.entry(key).or_insert_with(|| FindingAgg {
                     bytes: 0,
                     file_count: 0,
-                    reason: reason.to_string(),
+                    reason: "mixed directory locked due to protected content".to_string(),
+                });
+                agg.bytes = agg.bytes.saturating_add(record.logical_bytes);
+                agg.file_count = agg.file_count.saturating_add(1);
+            }
+            continue;
+        }
+        let effective_bucket = if initial_bucket == StorageBucket::Clearable
+            && finding_group_for(&record.rel_path, StorageBucket::Clearable).is_none()
+        {
+            StorageBucket::Unknown
+        } else {
+            initial_bucket
+        };
+        buckets.add(effective_bucket, record.logical_bytes);
+        if config.include_agent_dirs {
+            if let Some(group_path) = finding_group_for(&record.rel_path, effective_bucket) {
+                let key = (group_path, initial_bucket);
+                let agg = finding_groups.entry(key).or_insert_with(|| FindingAgg {
+                    bytes: 0,
+                    file_count: 0,
+                    reason: initial_reason.clone(),
                 });
                 agg.bytes = agg.bytes.saturating_add(record.logical_bytes);
                 agg.file_count = agg.file_count.saturating_add(1);
@@ -518,15 +620,43 @@ pub fn scan_storage_readonly(config: &StorageScanConfig) -> Result<StorageScanRe
     directory_breakdown.truncate(MAX_DIRECTORY_BREAKDOWN_ITEMS);
 
     // Duplicate scan: never include `.git` internals, secrets/configs, or
-    // chat/session history in the records whose bytes get read.
-    let duplicate_records: Vec<SpaceFileRecord> = records
-        .iter()
-        .filter(|rec| duplicate_eligible(&rec.rel_path))
-        .cloned()
-        .collect();
-    let duplicate_report = discover_exact_duplicates(&duplicate_records, |rel| {
-        fs::read(root.join(rel)).map_err(|error| error.to_string())
-    });
+    // chat/session history in the records whose bytes get read. Use bounded
+    // streaming comparison and skip cloud placeholders, symlinks/reparse
+    // points, missing files, and unreadable records without opening them.
+    let mut dup_skipped_unverified = false;
+    let mut duplicate_records: Vec<SpaceFileRecord> = Vec::new();
+    for rec in &records {
+        if !duplicate_eligible(&rec.rel_path) {
+            continue;
+        }
+        if rec.unreadable || rec.symlink_loop {
+            dup_skipped_unverified = true;
+            continue;
+        }
+        let meta = match fs::symlink_metadata(root.join(&rec.rel_path)) {
+            Ok(meta) => meta,
+            Err(_) => {
+                dup_skipped_unverified = true;
+                continue;
+            }
+        };
+        if diff_local::is_cloud_placeholder(&meta)
+            || is_symlink_or_reparse(&meta)
+            || !meta.is_file()
+        {
+            dup_skipped_unverified = true;
+            continue;
+        }
+        if locked_dir_for_path(&locked_mixed_dirs, &rec.rel_path).is_some() {
+            continue;
+        }
+        duplicate_records.push(rec.clone());
+    }
+    let duplicate_report = discover_exact_duplicates_streaming(
+        root,
+        &duplicate_records,
+        DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES,
+    );
     let mut duplicate_groups: Vec<DuplicateGroupPreview> = duplicate_report
         .groups
         .iter()
@@ -557,14 +687,14 @@ pub fn scan_storage_readonly(config: &StorageScanConfig) -> Result<StorageScanRe
         group_count: duplicate_report.groups.len(),
         candidate_file_count: duplicate_candidate_count,
         reclaimable_bytes: duplicate_reclaimable_total,
-        complete: scan_complete && duplicate_report.complete,
+        complete: scan_complete && !dup_skipped_unverified && duplicate_report.complete,
         groups: duplicate_groups,
     };
 
-    let worktrees = if config.include_worktrees {
+    let (worktrees, skipped_out_of_scope, worktrees_complete) = if config.include_worktrees {
         detect_worktrees(root, config.redact_paths)
     } else {
-        Vec::new()
+        (Vec::new(), 0, true)
     };
 
     let residual_preview = if config.include_residuals {
@@ -577,16 +707,30 @@ pub fn scan_storage_readonly(config: &StorageScanConfig) -> Result<StorageScanRe
     // Add reclaimable duplicate bytes that are not already in the clearable
     // bucket so the estimate never double-counts cache files.
     for group in &duplicate_report.groups {
+        let mut total_reclaimable: u64 = 0;
+        let mut non_clearable_reclaimable: u64 = 0;
         for (path, disposition) in &group.members {
             if *disposition
                 == crate::space_dups::DuplicateDisposition::ByteVerifiedDuplicateReclaimable
             {
+                total_reclaimable += 1;
                 let (bucket, _) = classify_rel_path(path);
-                if bucket != StorageBucket::Clearable {
-                    estimated_reclaimable_bytes =
-                        estimated_reclaimable_bytes.saturating_add(group.size_bytes);
+                let locked = locked_dir_for_path(&locked_mixed_dirs, path).is_some();
+                if bucket != StorageBucket::Clearable || locked {
+                    non_clearable_reclaimable += 1;
                 }
             }
+        }
+        if total_reclaimable > 0 && non_clearable_reclaimable > 0 {
+            let group_add = if non_clearable_reclaimable == total_reclaimable {
+                group.reclaimable_min_bytes
+            } else {
+                (group
+                    .reclaimable_min_bytes
+                    .saturating_mul(non_clearable_reclaimable))
+                    / total_reclaimable
+            };
+            estimated_reclaimable_bytes = estimated_reclaimable_bytes.saturating_add(group_add);
         }
     }
 
@@ -618,6 +762,8 @@ pub fn scan_storage_readonly(config: &StorageScanConfig) -> Result<StorageScanRe
         worktrees,
         duplicate_summary,
         residual_preview,
+        skipped_out_of_scope,
+        worktrees_complete,
     })
 }
 
@@ -1115,11 +1261,67 @@ fn git_success(dir: &Path, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+/// Worktree scan entry cap to keep discovery bounded on hostile trees.
+const MAX_WORKTREE_SCAN_ENTRIES: usize = 64;
+/// Wall-clock budget for worktree discovery and inspection.
+const MAX_WORKTREE_SCAN_BUDGET_MS: u128 = 10_000;
+/// Cumulative scanned-byte budget for worktree inspection.
+const MAX_WORKTREE_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static OUT_OF_SCOPE_READ_PROBE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_out_of_scope_read_probe() {
+    OUT_OF_SCOPE_READ_PROBE.with(|probe| probe.set(0));
+}
+
+#[cfg(test)]
+fn out_of_scope_read_probe_count() -> u64 {
+    OUT_OF_SCOPE_READ_PROBE.with(|probe| probe.get())
+}
+
+fn record_disk_read_probe(path: &Path, canonical_root: &Path) {
+    #[cfg(test)]
+    {
+        if path_within_canonical_root(path, canonical_root).is_none() {
+            OUT_OF_SCOPE_READ_PROBE.with(|probe| probe.set(probe.get().saturating_add(1)));
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (path, canonical_root);
+    }
+}
+
+fn path_within_canonical_root(path: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(path).ok()?;
+    if canon == canonical_root || canon.starts_with(canonical_root) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn find_git_repo_root(start: &Path, stop_at: &Path) -> Option<PathBuf> {
+    let canonical_stop = fs::canonicalize(stop_at).unwrap_or_else(|_| stop_at.to_path_buf());
     let mut current = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     loop {
-        if current.join(".git").exists() {
+        if !(current == canonical_stop || current.starts_with(&canonical_stop)) {
+            return None;
+        }
+        let git_path = current.join(".git");
+        if git_path.is_dir() {
+            if git_path.join("HEAD").is_file() {
+                return Some(current);
+            }
+        } else if git_path.is_file() && parse_gitdir_pointer(&git_path, &canonical_stop).is_some() {
             return Some(current);
+        }
+        if current == canonical_stop {
+            return None;
         }
         if !current.pop() {
             return None;
@@ -1146,16 +1348,17 @@ fn read_branch_from_git_dir(git_dir: &Path) -> String {
     }
 }
 
-fn parse_gitdir_pointer(pointer_file: &Path) -> Option<PathBuf> {
+fn parse_gitdir_pointer(pointer_file: &Path, canonical_root: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(pointer_file).ok()?;
     let line = raw.lines().next()?.trim();
     let target = line.strip_prefix("gitdir:")?.trim();
     let path = PathBuf::from(target);
-    if path.is_absolute() {
-        Some(path)
+    let resolved = if path.is_absolute() {
+        path
     } else {
-        pointer_file.parent().map(|parent| parent.join(&path))
-    }
+        pointer_file.parent()?.join(&path)
+    };
+    path_within_canonical_root(&resolved, canonical_root)
 }
 
 #[derive(Debug, Clone)]
@@ -1165,14 +1368,64 @@ struct RawWorktree {
     is_main: bool,
 }
 
-fn collect_nested_git_roots(root: &Path) -> Vec<PathBuf> {
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0000_0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn rel_path_in_dir(rel_path: &str, dir_path: &str) -> bool {
+    let rel = normalize_rel_path(rel_path);
+    let dir = normalize_rel_path(dir_path);
+    rel == dir || rel.starts_with(&format!("{dir}/"))
+}
+
+fn locked_dir_for_path(
+    locked_mixed_dirs: &BTreeMap<String, StorageBucket>,
+    rel_path: &str,
+) -> Option<(String, StorageBucket)> {
+    locked_mixed_dirs
+        .iter()
+        .filter(|(dir, _)| rel_path_in_dir(rel_path, dir))
+        .min_by_key(|(dir, _)| dir.len())
+        .map(|(dir, bucket)| (dir.clone(), *bucket))
+}
+
+fn collect_nested_git_roots(
+    root: &Path,
+    canonical_root: &Path,
+    skipped_out_of_scope: &mut u64,
+    worktrees_complete: &mut bool,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if depth > 6 {
+            *worktrees_complete = false;
             continue;
         }
+        if path_within_canonical_root(&dir, canonical_root).is_none() {
+            *skipped_out_of_scope += 1;
+            continue;
+        }
+        record_disk_read_probe(&dir, canonical_root);
         let Ok(entries) = fs::read_dir(&dir) else {
+            *worktrees_complete = false;
             continue;
         };
         for entry in entries.flatten() {
@@ -1180,12 +1433,22 @@ fn collect_nested_git_roots(root: &Path) -> Vec<PathBuf> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if name == ".git" {
-                out.push(dir.clone());
+                if meta.is_dir() {
+                    if path.join("HEAD").is_file() {
+                        out.push(dir.clone());
+                    }
+                } else if meta.is_file() {
+                    if parse_gitdir_pointer(&path, canonical_root).is_some() {
+                        out.push(dir.clone());
+                    } else {
+                        *skipped_out_of_scope += 1;
+                    }
+                }
                 continue;
             }
             if meta.is_dir() {
@@ -1202,54 +1465,83 @@ fn collect_nested_git_roots(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn discover_raw_worktrees(root: &Path) -> Vec<RawWorktree> {
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+fn discover_raw_worktrees(
+    root: &Path,
+    canonical_root: &Path,
+    skipped_out_of_scope: &mut u64,
+    worktrees_complete: &mut bool,
+) -> Vec<RawWorktree> {
     let mut found: BTreeMap<PathBuf, RawWorktree> = BTreeMap::new();
-    let mut anchors = collect_nested_git_roots(root);
-    if let Some(repo) = find_git_repo_root(root) {
+    let mut anchors = collect_nested_git_roots(
+        root,
+        canonical_root,
+        skipped_out_of_scope,
+        worktrees_complete,
+    );
+    if let Some(repo) = find_git_repo_root(root, canonical_root) {
         anchors.push(repo);
     }
     anchors.sort();
     anchors.dedup();
 
     for anchor in &anchors {
+        if path_within_canonical_root(anchor, canonical_root).is_none() {
+            *skipped_out_of_scope += 1;
+            continue;
+        }
         if let Some(porcelain) = run_git_readonly(anchor, &["worktree", "list", "--porcelain"]) {
-            parse_worktree_porcelain(&porcelain, &canonical_root, &mut found);
+            parse_worktree_porcelain(&porcelain, canonical_root, &mut found, skipped_out_of_scope);
         }
         let main_git_dir = anchor.join(".git");
         if main_git_dir.is_dir() {
             record_raw(&mut found, anchor, &main_git_dir, true);
-            collect_git_worktree_metadata(anchor, &main_git_dir, &mut found);
+            collect_git_worktree_metadata(
+                anchor,
+                &main_git_dir,
+                canonical_root,
+                &mut found,
+                skipped_out_of_scope,
+            );
         } else if main_git_dir.is_file() {
-            if let Some(pointer) = parse_gitdir_pointer(&main_git_dir) {
+            if let Some(pointer) = parse_gitdir_pointer(&main_git_dir, canonical_root) {
                 let is_main = !pointer
                     .to_string_lossy()
                     .replace('\\', "/")
                     .contains("/worktrees/");
                 record_raw(&mut found, anchor, &pointer, is_main);
+            } else {
+                *skipped_out_of_scope += 1;
             }
         }
     }
 
     let mut out: Vec<RawWorktree> = found.into_values().collect();
-    out.retain(|wt| worktree_relevant(&wt.path, &canonical_root));
+    out.retain(|wt| worktree_relevant(&wt.path, canonical_root));
     out.sort_by(|a, b| (!a.is_main, &a.path).cmp(&(!b.is_main, &b.path)));
     out
 }
 
 fn parse_worktree_porcelain(
     porcelain: &str,
-    root: &Path,
+    canonical_root: &Path,
     found: &mut BTreeMap<PathBuf, RawWorktree>,
+    skipped_out_of_scope: &mut u64,
 ) {
     let mut path: Option<PathBuf> = None;
     let mut branch = "unknown".to_string();
     let mut is_first = true;
     let flush = |found: &mut BTreeMap<PathBuf, RawWorktree>,
+                 skipped_out_of_scope: &mut u64,
                  path: &mut Option<PathBuf>,
                  branch: &mut String,
                  is_first: &mut bool| {
         if let Some(path) = path.take() {
+            if path_within_canonical_root(&path, canonical_root).is_none() {
+                *skipped_out_of_scope += 1;
+                *is_first = false;
+                *branch = "unknown".to_string();
+                return;
+            }
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             found.entry(key).or_insert_with(|| RawWorktree {
                 path: path.clone(),
@@ -1262,7 +1554,13 @@ fn parse_worktree_porcelain(
     };
     for line in porcelain.lines() {
         if let Some(rest) = line.strip_prefix("worktree ") {
-            flush(found, &mut path, &mut branch, &mut is_first);
+            flush(
+                found,
+                skipped_out_of_scope,
+                &mut path,
+                &mut branch,
+                &mut is_first,
+            );
             path = Some(PathBuf::from(rest.trim()));
         } else if let Some(rest) = line.strip_prefix("branch ") {
             let name = rest
@@ -1271,13 +1569,24 @@ fn parse_worktree_porcelain(
                 .unwrap_or(rest.trim());
             branch = name.to_string();
         } else if line.trim().is_empty() {
-            flush(found, &mut path, &mut branch, &mut is_first);
+            flush(
+                found,
+                skipped_out_of_scope,
+                &mut path,
+                &mut branch,
+                &mut is_first,
+            );
         } else if line.trim() == "detached" {
             branch = "detached".to_string();
         }
     }
-    flush(found, &mut path, &mut branch, &mut is_first);
-    let _ = root;
+    flush(
+        found,
+        skipped_out_of_scope,
+        &mut path,
+        &mut branch,
+        &mut is_first,
+    );
 }
 
 fn record_raw(
@@ -1298,15 +1607,26 @@ fn record_raw(
 fn collect_git_worktree_metadata(
     main_path: &Path,
     main_git_dir: &Path,
+    canonical_root: &Path,
     found: &mut BTreeMap<PathBuf, RawWorktree>,
+    skipped_out_of_scope: &mut u64,
 ) {
+    if path_within_canonical_root(main_git_dir, canonical_root).is_none() {
+        *skipped_out_of_scope += 1;
+        return;
+    }
     let worktrees_dir = main_git_dir.join("worktrees");
+    record_disk_read_probe(&worktrees_dir, canonical_root);
     let Ok(entries) = fs::read_dir(&worktrees_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let metadata_dir = entry.path();
         if !metadata_dir.is_dir() {
+            continue;
+        }
+        if path_within_canonical_root(&metadata_dir, canonical_root).is_none() {
+            *skipped_out_of_scope += 1;
             continue;
         }
         let gitdir_file = metadata_dir.join("gitdir");
@@ -1330,12 +1650,16 @@ fn collect_git_worktree_metadata(
         } else {
             pointer_path.clone()
         };
+        if path_within_canonical_root(&worktree_root, canonical_root).is_none() {
+            *skipped_out_of_scope += 1;
+            continue;
+        }
         let git_dir = if metadata_dir.join("HEAD").is_file() {
             metadata_dir
         } else {
             main_git_dir.to_path_buf()
         };
-        let mut raw = RawWorktree {
+        let raw = RawWorktree {
             path: worktree_root,
             branch: read_branch_from_git_dir(&git_dir),
             is_main: false,
@@ -1344,9 +1668,12 @@ fn collect_git_worktree_metadata(
         // an entry already discovered by Git porcelain.
         let key = fs::canonicalize(&raw.path).unwrap_or_else(|_| raw.path.clone());
         if let std::collections::btree_map::Entry::Vacant(entry) = found.entry(key) {
-            raw.is_main = false;
             entry.insert(raw);
         }
+    }
+    if path_within_canonical_root(main_path, canonical_root).is_none() {
+        *skipped_out_of_scope += 1;
+        return;
     }
     let main_key = fs::canonicalize(main_path).unwrap_or_else(|_| main_path.to_path_buf());
     found.entry(main_key).or_insert_with(|| RawWorktree {
@@ -1357,27 +1684,49 @@ fn collect_git_worktree_metadata(
 }
 
 fn worktree_relevant(worktree_path: &Path, root: &Path) -> bool {
-    let canonical = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
-    canonical == root || canonical.starts_with(root) || root.starts_with(&canonical)
+    path_within_canonical_root(worktree_path, root).is_some()
 }
 
-fn detect_worktrees(root: &Path, redact_paths: bool) -> Vec<WorktreeFinding> {
-    let raw = discover_raw_worktrees(root);
-    if raw.is_empty() {
-        return Vec::new();
-    }
+fn detect_worktrees(root: &Path, redact_paths: bool) -> (Vec<WorktreeFinding>, u64, bool) {
+    let started = std::time::Instant::now();
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut skipped_out_of_scope = 0u64;
+    let mut worktrees_complete = true;
+    let raw = discover_raw_worktrees(
+        root,
+        &canonical_root,
+        &mut skipped_out_of_scope,
+        &mut worktrees_complete,
+    );
+    if raw.is_empty() {
+        return (Vec::new(), skipped_out_of_scope, worktrees_complete);
+    }
     let main_path = raw.iter().find(|wt| wt.is_main).map(|wt| wt.path.clone());
     let main_head_oid = main_path
         .as_ref()
+        .filter(|path| path_within_canonical_root(path.as_path(), &canonical_root).is_some())
         .and_then(|path| run_git_readonly(path, &["rev-parse", "HEAD"]))
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
 
+    let mut scanned_worktree_bytes: u64 = 0;
     let mut out = Vec::new();
     for wt in raw {
+        if out.len() >= MAX_WORKTREE_SCAN_ENTRIES
+            || started.elapsed().as_millis() > MAX_WORKTREE_SCAN_BUDGET_MS
+            || scanned_worktree_bytes >= MAX_WORKTREE_SCAN_BYTES
+        {
+            worktrees_complete = false;
+            break;
+        }
+        if path_within_canonical_root(&wt.path, &canonical_root).is_none() {
+            skipped_out_of_scope += 1;
+            continue;
+        }
+        record_disk_read_probe(&wt.path, &canonical_root);
         let (records, _) = scan_real_directory_for_workspace(&wt.path);
         let size_bytes: u64 = records.iter().map(|record| record.logical_bytes).sum();
+        scanned_worktree_bytes = scanned_worktree_bytes.saturating_add(size_bytes);
 
         let status = run_git_readonly(
             &wt.path,
@@ -1404,10 +1753,13 @@ fn detect_worktrees(root: &Path, redact_paths: bool) -> Vec<WorktreeFinding> {
                 }
             });
 
-        let unpushed_commits = if wt.is_main {
-            0
+        let (unpushed_known, unpushed_commits) = if wt.is_main {
+            (true, 0)
         } else {
-            compute_unpushed_commits(&wt.path, main_head_oid.as_deref())
+            match compute_unpushed_commits(&wt.path, main_head_oid.as_deref()) {
+                Some(count) => (true, count),
+                None => (false, 0),
+            }
         };
 
         let merged = if wt.is_main {
@@ -1445,6 +1797,11 @@ fn detect_worktrees(root: &Path, redact_paths: bool) -> Vec<WorktreeFinding> {
                 false,
                 format!("working tree has {uncommitted_count} uncommitted change(s)"),
             )
+        } else if !unpushed_known {
+            (
+                false,
+                "could not verify unpushed commits (git rev-list failed)".to_string(),
+            )
         } else if unpushed_commits > 0 {
             (
                 false,
@@ -1475,20 +1832,19 @@ fn detect_worktrees(root: &Path, redact_paths: bool) -> Vec<WorktreeFinding> {
             dirty,
             uncommitted_count,
             unpushed_commits,
+            unpushed_known,
             merged,
             safe_to_remove,
             reason,
         });
     }
     out.sort_by(|a, b| (!a.is_main, &a.path).cmp(&(!b.is_main, &b.path)));
-    out
+    (out, skipped_out_of_scope, worktrees_complete)
 }
 
-fn compute_unpushed_commits(worktree_path: &Path, main_head: Option<&str>) -> u64 {
+fn compute_unpushed_commits(worktree_path: &Path, main_head: Option<&str>) -> Option<u64> {
     if let Some(text) = run_git_readonly(worktree_path, &["rev-list", "--count", "@{u}..HEAD"]) {
-        if let Ok(count) = text.trim().parse::<u64>() {
-            return count;
-        }
+        return text.trim().parse::<u64>().ok();
     }
     let text = if let Some(main_head) = main_head {
         run_git_readonly(
@@ -1509,7 +1865,6 @@ fn compute_unpushed_commits(worktree_path: &Path, main_head: Option<&str>) -> u6
         )
     };
     text.and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 fn display_worktree_path(path: &Path, root: &Path, redact_paths: bool) -> String {
@@ -1690,6 +2045,10 @@ mod tests {
         assert!(linked_wt.merged, "branch points at main commit");
         assert_eq!(linked_wt.unpushed_commits, 0);
         assert!(
+            linked_wt.unpushed_known,
+            "unpushed count should be verified"
+        );
+        assert!(
             linked_wt.safe_to_remove,
             "clean merged linked worktree: {linked_wt:?}"
         );
@@ -1811,5 +2170,328 @@ mod tests {
             .cache_roots
             .iter()
             .all(|root| root.starts_with(&layout.container_root)));
+    }
+
+    #[cfg(unix)]
+    fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn create_file_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlink is not supported on this platform",
+        ))
+    }
+
+    #[test]
+    fn compute_unpushed_commits_fails_closed_without_repo_history() {
+        let temp = TempDir::new("unpushed_none");
+        let broken = temp.path().join("broken");
+        fs::create_dir_all(broken.join(".git").join("refs")).expect("create broken gitdir");
+        fs::write(
+            broken.join(".git").join("HEAD"),
+            b"ref: refs/heads/missing\n",
+        )
+        .expect("write broken head");
+        assert_eq!(compute_unpushed_commits(&broken, None), None);
+        assert_eq!(
+            compute_unpushed_commits(&broken, Some("0000000000000000000000000000000000000000")),
+            None
+        );
+
+        let invalid = temp.path().join("invalid-git-file");
+        fs::create_dir_all(&invalid).expect("create invalid git dir");
+        fs::write(invalid.join(".git"), b"not a valid gitdir pointer\n")
+            .expect("write invalid git pointer");
+        assert_eq!(compute_unpushed_commits(&invalid, None), None);
+    }
+
+    #[test]
+    fn unverifiable_unpushed_commits_lock_linked_worktree() {
+        let temp = TempDir::new("unpushed_linked");
+        let main = temp.path().join("repo");
+        fs::create_dir_all(&main).expect("create repo");
+        run_git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("shared.txt"), b"base-content").expect("write main file");
+        run_git(&main, &["add", "shared.txt"]);
+        run_git(&main, &["commit", "-m", "initial"]);
+
+        let linked = temp.path().join("linked");
+        run_git(
+            &main,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+
+        // Make the linked worktree HEAD unborn and remove its index/files so
+        // `git status` still succeeds cleanly while `git rev-list` cannot
+        // resolve HEAD and must fail closed.
+        let wt_meta = main.join(".git").join("worktrees").join("linked");
+        fs::write(wt_meta.join("HEAD"), b"ref: refs/heads/unborn\n").expect("write unborn head");
+        let _ = fs::remove_file(wt_meta.join("index"));
+        let _ = fs::remove_file(linked.join("shared.txt"));
+
+        let report =
+            scan_storage_readonly(&StorageScanConfig::new(temp.path())).expect("scan storage");
+        let linked_wt = report
+            .worktrees
+            .iter()
+            .find(|wt| !wt.is_main)
+            .expect("linked worktree");
+        assert!(linked_wt.status_known, "status: {linked_wt:?}");
+        assert!(
+            !linked_wt.dirty,
+            "linked worktree should appear clean: {linked_wt:?}"
+        );
+        assert!(
+            !linked_wt.unpushed_known,
+            "unpushed count must not be assumed known: {linked_wt:?}"
+        );
+        assert!(!linked_wt.safe_to_remove, "{linked_wt:?}");
+        assert!(
+            linked_wt
+                .reason
+                .contains("could not verify unpushed commits"),
+            "reason: {}",
+            linked_wt.reason
+        );
+    }
+
+    #[test]
+    fn streaming_duplicates_handle_large_files_and_mark_complete() {
+        let temp = TempDir::new("stream_dups");
+        let large: Vec<u8> = (0..(150usize * 1024))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        temp.write("big-a.bin", &large);
+        temp.write("big-b.bin", &large);
+        temp.write("small-a.txt", b"same small payload");
+        temp.write("small-b.txt", b"same small payload");
+
+        let report =
+            scan_storage_readonly(&StorageScanConfig::new(temp.path())).expect("scan storage");
+        assert!(
+            report.duplicate_summary.complete,
+            "duplicate scan should complete cleanly: {:?}",
+            report.duplicate_summary
+        );
+        assert_eq!(report.duplicate_summary.group_count, 2);
+        assert!(report
+            .duplicate_summary
+            .groups
+            .iter()
+            .any(|group| group.size_bytes == large.len() as u64));
+        assert!(
+            report.duplicate_summary.reclaimable_bytes >= large.len() as u64,
+            "reclaimable: {}",
+            report.duplicate_summary.reclaimable_bytes
+        );
+    }
+
+    #[test]
+    fn duplicate_scan_skips_symlink_candidates_without_opening() {
+        let temp = TempDir::new("dup_symlink");
+        temp.write("data.bin", b"payload-data");
+        temp.write("data-copy.bin", b"payload-data");
+        let target = temp.path().join("data.bin");
+        let link = temp.path().join("link.bin");
+        let symlink_created = create_file_symlink(&target, &link).is_ok();
+
+        let report =
+            scan_storage_readonly(&StorageScanConfig::new(temp.path())).expect("scan storage");
+        if symlink_created {
+            let meta = fs::symlink_metadata(&link).expect("symlink metadata");
+            assert!(is_symlink_or_reparse(&meta));
+            assert!(
+                !report.duplicate_summary.complete,
+                "symlink candidate must mark duplicate verification incomplete: {:?}",
+                report.duplicate_summary
+            );
+        } else {
+            let meta = fs::symlink_metadata(&target).expect("regular file metadata");
+            assert!(!is_symlink_or_reparse(&meta));
+        }
+        assert!(
+            report.duplicate_summary.group_count >= 1,
+            "real duplicate pair should still be detected: {:?}",
+            report.duplicate_summary
+        );
+    }
+
+    #[test]
+    fn mixed_directory_with_document_locks_entire_target() {
+        let temp = TempDir::new("mixed_work");
+        temp.write("target/debug/app.o", b"object-file-bytes");
+        temp.write("target/debug/copy.o", b"object-file-bytes");
+        temp.write("target/report.docx", b"document-bytes");
+
+        let report =
+            scan_storage_readonly(&StorageScanConfig::new(temp.path())).expect("scan storage");
+        assert_eq!(report.buckets.clearable.bytes, 0);
+        assert_eq!(report.estimated_reclaimable_bytes, 0);
+        assert!(
+            !report.agent_findings.iter().any(|finding| {
+                finding.bucket == StorageBucket::Clearable
+                    && rel_path_in_dir(&finding.path, "target")
+            }),
+            "no clearable finding for target: {:?}",
+            report.agent_findings
+        );
+        let target_findings: Vec<&AgentDirFinding> = report
+            .agent_findings
+            .iter()
+            .filter(|finding| finding.path == "target")
+            .collect();
+        assert!(
+            !target_findings.is_empty(),
+            "target finding missing: {:?}",
+            report.agent_findings
+        );
+        assert!(target_findings.iter().all(|finding| {
+            finding.bucket != StorageBucket::Clearable
+                && (finding.bucket == StorageBucket::Work || finding.bucket == StorageBucket::Keep)
+                && finding
+                    .reason
+                    .contains("mixed directory locked due to protected content")
+        }));
+    }
+
+    #[test]
+    fn mixed_directory_with_env_locks_target_as_keep() {
+        let temp = TempDir::new("mixed_keep");
+        temp.write("target/debug/app.o", b"object-data");
+        temp.write("target/.env", b"SECRET=1\n");
+
+        let report =
+            scan_storage_readonly(&StorageScanConfig::new(temp.path())).expect("scan storage");
+        assert_eq!(report.buckets.clearable.bytes, 0);
+        assert_eq!(report.estimated_reclaimable_bytes, 0);
+        let target = report
+            .agent_findings
+            .iter()
+            .find(|finding| finding.path == "target")
+            .expect("target finding");
+        assert_eq!(target.bucket, StorageBucket::Keep);
+        assert!(
+            target
+                .reason
+                .contains("mixed directory locked due to protected content"),
+            "reason: {}",
+            target.reason
+        );
+    }
+
+    #[test]
+    fn b1_worktree_scan_clamps_to_sub_root_and_excludes_outer_repo() {
+        let temp = TempDir::new("b1_sub_root");
+        temp.write("outer/.git/HEAD", b"ref: refs/heads/main\n");
+        temp.write("outer/outer_secret.txt", b"outer-secret");
+        temp.write("outer/sub/inside.txt", b"inside");
+
+        let report = scan_storage_readonly(&StorageScanConfig::new(temp.path().join("outer/sub")))
+            .expect("scan storage");
+
+        assert!(
+            report.worktrees.is_empty(),
+            "worktrees discovered outside sub root: {:?}",
+            report.worktrees
+        );
+        assert_eq!(report.total_scanned_bytes, b"inside".len() as u64);
+    }
+
+    #[test]
+    fn b1_untrusted_gitdir_pointer_outside_root_is_blocked_and_counted() {
+        let temp = TempDir::new("b1_untrusted_gitdir");
+        temp.write("outside/external_secret.txt", &[b'x'; 4096]);
+        temp.write("root/inside.txt", &[b'a'; 16]);
+        temp.write("root/evil/.git/HEAD", b"ref: refs/heads/main\n");
+        let outside_abs = temp.path().join("outside");
+        temp.write(
+            "root/evil/.git/worktrees/abs_escape/gitdir",
+            outside_abs.to_string_lossy().as_bytes(),
+        );
+        temp.write(
+            "root/evil/.git/worktrees/rel_escape/gitdir",
+            b"../../../../../outside",
+        );
+
+        reset_out_of_scope_read_probe();
+        let report = scan_storage_readonly(&StorageScanConfig::new(temp.path().join("root")))
+            .expect("scan storage");
+
+        assert_eq!(out_of_scope_read_probe_count(), 0);
+        assert!(
+            report.skipped_out_of_scope >= 2,
+            "skipped_out_of_scope: {}",
+            report.skipped_out_of_scope
+        );
+        assert!(report.worktrees_complete);
+        for wt in &report.worktrees {
+            assert!(
+                !wt.path.contains("outside"),
+                "leaked worktree path: {}",
+                wt.path
+            );
+            assert!(
+                wt.size_bytes < 4096,
+                "leaked worktree size: {}",
+                wt.size_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn b1_git_file_pointer_outside_root_is_blocked_with_zero_oob_reads() {
+        let temp = TempDir::new("b1_git_file_pointer");
+        temp.write("outside/external_secret.txt", &[b'x'; 4096]);
+        temp.write("root/inside.txt", &[b'a'; 16]);
+        let abs_pointer = format!("gitdir: {}\n", temp.path().join("outside").display());
+        temp.write("root/evil_abs/.git", abs_pointer.as_bytes());
+        temp.write("root/evil_rel/.git", b"gitdir: ../../../outside\n");
+
+        reset_out_of_scope_read_probe();
+        let report = scan_storage_readonly(&StorageScanConfig::new(temp.path().join("root")))
+            .expect("scan storage");
+
+        assert_eq!(out_of_scope_read_probe_count(), 0);
+        assert!(
+            report.skipped_out_of_scope >= 2,
+            "skipped_out_of_scope: {}",
+            report.skipped_out_of_scope
+        );
+        for wt in &report.worktrees {
+            assert!(
+                !wt.path.contains("outside"),
+                "leaked worktree path: {}",
+                wt.path
+            );
+            assert!(
+                wt.size_bytes < 4096,
+                "leaked worktree size: {}",
+                wt.size_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn storage_scan_report_missing_worktrees_complete_defaults_to_false() {
+        let temp = TempDir::new("b1_missing_worktrees_complete");
+        temp.write("root/inside.txt", &[b'a'; 16]);
+        let report = scan_storage_readonly(&StorageScanConfig::new(temp.path().join("root")))
+            .expect("scan storage");
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        let object = value.as_object_mut().expect("report object");
+        let _ = object.remove("worktrees_complete");
+        let decoded: StorageScanReport = match serde_json::from_value(value) {
+            Ok(report) => report,
+            Err(err) => panic!("deserialize report: {err}"),
+        };
+        assert!(!decoded.worktrees_complete);
     }
 }

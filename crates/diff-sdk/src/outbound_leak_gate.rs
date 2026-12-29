@@ -104,7 +104,7 @@ pub fn scan_outbound_path(
 ) -> Result<OutboundGateReport, String> {
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
-    let target = path.to_string_lossy().into_owned();
+    let target = strip_verbatim_prefix(&path.to_string_lossy());
     let mut scanner = Scanner::new(opts);
     if metadata.is_dir() {
         let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -313,7 +313,8 @@ impl<'a> Scanner<'a> {
         location: String,
         masked_excerpt: String,
     ) {
-        let location = crate::agent_context_guard::redact_host_paths(&location);
+        let location =
+            crate::agent_context_guard::redact_host_paths(&strip_verbatim_prefix(&location));
         let rule_id = rule_id(&category).to_string();
         self.findings.push(OutboundLeakFinding {
             category,
@@ -1054,9 +1055,11 @@ impl<'a> Scanner<'a> {
             sensitive_markers: markers,
             authorized_ref_token: self.opts.masking_policy.authorized_ref_token.clone(),
         };
-        let masked_target = mask_value(&policy, target);
+        let clean_target = strip_verbatim_prefix(target);
+        let masked_target = mask_value(&policy, &clean_target);
         for finding in &mut self.findings {
-            finding.location = mask_value(&policy, &finding.location);
+            let clean_location = strip_verbatim_prefix(&finding.location);
+            finding.location = mask_value(&policy, &clean_location);
             finding.masked_excerpt = mask_value(&policy, &finding.masked_excerpt);
         }
         let locators: Vec<String> = self
@@ -1082,15 +1085,27 @@ impl<'a> Scanner<'a> {
         };
         let coverage_incomplete = self.coverage_incomplete || !self.errors.is_empty();
         let passed = self.findings.is_empty() && !coverage_incomplete && self.errors.is_empty();
+        let shareable_target = shareable_location(&masked_target);
+        let shareable_findings: Vec<OutboundLeakFinding> = self
+            .findings
+            .iter()
+            .map(|finding| {
+                let mut copy = finding.clone();
+                copy.location = shareable_location(&finding.location);
+                copy.masked_excerpt = redact_host_paths_in_note(&finding.masked_excerpt);
+                copy
+            })
+            .collect();
         let summary_value = serde_json::json!({
             "rule_version": RULE_VERSION,
-            "target": &masked_target,
+            "target": &shareable_target,
+            "input_digest": input_digest.as_str(),
             "passed": passed,
             "coverage_incomplete": coverage_incomplete,
             "scanned_items": self.scanned_items,
-            "findings": &self.findings,
+            "findings": &shareable_findings,
         });
-        let summary = mask_value(&policy, &summary_value.to_string());
+        let summary = redact_host_paths_in_note(&mask_value(&policy, &summary_value.to_string()));
         let bundle = ProofBundle {
             engine_revision: format!("diff-sdk/{}", env!("CARGO_PKG_VERSION")),
             input_digest,
@@ -3410,6 +3425,87 @@ fn looks_like_binary_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"Rar!\x1A\x07")
 }
 
+/// Strips Windows extended-length (`\\?\`, `//?/`) prefixes while preserving any
+/// `!inner` archive member suffix and normalising UNC forms to `\\` / `//`.
+fn strip_verbatim_prefix(raw: &str) -> String {
+    fn strip_once(text: &str) -> Option<String> {
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("\\\\?\\unc\\") {
+            return Some(format!("\\\\{}", &text[8..]));
+        }
+        if lower.starts_with("//?/unc/") {
+            return Some(format!("//{}", &text[8..]));
+        }
+        if lower.starts_with("\\\\?\\") || lower.starts_with("//?/") {
+            return Some(text[4..].to_string());
+        }
+        None
+    }
+    let (outer, inner) = match raw.find('!') {
+        Some(index) => (&raw[..index], &raw[index..]),
+        None => (raw, ""),
+    };
+    let mut cleaned = outer.to_string();
+    while let Some(next) = strip_once(&cleaned) {
+        if next == cleaned {
+            break;
+        }
+        cleaned = next;
+    }
+    cleaned.push_str(inner);
+    cleaned
+}
+
+/// Produces a host-path-free location that is safe for shareable redacted summaries.
+fn shareable_location(raw: &str) -> String {
+    fn is_host_path_base(base: &str) -> bool {
+        let bytes = base.as_bytes();
+        let windows_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        windows_drive
+            || base.starts_with('/')
+            || base.starts_with('\\')
+            || base.starts_with("<HOME>")
+            || base.starts_with("<REDACTED_PATH>")
+            || base.contains("/Users/")
+            || base.contains("\\Users\\")
+            || base.contains("/home/")
+            || base.contains("\\home\\")
+    }
+    fn basename(base: &str) -> String {
+        base.rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or("<TARGET>")
+            .to_string()
+    }
+    let stripped = strip_verbatim_prefix(raw);
+    let (outer, inner) = match stripped.find('!') {
+        Some(index) => (&stripped[..index], &stripped[index..]),
+        None => (stripped.as_str(), ""),
+    };
+    let mut base = outer;
+    let mut line_suffix = "";
+    if let Some(colon) = outer.rfind(':') {
+        let after = &outer[colon + 1..];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            let before = &outer[..colon];
+            let is_windows_drive = before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic();
+            if !is_windows_drive {
+                base = before;
+                line_suffix = &outer[colon..];
+            }
+        }
+    }
+    let location = if is_host_path_base(base) {
+        format!("{}{}{}", basename(base), line_suffix, inner)
+    } else {
+        format!("{}{}{}", base, line_suffix, inner)
+    };
+    redact_host_paths_in_note(&location)
+}
+
 fn redact_host_paths_in_note(input: &str) -> String {
     fn starts_path(text: &str) -> bool {
         let bytes = text.as_bytes();
@@ -3420,6 +3516,8 @@ fn redact_host_paths_in_note(input: &str) -> String {
         windows_drive
             || text.starts_with("/Users/")
             || text.starts_with("/home/")
+            || text.starts_with("//?/")
+            || text.starts_with("\\\\?\\")
             || text.starts_with("\\\\")
     }
     let pre = crate::agent_context_guard::redact_host_paths(input);
@@ -7442,5 +7540,65 @@ mod tests {
                 && !lower.contains("notesslide")
                 && !lower.contains("comment")
         }));
+    }
+
+    #[test]
+    fn b9c_shareable_redacted_summary_never_leaks_host_absolute_paths_or_verbatim_prefix() {
+        let base = std::env::temp_dir().join(format!(
+            "diff_sdk_b9c_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir = base
+            .join("b9c_deep_host_seg")
+            .join("client_confidential_dir");
+        std::fs::create_dir_all(&dir).expect("create b9c temp directory");
+        let file_path = dir.join("leak_report.txt");
+        std::fs::write(
+            &file_path,
+            "contact: owner@example.com\nlocal machine path: C:\\Users\\alice\\secret.txt\n",
+        )
+        .expect("write b9c leak fixture");
+
+        let report =
+            scan_outbound_path(&file_path, &OutboundGateOptions::default()).expect("scan path");
+        assert!(!report.passed);
+        assert!(!report.findings.is_empty());
+
+        let summary = &report.proof_bundle.shareable_redacted_summary;
+        assert!(!summary.contains("b9c_deep_host_seg"));
+        assert!(!summary.contains("client_confidential_dir"));
+        assert!(!summary.contains("\\\\?\\"));
+        assert!(!summary.contains("//?/"));
+        assert!(!summary.contains(":\\"));
+        assert!(!summary.contains(":/"));
+        assert!(!summary.contains("/Users/"));
+        assert!(!summary.contains("/home/"));
+        let parent = base.to_string_lossy().into_owned();
+        assert!(!summary.contains(&parent));
+        assert!(summary.contains("leak_report.txt"));
+        assert!(summary.contains(report.proof_bundle.input_digest.as_str()));
+
+        let bytes_report = scan_outbound_bytes(
+            r"\\?\C:\Users\alice\b9c_verbatim_seg\note.txt",
+            b"contact: user@example.com",
+            &OutboundGateOptions::default(),
+        );
+        assert!(!bytes_report.findings.is_empty());
+        for finding in &bytes_report.findings {
+            assert!(!finding.location.starts_with("\\\\?\\"));
+            assert!(!finding.location.starts_with("//?/"));
+        }
+        let bytes_summary = &bytes_report.proof_bundle.shareable_redacted_summary;
+        assert!(!bytes_summary.contains("b9c_verbatim_seg"));
+        assert!(!bytes_summary.contains("alice"));
+        assert!(!bytes_summary.contains("\\\\?\\"));
+        assert!(!bytes_summary.contains("C:\\"));
+        assert!(bytes_summary.contains("note.txt"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

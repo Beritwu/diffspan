@@ -8,6 +8,7 @@ pub use crate::ds_gateway_redact::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ca_diff::lines::{diff_lines, split_lines, HunkKind};
@@ -27,6 +28,8 @@ use serde_json::{json, Value};
 const RULE_VERSION: &str = "ds-gateway-v1";
 /// Fixed plan/approval validity horizon (seconds since Unix epoch).
 const PLAN_EXPIRES_AT_EPOCH_SECS: u64 = 4_000_000_000;
+/// Monotonic sequence for default approval identifiers.
+static APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Fail-closed error message when a caller attempts a self-signed approval.
 const HOST_APPROVAL_REQUIRED_MESSAGE: &str =
     "Host-signed approval token required; self-signed 'approved: true' is rejected";
@@ -269,7 +272,10 @@ fn approval_params(params: &Value, label: &str) -> Result<(String, u64), RpcErr>
         .unwrap_or(0);
     let approval_id = opt_string(params, "approval_id")?
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("ds_appr_{label}_{millis}"));
+        .unwrap_or_else(|| {
+            let seq = APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("ds_appr_{label}_{millis}_{}_{seq}", std::process::id())
+        });
     Ok((approval_id, now))
 }
 
@@ -853,7 +859,8 @@ fn handle_write_rehydrated(
     );
     state.persist_receipts_in_place()?;
     Ok(json!({
-        "receipt_id": receipt_id, "path": live.rel_path, "committed": true,
+        "receipt_id": receipt_id, "approval_id": approval_id,
+        "path": live.rel_path, "committed": true,
         "plan_digest": plan.plan_digest.0, "hunk_ids": hunk_ids,
         "history_snapshot_id": history_snapshot_id,
     }))
@@ -1155,6 +1162,7 @@ fn handle_undo_rehydrated_hunks(
     Ok(json!({
         "receipt_id": receipt_id, "path": rel_path, "committed": true,
         "plan_digest": plan_digest,
+        "approval_id": approval_id,
         "reverted_hunk_ids": requested, "preserved_hunk_ids": preserved_hunk_ids,
     }))
 }

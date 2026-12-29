@@ -1576,9 +1576,39 @@ fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
     matches!(raw, Some(32 | 33))
 }
 
-#[cfg(all(not(feature = "directory"), unix))]
+#[cfg(all(not(feature = "directory"), target_os = "linux"))]
 fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
-    matches!(raw, Some(11 | 35 | 16 | 26))
+    matches!(raw, Some(11 | 16 | 26))
+}
+
+#[cfg(all(
+    not(feature = "directory"),
+    any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(35 | 16 | 26))
+}
+
+#[cfg(all(
+    not(feature = "directory"),
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+fn is_file_locked_raw_os_error(raw: Option<i32>) -> bool {
+    matches!(raw, Some(16 | 26))
 }
 
 #[cfg(all(not(feature = "directory"), not(any(windows, unix))))]

@@ -15,10 +15,14 @@ host approval and are not needed for these skills).
 ## One-Line MCP Server Commands
 
 The server default profile is `high-leverage-5` when `--state-dir` is set
-(7 tools: `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`,
-`diffspan_storage`, `diffspan_cleanup`, `diffspan_canvas_render`,
-`diffspan_canvas_read_annotations`) and `legacy` without `--state-dir`.
-`--profile` is accepted as an alias of `--tool-profile`.
+(10 tools: `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`,
+`diffspan_storage`, `diffspan_cleanup`, `diffspan_dup`, `diffspan_search`,
+`diffspan_outbound_check`, `diffspan_canvas_render`,
+`diffspan_canvas_read_annotations`; zero write/delete tools in the default
+profile) and `legacy` without `--state-dir`. `--profile` and `--tool-profile`
+are equivalent aliases; passing both together exits `2`. `diffspan_quarantine`
+and `diffspan_restore` are opt-in only under `full` or `ds-gateway` and
+require explicit confirmation.
 
 ```sh
 # Claude Code
@@ -88,17 +92,30 @@ multiple authorized workspaces). Requests outside those roots are rejected.
 ## CLI Fallbacks
 
 ```sh
-# Read-only storage scan and cleanup preview
+# Read-only storage scan, cleanup preview, and duplicate discovery
 diffspan storage . --agent-dirs --worktrees --residuals --json
 diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+diffspan dup . --json
 
-# Read-only comparisons
+# Read-only comparisons and draft analysis
 diffspan left.xlsx right.xlsx --format xlsx --json
 diffspan left.csv right.csv --format csv --key id --tol score=0.05 --json
 diffspan left.pdf right.pdf --format document --json
+diffspan drafts draft_v1.md draft_v2.md --root . --json
+
+# Authorized workspace search and outbound leak check
+diffspan search "stale value" --state-dir "$HOME/.diffspan" --json
+diffspan outbound scan ./report.md ./deck.pdf --json
+
+# Reversible backup / quarantine (list and preview are read-only)
+diffspan backup list --state-dir "$HOME/.diffspan" --json
+diffspan restore preview --state-dir "$HOME/.diffspan" --json
+diffspan quarantine list --root . --state-dir "$HOME/.diffspan" --json
 ```
 
 `diffspan clean` without `--preview` is refused and modifies nothing.
+`diffspan quarantine stage` / `restore` / `purge` require explicit user
+confirmation (`--confirm`, and `--token` for purge).
 
 ## Rule Snippets (paste into project rules / AGENTS.md / CLAUDE.md)
 
@@ -108,10 +125,15 @@ diffspan left.pdf right.pdf --format document --json
   call `diffspan_storage` then `diffspan_cleanup` with mode "preview" first.
   Present clearable/keep/history/work/unknown buckets and worktree safety state,
   and require explicit user confirmation before deleting anything.
+- Before treating files as exact duplicates, call `diffspan_dup` (distinguishes
+  hardlink aliases from reclaimable copies and excludes credentials).
 - Before comparing Excel/CSV/PDF/Word/config/text files, call `diffspan_diff`.
-- Before searching for stale values or missed edits, call `diffspan_investigate`.
+- Before searching for stale values or missed edits, call `diffspan_investigate`
+  or `diffspan_search` for authorized workspace FTS5 search.
 - Before deleting or merging competing drafts, call `diffspan_drafts` and never
   delete blocked drafts.
+- Before sharing or sending files outside the workspace, call
+  `diffspan_outbound_check` to detect leaked secrets and hidden content.
 ```
 
 ## Enable the Pre-Delete Guard Hook

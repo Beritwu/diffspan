@@ -713,6 +713,24 @@ const HISTORY_VAULT_DIR_NAME: &str = "history_vault";
 /// File bytes are never embedded here: chunk bytes live under
 /// `<state_dir>/history_vault/chunks/` and the chunk layout lives in
 /// `<state_dir>/history_vault/manifests/<vault_snapshot_id>.manifest`.
+fn canonical_root_path_string(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let text = canonical.to_string_lossy().into_owned();
+    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{stripped}");
+    }
+    if let Some(stripped) = text.strip_prefix("//?/UNC/") {
+        return format!("//{stripped}");
+    }
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = text.strip_prefix("//?/") {
+        return stripped.to_string();
+    }
+    text
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AnchorManifest {
     /// Manifest schema identifier, always [`ANCHOR_MANIFEST_SCHEMA`].
@@ -732,6 +750,9 @@ struct AnchorManifest {
     /// Whether the checkpoint was explicitly revoked by the caller.
     #[serde(default)]
     revoked: bool,
+    /// Canonicalized anchor root path with any Windows verbatim prefix removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_path: Option<String>,
 }
 
 /// One entry of a compact anchor manifest; carries metadata only, never bytes.
@@ -1566,6 +1587,7 @@ impl UnifiedTimeMachine {
             vault_snapshot_id: id.clone(),
             entries: manifest_entries,
             revoked: false,
+            root_path: Some(canonical_root_path_string(root)),
         };
         let blob_path = self.snapshot_path(&id)?;
         atomic_write_json(&blob_path, &manifest)?;
@@ -4005,6 +4027,7 @@ mod tests {
             ledger_path: None,
             ledger_event_id: None,
             ledger_summary: None,
+            ledger_warning: None,
         };
 
         let mut ledger = LongTermSavingsLedger::open_or_create(&base).expect("open ledger");
@@ -4043,6 +4066,7 @@ mod tests {
             ledger_path: None,
             ledger_event_id: None,
             ledger_summary: None,
+            ledger_warning: None,
         };
         assert!(ledger
             .record_purge_receipt(

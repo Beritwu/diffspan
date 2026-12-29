@@ -374,6 +374,9 @@ pub struct TargetEntry {
     pub modified_unix_seconds: Option<i64>,
     /// Link target as a lossy string; `None` for non-link entries.
     pub link_target: Option<String>,
+    /// `true` when the observed entry is a cloud placeholder (never opened/read).
+    #[serde(default)]
+    pub is_cloud_placeholder: bool,
 }
 
 /// Explicit authorization required to overwrite destination content.
@@ -699,6 +702,13 @@ pub fn preview_restore(
                 executable.push(entry);
             }
             Some(observed) => {
+                if observed.is_cloud_placeholder {
+                    blocking_reasons.push(format!(
+                        "refusing to inspect or overwrite cloud placeholder: {}",
+                        entry.path
+                    ));
+                    continue;
+                }
                 if entry_matches_observed(entry, observed) {
                     already_present.push(entry.path.clone());
                     continue;
@@ -983,6 +993,12 @@ pub struct FaultInjection {
     /// Request abort before processing this path; the run stops with
     /// [`RestoreError::Aborted`].
     pub abort_at_path: Option<String>,
+    /// Inject a rename failure during authorized replacement of this path so
+    /// tests can verify readonly permission restoration and stage cleanup.
+    pub fail_replace_rename_path: Option<String>,
+    /// Relative paths forced to be treated as cloud placeholders (never opened
+    /// or hydrated) during destination observation and pre-overwrite checks.
+    pub treat_paths_as_cloud_placeholder: std::collections::BTreeSet<String>,
 }
 
 /// Outcome of a successful (possibly resumed) restore run.
@@ -1478,10 +1494,25 @@ fn observed_committed_by_checkpoint(
 ///
 /// Verifies that the destination has not drifted from the planned entry, or
 /// that the current destination revision has explicit per-path authorization.
+#[allow(dead_code)]
 fn verify_pre_overwrite_authorization(
     dest_path: &Path,
     planned: &PlannedEntry,
     authorization: &RestoreAuthorization,
+) -> Result<PreOverwriteDecision, RestoreError> {
+    verify_pre_overwrite_authorization_with_faults(
+        dest_path,
+        planned,
+        authorization,
+        &FaultInjection::default(),
+    )
+}
+
+fn verify_pre_overwrite_authorization_with_faults(
+    dest_path: &Path,
+    planned: &PlannedEntry,
+    authorization: &RestoreAuthorization,
+    faults: &FaultInjection,
 ) -> Result<PreOverwriteDecision, RestoreError> {
     match fs::symlink_metadata(dest_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PreOverwriteDecision::CreateNew),
@@ -1508,7 +1539,11 @@ fn verify_pre_overwrite_authorization(
                 });
             }
             if meta.is_file() {
-                if is_cloud_placeholder_meta(&meta) {
+                if is_cloud_placeholder_meta(&meta)
+                    || faults
+                        .treat_paths_as_cloud_placeholder
+                        .contains(&planned.path)
+                {
                     return Err(RestoreError::Blocked {
                         reasons: vec![format!(
                             "refusing to inspect or overwrite cloud placeholder: {}",
@@ -1572,7 +1607,7 @@ pub fn execute_staged_restore(
     let checkpoint_path = checkpoint_dir.join(CHECKPOINT_FILE_NAME);
     let mut checkpoint = load_checkpoint(&checkpoint_path, snapshot.generation)?;
 
-    let mut observed_state = destination_state(destination_root);
+    let mut observed_state = destination_state_with_faults(destination_root, faults);
     observed_state
         .entries
         .retain(|obs| !observed_committed_by_checkpoint(&checkpoint, snapshot, obs));
@@ -1746,14 +1781,18 @@ pub fn execute_staged_restore(
                         detail: "read-back revision differs from planned revision".to_string(),
                     });
                 }
-                let decision =
-                    match verify_pre_overwrite_authorization(&dest_path, planned, authorization) {
-                        Ok(decision) => decision,
-                        Err(error) => {
-                            let _ = fs::remove_file(&stage_path);
-                            return Err(error);
-                        }
-                    };
+                let decision = match verify_pre_overwrite_authorization_with_faults(
+                    &dest_path,
+                    planned,
+                    authorization,
+                    faults,
+                ) {
+                    Ok(decision) => decision,
+                    Err(error) => {
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(error);
+                    }
+                };
                 match decision {
                     PreOverwriteDecision::CreateNew => {
                         if let Err(reason) =
@@ -1796,7 +1835,17 @@ pub fn execute_staged_restore(
                                 });
                             }
                         }
-                        if let Err(e) = fs::rename(&stage_path, &dest_path) {
+                        let rename_result = if faults.fail_replace_rename_path.as_deref()
+                            == Some(planned.path.as_str())
+                        {
+                            Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "injected replace rename failure",
+                            ))
+                        } else {
+                            fs::rename(&stage_path, &dest_path)
+                        };
+                        if let Err(e) = rename_result {
                             let _ = fs::remove_file(&stage_path);
                             if was_readonly && fs::symlink_metadata(&dest_path).is_ok() {
                                 let _ = fs::set_permissions(&dest_path, original_permissions);
@@ -1852,8 +1901,12 @@ pub fn execute_staged_restore(
                         reasons: vec![reason],
                     },
                 )?;
-                let decision =
-                    verify_pre_overwrite_authorization(&dest_path, planned, authorization)?;
+                let decision = verify_pre_overwrite_authorization_with_faults(
+                    &dest_path,
+                    planned,
+                    authorization,
+                    faults,
+                )?;
                 let degraded = match decision {
                     PreOverwriteDecision::AlreadyIdentical => false,
                     PreOverwriteDecision::CreateNew => {
@@ -2168,6 +2221,10 @@ fn resume_matches(
 /// Observe the real destination with plain filesystem reads (never follows
 /// links). Missing directories yield an empty entry list.
 pub fn destination_state(root: &Path) -> TargetState {
+    destination_state_with_faults(root, &FaultInjection::default())
+}
+
+fn destination_state_with_faults(root: &Path, faults: &FaultInjection) -> TargetState {
     let mut entries = Vec::new();
     let Ok(meta) = fs::symlink_metadata(root) else {
         return TargetState {
@@ -2210,6 +2267,7 @@ pub fn destination_state(root: &Path) -> TargetState {
                     revision: None,
                     modified_unix_seconds: modified,
                     link_target: target,
+                    is_cloud_placeholder: false,
                 });
             } else if meta.is_dir() {
                 entries.push(TargetEntry {
@@ -2220,11 +2278,14 @@ pub fn destination_state(root: &Path) -> TargetState {
                     revision: None,
                     modified_unix_seconds: modified,
                     link_target: None,
+                    is_cloud_placeholder: false,
                 });
                 stack.push(PathBuf::from(&rel_child));
             } else if meta.is_file() {
                 let size_bytes = meta.len();
-                let revision = if is_cloud_placeholder_meta(&meta) {
+                let is_cloud_placeholder = is_cloud_placeholder_meta(&meta)
+                    || faults.treat_paths_as_cloud_placeholder.contains(&rel_child);
+                let revision = if is_cloud_placeholder {
                     None
                 } else {
                     fs::File::open(&path)
@@ -2239,6 +2300,7 @@ pub fn destination_state(root: &Path) -> TargetState {
                     revision,
                     modified_unix_seconds: modified,
                     link_target: None,
+                    is_cloud_placeholder,
                 });
             }
         }
@@ -2385,6 +2447,7 @@ mod tests {
                 revision: Some(ContentRevision::of_bytes(b"newer edits")),
                 modified_unix_seconds: Some(200),
                 link_target: None,
+                is_cloud_placeholder: false,
             }],
         };
         let blocked = preview_restore(
@@ -2568,6 +2631,7 @@ mod tests {
                 revision: Some(ContentRevision::of_bytes(b"dest")),
                 modified_unix_seconds,
                 link_target: None,
+                is_cloud_placeholder: false,
             }],
         };
         let broad_auth = RestoreAuthorization {
@@ -2652,6 +2716,7 @@ mod tests {
                 revision: Some(ContentRevision::of_bytes(b"snapshot")),
                 modified_unix_seconds: Some(200),
                 link_target: None,
+                is_cloud_placeholder: false,
             }],
         };
         let identical_report = preview_restore(
@@ -3085,6 +3150,234 @@ mod tests {
             .permissions()
             .readonly());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn k3_cloud_placeholder_destination_blocks_preview_and_execute_without_overwrite() {
+        let snapshot = TreeSnapshot::new(
+            1,
+            "g1",
+            10,
+            true,
+            vec![file_entry("cloud.txt", b"restored-bytes")],
+        );
+        let snapshot_revision = ContentRevision::of_bytes(b"restored-bytes");
+
+        let unique = format!(
+            "diffspan-k3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let dest = root.join("dest");
+        let ckpt = root.join("ckpt");
+        std::fs::create_dir_all(&dest).expect("create dest");
+        std::fs::create_dir_all(&ckpt).expect("create checkpoint");
+        let dest_file = dest.join("cloud.txt");
+        std::fs::write(&dest_file, b"cloud-stub-bytes").expect("write cloud stub");
+        let before_meta = std::fs::symlink_metadata(&dest_file).expect("stat cloud stub");
+        let before_size = before_meta.len();
+        let before_modified = before_meta.modified().expect("modified before");
+
+        let faults = FaultInjection {
+            treat_paths_as_cloud_placeholder: std::collections::BTreeSet::from([
+                "cloud.txt".to_string()
+            ]),
+            ..FaultInjection::default()
+        };
+
+        let observed = destination_state_with_faults(&dest, &faults);
+        let cloud_entry = observed
+            .entries
+            .iter()
+            .find(|entry| entry.path == "cloud.txt")
+            .expect("cloud entry recorded");
+        assert!(cloud_entry.is_cloud_placeholder);
+        assert!(cloud_entry.revision.is_none());
+
+        let default_report = preview_restore(
+            &snapshot,
+            &observed,
+            &RestoreScope::FullTree,
+            &RestoreAuthorization::default(),
+        )
+        .expect("preview");
+        assert!(default_report.blocked);
+        assert!(
+            default_report
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.contains("cloud placeholder")),
+            "expected cloud placeholder reason, got {:?}",
+            default_report.blocking_reasons
+        );
+
+        let mut cloud_auth = RestoreAuthorization::default();
+        cloud_auth
+            .authorized_overwrites
+            .insert("cloud.txt".to_string(), snapshot_revision.clone());
+        let authorized_report =
+            preview_restore(&snapshot, &observed, &RestoreScope::FullTree, &cloud_auth)
+                .expect("preview");
+        assert!(authorized_report.blocked);
+        assert!(
+            authorized_report
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.contains("cloud placeholder")),
+            "expected cloud placeholder reason, got {:?}",
+            authorized_report.blocking_reasons
+        );
+
+        let execute = execute_staged_restore(
+            &snapshot,
+            &dest,
+            &ckpt,
+            &RestoreScope::FullTree,
+            &cloud_auth,
+            &faults,
+        );
+        match execute {
+            Err(RestoreError::Blocked { reasons }) => {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|reason| reason.contains("cloud placeholder")),
+                    "expected cloud placeholder reason, got {reasons:?}"
+                );
+            }
+            _ => panic!("expected Blocked error"),
+        }
+
+        let planned = PlannedEntry {
+            path: "cloud.txt".to_string(),
+            kind: SnapshotEntryKind::File,
+            size_bytes: b"restored-bytes".len() as u64,
+            revision: Some(snapshot_revision.clone()),
+            mode: EntryMode::ReadWrite,
+            link_target: None,
+            is_renamed: false,
+        };
+        let verify = verify_pre_overwrite_authorization_with_faults(
+            &dest_file,
+            &planned,
+            &cloud_auth,
+            &faults,
+        );
+        match verify {
+            Err(RestoreError::Blocked { reasons }) => {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|reason| reason.contains("cloud placeholder")),
+                    "expected cloud placeholder reason, got {reasons:?}"
+                );
+            }
+            _ => panic!("expected Blocked error"),
+        }
+
+        let after_meta = std::fs::symlink_metadata(&dest_file).expect("stat cloud stub after");
+        assert!(!is_cloud_placeholder_meta(&after_meta));
+        assert_eq!(after_meta.len(), before_size);
+        assert_eq!(before_size, b"cloud-stub-bytes".len() as u64);
+        assert_eq!(
+            after_meta.modified().expect("modified after"),
+            before_modified
+        );
+        assert_eq!(
+            std::fs::read(&dest_file).expect("read cloud stub"),
+            b"cloud-stub-bytes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn k10_failed_authorized_replace_restores_readonly_and_cleans_stage() {
+        let unique = format!(
+            "diffspan-k10-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let dest = root.join("dest");
+        let ckpt = root.join("ckpt");
+        std::fs::create_dir_all(&dest).expect("create dest");
+        std::fs::create_dir_all(&ckpt).expect("create checkpoint");
+
+        let dest_file = dest.join("locked.txt");
+        std::fs::write(&dest_file, b"original-readonly-bytes").expect("write original");
+        let orig_rev = ContentRevision::of_bytes(b"original-readonly-bytes");
+
+        let mut permissions = std::fs::metadata(&dest_file)
+            .expect("metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&dest_file, permissions).expect("set readonly");
+
+        let snapshot = TreeSnapshot::new(
+            1,
+            "g1",
+            10,
+            true,
+            vec![file_entry("locked.txt", b"replacement-new-bytes")],
+        );
+
+        let mut auth = RestoreAuthorization::default();
+        auth.authorized_overwrites
+            .insert("locked.txt".to_string(), orig_rev);
+
+        let faults = FaultInjection {
+            fail_replace_rename_path: Some("locked.txt".to_string()),
+            ..FaultInjection::default()
+        };
+        let error = match execute_staged_restore(
+            &snapshot,
+            &dest,
+            &ckpt,
+            &RestoreScope::FullTree,
+            &auth,
+            &faults,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("injected rename failure must surface"),
+        };
+        match error {
+            RestoreError::Io { path, .. } => assert_eq!(path, "locked.txt"),
+            _ => panic!("expected Io error"),
+        }
+
+        assert_eq!(
+            std::fs::read(&dest_file).expect("read locked"),
+            b"original-readonly-bytes"
+        );
+        assert!(std::fs::metadata(&dest_file)
+            .expect("metadata after failure")
+            .permissions()
+            .readonly());
+
+        let mut leftover: Vec<String> = std::fs::read_dir(&dest)
+            .expect("read dest")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        leftover.sort();
+        assert_eq!(leftover.len(), 1, "unexpected leftover files: {leftover:?}");
+        assert_eq!(leftover[0], "locked.txt");
+
+        let meta = std::fs::metadata(&dest_file).expect("metadata for cleanup");
+        clear_readonly_for_authorized_replace(&dest_file, &meta).expect("clear readonly");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

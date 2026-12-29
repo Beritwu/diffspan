@@ -1123,6 +1123,29 @@ fn secret_files_blocked_and_json_secrets_redacted_across_mcp_tools() {
         assert_no_secret(&reply, "diffspan_diff dir");
         assert!(!reply.to_string().contains(".env"));
     }
+    #[cfg(not(feature = "directory"))]
+    {
+        let reply = call_tool(
+            &mut server,
+            8,
+            "diffspan_diff",
+            json!({"left": "dir_left", "right": "dir_right"}),
+        );
+        assert_no_secret(&reply, "diffspan_diff dir disabled");
+        assert!(!reply.to_string().contains(".env"));
+        let serialized = reply.to_string();
+        let lowered = serialized.to_ascii_lowercase();
+        assert!(
+            reply.get("error").is_some()
+                || lowered.contains("unsupported_format")
+                || lowered.contains("failed"),
+            "directory diff must fail explicitly without the directory feature: {reply}"
+        );
+        assert!(
+            lowered.contains("directory") || lowered.contains("unsupported_format"),
+            "directory diff error must mention directory support: {reply}"
+        );
+    }
 
     for (id, (left, right)) in [
         (9, (".env", "config.json")),

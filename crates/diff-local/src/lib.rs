@@ -161,12 +161,53 @@ pub fn is_file_locked_or_sharing_os_code_for_windows(code: i32) -> bool {
     matches!(code, 32 | 33)
 }
 
+/// Returns `true` when a Linux OS error code represents file lock or sharing contention.
+///
+/// Matches `EAGAIN` (11), `EBUSY` (16), and `ETXTBSY` (26). On Linux `35` is
+/// `EDEADLK` and is intentionally rejected.
+pub fn is_file_locked_or_sharing_os_code_for_linux(code: i32) -> bool {
+    matches!(code, 11 | 16 | 26)
+}
+
+/// Returns `true` when a macOS/BSD OS error code represents file lock or sharing contention.
+///
+/// Matches `EAGAIN`/`EWOULDBLOCK` (35), `EBUSY` (16), and `ETXTBSY` (26). On
+/// macOS/BSD `11` is `EDEADLK` and is intentionally rejected.
+pub fn is_file_locked_or_sharing_os_code_for_bsd_or_macos(code: i32) -> bool {
+    matches!(code, 35 | 16 | 26)
+}
+
 /// Returns `true` when a Unix OS error code represents file lock or sharing contention.
 ///
-/// Matches only `EAGAIN` (11), `EWOULDBLOCK` (35), `EBUSY` (16), and `ETXTBSY` (26).
-/// Unix codes 32 (`EPIPE`) and 33 (`EDOM`) are intentionally rejected.
+/// Selects the platform code table by `target_os`: Linux accepts `11` (`EAGAIN`),
+/// macOS/BSD accept `35` (`EAGAIN`/`EWOULDBLOCK`), and other Unix targets accept
+/// only the portable `EBUSY` (16) and `ETXTBSY` (26) codes.
 pub fn is_file_locked_or_sharing_os_code_for_unix(code: i32) -> bool {
-    matches!(code, 11 | 35 | 16 | 26)
+    #[cfg(target_os = "linux")]
+    {
+        is_file_locked_or_sharing_os_code_for_linux(code)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        is_file_locked_or_sharing_os_code_for_bsd_or_macos(code)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        matches!(code, 16 | 26)
+    }
 }
 
 /// Returns `true` when an OS error code represents file lock or sharing contention
@@ -417,7 +458,7 @@ mod platform_helpers_tests {
             );
         }
 
-        for code in [11, 35, 16, 26] {
+        for code in [16, 26] {
             assert!(
                 is_file_locked_or_sharing_os_code_for_unix(code),
                 "Unix OS code {code} should be classified as lock or sharing contention"
@@ -447,9 +488,91 @@ mod platform_helpers_tests {
             ));
         }
 
-        #[cfg(unix)]
+        for code in [11, 16, 26] {
+            assert!(
+                is_file_locked_or_sharing_os_code_for_linux(code),
+                "Linux OS code {code} should be classified as lock or sharing contention"
+            );
+        }
+        for code in [35, 32, 33] {
+            assert!(
+                !is_file_locked_or_sharing_os_code_for_linux(code),
+                "Linux OS code {code} should not be classified as lock or sharing contention"
+            );
+        }
+        for code in [35, 16, 26] {
+            assert!(
+                is_file_locked_or_sharing_os_code_for_bsd_or_macos(code),
+                "macOS/BSD OS code {code} should be classified as lock or sharing contention"
+            );
+        }
+        for code in [11, 32, 33] {
+            assert!(
+                !is_file_locked_or_sharing_os_code_for_bsd_or_macos(code),
+                "macOS/BSD OS code {code} should not be classified as lock or sharing contention"
+            );
+        }
+        #[cfg(target_os = "linux")]
         {
-            for code in [11, 35, 16, 26] {
+            for code in [11, 16, 26] {
+                assert!(
+                    is_file_locked_or_sharing_os_code(code),
+                    "Linux OS code {code} should be classified as lock or sharing contention"
+                );
+                assert!(is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+            for code in [35, 32, 33] {
+                assert!(
+                    !is_file_locked_or_sharing_os_code(code),
+                    "Linux OS code {code} should not be classified as lock or sharing contention"
+                );
+                assert!(!is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            for code in [35, 16, 26] {
+                assert!(
+                    is_file_locked_or_sharing_os_code(code),
+                    "macOS/BSD OS code {code} should be classified as lock or sharing contention"
+                );
+                assert!(is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+            for code in [11, 32, 33] {
+                assert!(
+                    !is_file_locked_or_sharing_os_code(code),
+                    "macOS/BSD OS code {code} should not be classified as lock or sharing contention"
+                );
+                assert!(!is_file_locked_or_sharing_error(
+                    &std::io::Error::from_raw_os_error(code)
+                ));
+            }
+        }
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))
+        ))]
+        {
+            for code in [16, 26] {
                 assert!(
                     is_file_locked_or_sharing_os_code(code),
                     "Unix OS code {code} should be classified as lock or sharing contention"

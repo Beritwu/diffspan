@@ -197,29 +197,42 @@ pub fn compare_csv(
 
     let left_header = require_header(&left_table, Side::Left)?;
     let right_header = require_header(&right_table, Side::Right)?;
+    let empty_value_column = rules.column.is_empty();
+    if empty_value_column && rules.absolute_tolerance.is_some() {
+        return Err(CsvFailure::InvalidRule {
+            message: "absolute_tolerance requires a non-empty value column".to_string(),
+        });
+    }
     for (side, header) in [(Side::Left, left_header), (Side::Right, right_header)] {
         ensure_unique_column(header, &rules.key, "key", side)?;
-        ensure_unique_column(header, &rules.column, "value", side)?;
+        if !empty_value_column {
+            ensure_unique_column(header, &rules.column, "value", side)?;
+        }
     }
     let key_left = find_column(left_header, &rules.key)
         .ok_or_else(|| missing_column("key", &rules.key, Side::Left))?;
     find_column(right_header, &rules.key)
         .ok_or_else(|| missing_column("key", &rules.key, Side::Right))?;
-    let value_left = find_column(left_header, &rules.column)
-        .ok_or_else(|| missing_column("value", &rules.column, Side::Left))?;
-    find_column(right_header, &rules.column)
-        .ok_or_else(|| missing_column("value", &rules.column, Side::Right))?;
-    if key_left == value_left {
-        return Err(CsvFailure::InvalidRule {
-            message: format!(
-                "key column `{}` and value column `{}` must be different columns",
-                rules.key, rules.column
-            ),
-        });
-    }
+    let value_left = if empty_value_column {
+        None
+    } else {
+        let value_left_index = find_column(left_header, &rules.column)
+            .ok_or_else(|| missing_column("value", &rules.column, Side::Left))?;
+        find_column(right_header, &rules.column)
+            .ok_or_else(|| missing_column("value", &rules.column, Side::Right))?;
+        if key_left == value_left_index {
+            return Err(CsvFailure::InvalidRule {
+                message: format!(
+                    "key column `{}` and value column `{}` must be different columns",
+                    rules.key, rules.column
+                ),
+            });
+        }
+        Some(value_left_index)
+    };
 
     let regional = Regional::dot_decimal();
-    let tolerance = if rules.value_type == CsvColumnType::Decimal {
+    let tolerance = if !empty_value_column && rules.value_type == CsvColumnType::Decimal {
         parse_tolerance(rules.absolute_tolerance.as_deref(), &regional)?
     } else {
         None
@@ -238,7 +251,6 @@ pub fn compare_csv(
     }
 
     let key_index = usize_to_u32(key_left)?;
-    let value_column_index = usize_to_u32(value_left)?;
     let mut handling = BTreeMap::new();
     handling.insert(
         key_index,
@@ -249,20 +261,23 @@ pub fn compare_csv(
             ..ColumnHandling::default()
         },
     );
-    let value_column_type = match rules.value_type {
-        CsvColumnType::Decimal => ColumnType::Number,
-        CsvColumnType::Text => ColumnType::Text,
-    };
-    handling.insert(
-        value_column_index,
-        ColumnHandling {
-            key: false,
-            use_default: false,
-            column_type: value_column_type,
-            numeric_tolerance: 0.0,
-            ..ColumnHandling::default()
-        },
-    );
+    if let Some(value_left_index) = value_left {
+        let value_column_index = usize_to_u32(value_left_index)?;
+        let value_column_type = match rules.value_type {
+            CsvColumnType::Decimal => ColumnType::Number,
+            CsvColumnType::Text => ColumnType::Text,
+        };
+        handling.insert(
+            value_column_index,
+            ColumnHandling {
+                key: false,
+                use_default: false,
+                column_type: value_column_type,
+                numeric_tolerance: 0.0,
+                ..ColumnHandling::default()
+            },
+        );
+    }
     let custom_pairs = exact_column_pairs(&left_table, &right_table, left_header, right_header);
     let settings = SchemaSettings {
         alignment: ColumnAlignment::Custom,
@@ -1098,7 +1113,7 @@ struct ChangeContext<'a> {
     schema: &'a Schema,
     key_left_col: Option<u32>,
     key_right_col: Option<u32>,
-    value_index: usize,
+    value_index: Option<usize>,
     decimal_value: bool,
     tolerance: Option<&'a Decimal>,
     tolerance_text: Option<&'a str>,
@@ -1390,7 +1405,7 @@ impl ChangeContext<'_> {
             (Some(left_cell), Some(right_cell)) => {
                 let left_text = left_cell.text().into_owned();
                 let right_text = right_cell.text().into_owned();
-                let importance = if column_index == self.value_index && self.decimal_value {
+                let importance = if self.value_index == Some(column_index) && self.decimal_value {
                     let left_number = parse_number(left_text.trim(), self.regional);
                     let right_number = parse_number(right_text.trim(), self.regional);
                     if left_number.is_none() {
@@ -1614,6 +1629,39 @@ mod tests {
     #[test]
     fn negative_tolerance_is_an_invalid_rule() {
         let rules = CsvRules::decimal_score("id", "score", "-0.1");
+        assert!(matches!(
+            run("id,score\n1,1\n", "id,score\n1,1\n", &rules),
+            Err(CsvFailure::InvalidRule { .. })
+        ));
+    }
+
+    #[test]
+    fn key_only_empty_value_column_compares_all_non_key_columns_as_exact_text() {
+        let rules = CsvRules {
+            key: "id".to_string(),
+            ..Default::default()
+        };
+        let different = run("id,score\n1,10.00\n", "id,score\n1,10.04\n", &rules).unwrap();
+        assert!(!different.equivalent);
+        assert!(different.changes.iter().any(|change| {
+            change.importance == Importance::Major
+                && (change.column.as_deref() == Some("score")
+                    || change
+                        .pointer
+                        .as_deref()
+                        .is_some_and(|pointer| pointer.contains("score")))
+        }));
+        let same = run("id,score\n1,10.00\n", "id,score\n1,10.00\n", &rules).unwrap();
+        assert!(same.equivalent);
+    }
+
+    #[test]
+    fn empty_value_column_with_tolerance_is_invalid_rule() {
+        let rules = CsvRules {
+            key: "id".to_string(),
+            absolute_tolerance: Some("0.05".to_string()),
+            ..Default::default()
+        };
         assert!(matches!(
             run("id,score\n1,1\n", "id,score\n1,1\n", &rules),
             Err(CsvFailure::InvalidRule { .. })

@@ -9,18 +9,72 @@
 //!   rejecting duplicate non-empty request ids.
 //! * [`wire`] provides JSON/JSONL framing helpers, lifecycle events and
 //!   stream reassembly for the CLI.
+//! * `storage_scan` provides a read-only storage scan and cleanup preview
+//!   facade when the `directory` feature is enabled.
 //!
-//! Every [`compare`] / [`batch`] response has `read_only = true` and
-//! `applicable = false`. [`CompareOutcome`] gains its `Directory` variant
-//! only when the `directory` feature is enabled.
+//! The read-only core comparison protocol (`compare`, `batch`, `job`,
+//! `storage_scan`) never writes inputs: every `CompareResponse` carries
+//! `read_only = true` and `applicable = false`. The explicit opt-in journaled
+//! workflow modules listed below under *Stable Public Contract (v0.1)*
+//! (`writeback_transaction`, `cleanup_quarantine`, `desktop_organizer_flows`,
+//! `tree_restore_engine`, `history_store`, and their peers) may mutate state
+//! only through staged, journaled operations that require explicit
+//! confirmation/revision binding. [`CompareOutcome`] gains its `Directory`
+//! variant only when the `directory` feature is enabled; in a build without
+//! that feature, `local_directory` inputs are rejected with
+//! `unsupported_format`.
 //!
-//! Separate modules implement workflow and host-integration layers on top of
-//! that engine: draft grouping and composition (`ai_draft_groups`,
-//! `multi_draft_composer`), fail-closed `SubstantiveRewrite` gates, Office
-//! media coverage checks, transactional writeback/undo, desktop organizer
-//! flows, Git-style workspace organization, vault/`.dsvault` helpers, and
-//! optional `multi-device-sync` / `legacy-enterprise` surfaces. Those modules
-//! may write only through explicit, journaled operations.
+//! # Stable Public Contract (v0.1)
+//!
+//! The module layers listed below are the stable public surface for **Joi**
+//! (the Slint frontend) and external Rust projects. They are grouped into six
+//! capability domains:
+//!
+//! 1. **Protocol comparison, batching and job sessions**: `diff_core::*`,
+//!    `capabilities`, `compare`, `batch`, `job`, `page`, `wire`,
+//!    `change_facts`, `html_report`, `proof_bundle`, `rule_contract`,
+//!    `rule_receipt`, plus `compare_with_observer` when the `directory`
+//!    feature is enabled.
+//! 2. **Tabular projection and three-way merge**: `sheet_projection`,
+//!    `sheet_projection_loaders`, `sheet_projection_text`,
+//!    `sheet_projection_types`, `diff_plan`, `tree_three_way_merge`,
+//!    `format_workbench`, `cross_format_alias`.
+//! 3. **Multi-draft grouping and writeback transactions**: `ai_draft_groups`,
+//!    `draft_retain_merge`, `multi_draft_composer`, `writeback_transaction`,
+//!    `action_pr_runner`, `ci_verdict_report`.
+//! 4. **Outbound leak gate, agent redaction and local key vault**:
+//!    `outbound_leak_gate`, `leak_detectors`, `leak_text_scan`,
+//!    `agent_context_guard`, `context_pack`, `secret_vault`,
+//!    `secret_vault_store`, `dsvault_container`.
+//! 5. **Local storage scan, work-product protection and cleanup quarantine**:
+//!    `work_product_guard`, `cleanup_quarantine`, `desktop_organizer_flows`,
+//!    `app_residual`, `git_style_organizer`, plus `storage_scan` and
+//!    `space_dups` when the `directory` feature is enabled.
+//! 6. **Full-text search, live watch and time-machine restore**:
+//!    `fts5_extract`, `fts5_search`, `bm25_index`, `searchable_segments`,
+//!    `candidate_retrieval`, `multi_hop_impact`, `tree_restore_engine`, plus
+//!    `workspace_search_hub`, `workbench_hub`, `workspace_lifecycle`,
+//!    `watch_monitor`, `index_watch`, `history_store` and `chunks` when the
+//!    `directory` feature is enabled.
+//!
+//! ## Build configurations
+//!
+//! * **Default (`directory` enabled)**: full local directory comparison,
+//!   workspace search and watch, backup/restore hubs, storage scan, and
+//!   streaming duplicate discovery.
+//! * **Slim (`--no-default-features`)**: pure cross-platform core.
+//!   `local_directory` inputs fail closed with structured
+//!   `SdkErrorCode::UnsupportedFormat`, and the `directory`-gated modules
+//!   (`storage_scan`, `workspace_search_hub`, `workbench_hub`,
+//!   `workspace_lifecycle`, `space_dups`, `watch_monitor`, `index_watch`,
+//!   `history_store`, `chunks`) are excluded at compile time.
+//!
+//! ## Open-core boundary
+//!
+//! The local-only `MIT` open-core boundary keeps the optional feature gates
+//! (`legacy-enterprise`, `multi-device-sync`,
+//! `eval-lab`, `cabi`, `cli-legacy`) disabled by default; they are never
+//! exposed through the public open-core CLI or MCP surfaces.
 
 #![forbid(unsafe_code)]
 // `SdkError` is a stable public wire error type shared across the

@@ -658,6 +658,27 @@ impl HistoryVault {
         policy: &RetentionPolicy,
         execute_authorized: bool,
     ) -> Result<GcPlanReport, String> {
+        self.plan_or_run_gc_with_protected_snapshots(
+            now_epoch_secs,
+            policy,
+            execute_authorized,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Run garbage collection while force-retaining the given snapshot IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifests or chunks directory cannot be
+    /// read, or an authorized deletion fails.
+    pub fn plan_or_run_gc_with_protected_snapshots(
+        &self,
+        now_epoch_secs: u64,
+        policy: &RetentionPolicy,
+        execute_authorized: bool,
+        protected_snapshot_ids: &BTreeSet<String>,
+    ) -> Result<GcPlanReport, String> {
         let mut points = self.load_all_manifests()?;
         points.sort_by_key(|a| a.epoch_secs);
 
@@ -695,7 +716,9 @@ impl HistoryVault {
         let mut kept_incomplete_complete = false;
         for point in &points {
             let expired = now_epoch_secs >= point.epoch_secs.saturating_add(policy.max_age_secs);
-            let mut keep = point.pinned || (point.complete && !point.revoked && !expired);
+            let mut keep = point.pinned
+                || (point.complete && !point.revoked && !expired)
+                || protected_snapshot_ids.contains(&point.snapshot_id);
             if !keep
                 && newest_complete_is_superseded_by_active_incomplete
                 && newest_unrevoked_complete.is_some_and(|complete| std::ptr::eq(complete, point))
@@ -2136,6 +2159,84 @@ mod tests {
     }
 
     #[test]
+    fn b13_protected_snapshot_ids_survive_expiry_while_revoked_orphans_reclaim_bytes() {
+        let vault_root = temp_root("b13_protected_vault");
+        let vault =
+            HistoryVault::open(&vault_root, CHUNK_SIZE_DEFAULT).expect("open history vault");
+
+        let sole_src = temp_root("b13_protected_sole_src");
+        let sole_payload: &[u8] = b"sole-anchor-must-survive-payload-1234567890";
+        fs::write(sole_src.join("sole-anchor.bin"), sole_payload).expect("write sole payload");
+
+        let old_src = temp_root("b13_protected_old_src");
+        let old_payload: Vec<u8> = vec![0x5Au8; 16 * 1024];
+        fs::write(old_src.join("old-orphan.bin"), &old_payload).expect("write old payload");
+
+        vault
+            .create_full_snapshot("sole-protected", 100, &sole_src, true)
+            .expect("create sole-protected snapshot");
+        vault
+            .create_full_snapshot("old-revoked", 110, &old_src, true)
+            .expect("create old-revoked snapshot");
+        vault
+            .revoke_snapshot("old-revoked")
+            .expect("revoke old-revoked snapshot");
+
+        let manifests = vault.load_all_manifests().expect("load manifests");
+        let chunks_for = |snapshot_id: &str| {
+            manifests
+                .iter()
+                .find(|point| point.snapshot_id == snapshot_id)
+                .expect("snapshot manifest")
+                .entries
+                .iter()
+                .flat_map(|entry| entry.chunk_ids.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let sole_chunks = chunks_for("sole-protected");
+        let old_chunks = chunks_for("old-revoked");
+        assert!(!sole_chunks.is_empty());
+        assert!(!old_chunks.is_empty());
+
+        let report = vault
+            .plan_or_run_gc_with_protected_snapshots(
+                10_000,
+                &RetentionPolicy {
+                    max_age_secs: 0,
+                    quota_bytes: 0,
+                    dry_run_authorized: true,
+                },
+                true,
+                &BTreeSet::from(["sole-protected".to_string()]),
+            )
+            .expect("gc with protected snapshot");
+
+        assert!(report.bytes_reclaimed > 0);
+        assert!(report.protected_snapshots_intact);
+        for chunk in &sole_chunks {
+            let path = vault.chunk_file_path(chunk).expect("sole chunk path");
+            assert!(path.exists(), "protected chunk must remain on disk");
+            assert!(
+                !report.reclaimable_chunks.contains(chunk),
+                "protected chunk must not be marked reclaimable"
+            );
+        }
+        for chunk in &old_chunks {
+            let path = vault.chunk_file_path(chunk).expect("old chunk path");
+            assert!(!path.exists(), "revoked orphan chunk must be deleted");
+            assert!(
+                report.reclaimable_chunks.contains(chunk),
+                "revoked orphan chunk must be marked reclaimable"
+            );
+        }
+
+        drop(vault);
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&sole_src);
+        let _ = fs::remove_dir_all(&old_src);
+    }
+
+    #[test]
     fn fastcdc_shift_resilient_chunking_round_trips() {
         let base = temp_root("fastcdc");
         let source = base.join("source");
@@ -2602,6 +2703,95 @@ mod tests {
                 StoredEntryKind::SymlinkRef { .. }
             ));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m4_gc_protected_sole_anchor_vs_unprotected_reclaim_under_zero_max_age() {
+        let base = std::env::temp_dir().join(format!(
+            "diff_local_m4_gc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let source = base.join("source");
+        fs::create_dir_all(&source).expect("create source");
+        let mut payload = vec![0u8; 24 * 1024];
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte = ((index * 31 + 7) % 251) as u8;
+        }
+        fs::write(source.join("payload.bin"), &payload).expect("write payload");
+
+        let vault_protected_root = base.join("vault_protected");
+        let vault_unprotected_root = base.join("vault_unprotected");
+        let vault_protected =
+            HistoryVault::open(&vault_protected_root, 4096).expect("open protected vault");
+        let vault_unprotected =
+            HistoryVault::open(&vault_unprotected_root, 4096).expect("open unprotected vault");
+        vault_protected
+            .create_full_snapshot("anchor_sole_001", 100, &source, true)
+            .expect("snapshot protected");
+        vault_unprotected
+            .create_full_snapshot("anchor_sole_001", 100, &source, true)
+            .expect("snapshot unprotected");
+
+        let mut sole_anchor_ids = BTreeSet::new();
+        sole_anchor_ids.insert("anchor_sole_001".to_string());
+        let snapshot_ids: BTreeSet<String> = vault_protected
+            .load_all_manifests()
+            .expect("load manifests")
+            .into_iter()
+            .map(|manifest| manifest.snapshot_id)
+            .collect();
+        assert!(sole_anchor_ids.iter().all(|id| snapshot_ids.contains(id)));
+
+        fn chunks_dir_bytes(root: &std::path::Path) -> u64 {
+            fn walk(dir: &std::path::Path, total: &mut u64) {
+                let entries = match fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(_) => return,
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, total);
+                    } else if let Ok(meta) = entry.metadata() {
+                        *total += meta.len();
+                    }
+                }
+            }
+            let mut total = 0;
+            walk(&root.join("chunks"), &mut total);
+            total
+        }
+
+        let chunks_before = chunks_dir_bytes(&vault_protected_root);
+        assert!(chunks_before > 0);
+        assert_eq!(chunks_dir_bytes(&vault_unprotected_root), chunks_before);
+
+        let policy = RetentionPolicy {
+            max_age_secs: 0,
+            quota_bytes: 0,
+            dry_run_authorized: true,
+        };
+
+        let protected_report = vault_protected
+            .plan_or_run_gc_with_protected_snapshots(200, &policy, true, &sole_anchor_ids)
+            .expect("protected gc runs");
+        assert_eq!(protected_report.bytes_reclaimed, 0);
+        assert!(protected_report.protected_chunks > 0);
+        assert!(protected_report.protected_snapshots_intact);
+        assert_eq!(chunks_dir_bytes(&vault_protected_root), chunks_before);
+
+        let unprotected_report = vault_unprotected
+            .plan_or_run_gc_with_protected_snapshots(200, &policy, true, &BTreeSet::new())
+            .expect("unprotected gc runs");
+        assert!(unprotected_report.bytes_reclaimed > 0);
+        assert!(chunks_dir_bytes(&vault_unprotected_root) < chunks_before);
 
         let _ = fs::remove_dir_all(&base);
     }

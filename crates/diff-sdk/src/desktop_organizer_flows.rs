@@ -618,6 +618,10 @@ pub struct DesktopSpaceConfig {
     /// Defaults to `<root>/.diffspan/savings_ledger.json` when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub savings_ledger_path: Option<PathBuf>,
+    /// Whether legacy quarantine journal records without a recorded `source_root`
+    /// are allowed to match this workspace root. Defaults to `false` (fail-closed).
+    #[serde(default)]
+    pub allow_legacy_unscoped_journal: bool,
 }
 
 impl DesktopSpaceConfig {
@@ -635,6 +639,7 @@ impl DesktopSpaceConfig {
             exclude_paths: Vec::new(),
             protected_prefixes: Vec::new(),
             savings_ledger_path: None,
+            allow_legacy_unscoped_journal: false,
         }
     }
 }
@@ -851,6 +856,139 @@ pub struct QuarantinePlan {
     pub total_bytes: u64,
 }
 
+/// Normalize a workspace root string into a stable comparison key.
+fn canonical_root_key_from_str(raw: &str) -> String {
+    let mut key = raw.to_string();
+    for prefix in ["\\\\?\\UNC\\", "//?/UNC/"] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            key = format!("//{rest}");
+            break;
+        }
+    }
+    if !key.starts_with("//") {
+        for prefix in ["\\\\?\\", "//?/"] {
+            if let Some(rest) = key.strip_prefix(prefix) {
+                key = rest.to_owned();
+                break;
+            }
+        }
+    }
+    let mut normalized = key.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        let preserve = normalized.len() == 3
+            && normalized.as_bytes()[1] == b':'
+            && normalized.as_bytes()[2] == b'/';
+        if preserve {
+            break;
+        }
+        normalized.pop();
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        normalized = normalized.to_lowercase();
+    }
+    normalized
+}
+
+/// Canonicalize `path` when possible and return its stable root comparison key.
+fn canonical_root_key(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical_root_key_from_str(&canon.to_string_lossy())
+}
+
+/// Return whether `meta` describes an OS cloud placeholder or dataless file.
+#[cfg(target_os = "windows")]
+fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    let mask = FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_OFFLINE;
+    !meta.is_dir() && (meta.file_attributes() & mask) != 0
+}
+
+/// Return whether `meta` describes an OS cloud placeholder or dataless file.
+#[cfg(target_os = "macos")]
+fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    meta.is_file() && (meta.st_flags() & SF_DATALESS) != 0
+}
+
+/// Return whether `meta` describes an OS cloud placeholder or dataless file.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_cloud_placeholder_meta(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Return whether `meta` describes an OS cloud placeholder or dataless file.
+#[cfg(not(any(unix, target_os = "windows")))]
+fn is_cloud_placeholder_meta(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Build a unique sibling path used to park an authorized overwrite target.
+fn unique_backup_path(destination: &Path, cancelled: bool) -> Result<PathBuf, DesktopSpaceError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_BACKUP_ATTEMPTS: usize = 64;
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "restore".to_string());
+    let pid = std::process::id();
+    for _ in 0..MAX_BACKUP_ATTEMPTS {
+        if cancelled {
+            return Err(DesktopSpaceError::Cancelled);
+        }
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let candidate_name = format!(".{file_name}.ds-restore-backup-{pid}-{nanos}-{sequence}");
+        if candidate_name.len() > 255 {
+            return Err(DesktopSpaceError::Io(format!(
+                "backup filename exceeds 255-byte limit for {file_name}"
+            )));
+        }
+        let candidate = parent.join(&candidate_name);
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(error) => {
+                return Err(DesktopSpaceError::Io(format!(
+                    "probe restore backup for {file_name}: {error}"
+                )));
+            }
+        }
+    }
+    Err(DesktopSpaceError::Io(format!(
+        "exhausted {MAX_BACKUP_ATTEMPTS} restore backup filename attempts for {file_name}"
+    )))
+}
+
+/// Restore a parked overwrite backup after a failed restore attempt.
+fn restore_backup(backup: &Path, destination: &Path) -> Result<(), String> {
+    if let Err(error) = fs::remove_file(destination) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("remove partial target before rollback: {error}"));
+        }
+    }
+    move_file(backup, destination)
+}
+
+/// Redacted basename label for a backup path, never exposing host directories.
+fn backup_file_label(backup: &Path) -> String {
+    backup
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<backup>".to_string())
+}
+
 /// One durable quarantine journal record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineJournalRecord {
@@ -877,6 +1015,10 @@ pub struct QuarantineJournalRecord {
     /// purged from staging.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub purged: bool,
+    /// Normalized canonical root key of the workspace this record belongs to.
+    /// `None` for legacy records created before per-root journal isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_root: Option<String>,
 }
 
 /// One item moved into quarantine by a confirmed execution.
@@ -1057,6 +1199,16 @@ pub enum DesktopSpaceError {
     PathEscapesRoot(String),
     /// Byte-exact verification failed.
     VerificationFailed(String),
+    /// The staged files were physically purged and recorded in the quarantine
+    /// journal, but persisting the long-term savings ledger failed. The full
+    /// [`crate::cleanup_quarantine::PurgeReceipt`] is preserved so callers
+    /// never lose the deleted-file manifest or byte metrics.
+    LedgerWriteFailed {
+        /// Completed purge receipt for the files already removed from disk.
+        receipt: Box<crate::cleanup_quarantine::PurgeReceipt>,
+        /// Underlying savings ledger I/O or serialization failure.
+        error: String,
+    },
 }
 
 impl fmt::Display for DesktopSpaceError {
@@ -1096,6 +1248,14 @@ impl fmt::Display for DesktopSpaceError {
             }
             DesktopSpaceError::VerificationFailed(path) => {
                 write!(f, "byte-exact verification failed for `{path}`")
+            }
+            DesktopSpaceError::LedgerWriteFailed { receipt, error } => {
+                write!(
+                    f,
+                    "purge completed ({} item(s), {} bytes) but savings ledger write failed: {error}",
+                    receipt.purged.len(),
+                    receipt.total_bytes
+                )
             }
         }
     }
@@ -1159,6 +1319,8 @@ struct PendingRestore {
     staged_bytes: Option<Vec<u8>>,
     /// Pre-move staged tree snapshot for directories.
     staged_tree: Option<TreeSnapshot>,
+    /// Live occupied-target revision authorized for replacement, when any.
+    authorized_replace_revision: Option<ContentRevision>,
 }
 
 /// Pre-validated quarantine work item captured before any filesystem write.
@@ -1214,6 +1376,13 @@ fn scan_root(root: &Path, quarantine_root: &Path) -> Result<Vec<ScannedFile>, De
             }
             let path = entry.path();
             if path.starts_with(quarantine_root) {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            {
                 continue;
             }
             let metadata = fs::symlink_metadata(&path).map_err(|error| {
@@ -1519,6 +1688,8 @@ pub struct DesktopSpaceFlow {
     restored_tree_snapshots: BTreeMap<String, TreeSnapshot>,
     /// Destination path used by the last restore of each relative path.
     restored_destinations: BTreeMap<String, PathBuf>,
+    /// Journal records that belong to `config.root` only.
+    scoped_records: Vec<QuarantineJournalRecord>,
     /// Cancellation flag.
     cancelled: bool,
 }
@@ -1555,8 +1726,24 @@ impl DesktopSpaceFlow {
                 records: Vec::new(),
             }
         };
+        let current_root_key = canonical_root_key(&config.root);
+        let record_belongs = |record: &QuarantineJournalRecord| -> bool {
+            match &record.source_root {
+                None => config.allow_legacy_unscoped_journal,
+                Some(root_key) => canonical_root_key_from_str(root_key) == current_root_key,
+            }
+        };
+        let scoped_records: Vec<QuarantineJournalRecord> = journal
+            .records
+            .iter()
+            .filter(|record| record_belongs(record))
+            .cloned()
+            .collect();
         let mut restored_destinations: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
         for record in &journal.records {
+            if !record_belongs(record) {
+                continue;
+            }
             if record.undone && !record.purged {
                 if let Some(dest) = &record.restored_to {
                     restored_destinations
@@ -1572,6 +1759,7 @@ impl DesktopSpaceFlow {
             selected_directory_audits: BTreeMap::new(),
             pending_plan: None,
             journal,
+            scoped_records,
             quarantine_snapshots: BTreeMap::new(),
             quarantine_tree_snapshots: BTreeMap::new(),
             restored_snapshots: BTreeMap::new(),
@@ -2073,9 +2261,49 @@ impl DesktopSpaceFlow {
         self.cancelled
     }
 
+    /// Whether `record` belongs to the workspace root currently open.
+    fn record_belongs_to_current_root(&self, record: &QuarantineJournalRecord) -> bool {
+        match &record.source_root {
+            None => self.config.allow_legacy_unscoped_journal,
+            Some(root_key) => {
+                canonical_root_key_from_str(root_key) == canonical_root_key(&self.config.root)
+            }
+        }
+    }
+
+    /// Refresh cached records belonging to the current root.
+    fn refresh_scoped_records(&mut self) {
+        let current_root_key = canonical_root_key(&self.config.root);
+        let scoped: Vec<QuarantineJournalRecord> = self
+            .journal
+            .records
+            .iter()
+            .filter(|record| match &record.source_root {
+                None => self.config.allow_legacy_unscoped_journal,
+                Some(root_key) => canonical_root_key_from_str(root_key) == current_root_key,
+            })
+            .cloned()
+            .collect();
+        self.scoped_records = scoped;
+    }
+
     /// Quarantine journal records recorded so far.
     pub fn journal_records(&self) -> &[QuarantineJournalRecord] {
-        &self.journal.records
+        &self.scoped_records
+    }
+
+    /// Number of legacy journal records lacking `source_root` currently filtered out
+    /// because `allow_legacy_unscoped_journal` is `false`.
+    pub fn legacy_unscoped_record_count(&self) -> usize {
+        if self.config.allow_legacy_unscoped_journal {
+            0
+        } else {
+            self.journal
+                .records
+                .iter()
+                .filter(|record| record.source_root.is_none())
+                .count()
+        }
     }
 
     /// Current space-flow configuration (read-only).
@@ -2686,6 +2914,7 @@ impl DesktopSpaceFlow {
                         tree_manifest: None,
                         restored_to: None,
                         purged: false,
+                        source_root: Some(canonical_root_key(&self.config.root)),
                     });
                     item
                 }
@@ -2718,6 +2947,7 @@ impl DesktopSpaceFlow {
                         tree_manifest: Some(snapshot.entries),
                         restored_to: None,
                         purged: false,
+                        source_root: Some(canonical_root_key(&self.config.root)),
                     });
                     item
                 }
@@ -2769,7 +2999,24 @@ impl DesktopSpaceFlow {
     /// [`DesktopSpaceError::VerificationFailed`] or
     /// [`DesktopSpaceError::Io`].
     pub fn undo_last_quarantine(&mut self) -> Result<UndoReport, DesktopSpaceError> {
-        self.undo_active_records(None, None)
+        self.undo_active_records(None, None, None)
+    }
+
+    /// Undo active quarantine records for the current root, allowing overwrite
+    /// of occupied regular-file destinations only when `expected_revisions`
+    /// supplies the exact live `ContentRevision` string for each occupied path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::NothingToUndo`],
+    /// [`DesktopSpaceError::RestoreTargetOccupied`],
+    /// [`DesktopSpaceError::PathEscapesRoot`],
+    /// [`DesktopSpaceError::VerificationFailed`], or [`DesktopSpaceError::Io`].
+    pub fn undo_last_quarantine_with_authorization(
+        &mut self,
+        expected_revisions: Option<&BTreeMap<String, String>>,
+    ) -> Result<UndoReport, DesktopSpaceError> {
+        self.undo_active_records(None, None, expected_revisions)
     }
 
     /// Undo only the selected active quarantine records.
@@ -2823,7 +3070,41 @@ impl DesktopSpaceFlow {
                 .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(target.clone()))?;
             normalized_targets.insert(normalized);
         }
-        self.undo_active_records(Some(&normalized_targets), alternate_root)
+        self.undo_active_records(Some(&normalized_targets), alternate_root, None)
+    }
+
+    /// Undo selected active quarantine records for the current root, optionally
+    /// targeting `alternate_root` and allowing overwrite of occupied regular-file
+    /// destinations only when `expected_revisions` matches each occupied file's
+    /// live `ContentRevision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesktopSpaceError::NothingToUndo`],
+    /// [`DesktopSpaceError::NotCandidate`],
+    /// [`DesktopSpaceError::RestoreTargetOccupied`],
+    /// [`DesktopSpaceError::PathEscapesRoot`],
+    /// [`DesktopSpaceError::VerificationFailed`], or [`DesktopSpaceError::Io`].
+    pub fn undo_quarantine_items_with_authorization(
+        &mut self,
+        targets: &[String],
+        alternate_root: Option<&Path>,
+        expected_revisions: Option<&BTreeMap<String, String>>,
+    ) -> Result<UndoReport, DesktopSpaceError> {
+        if targets.is_empty() {
+            return Err(DesktopSpaceError::NothingToUndo);
+        }
+        let mut normalized_targets: BTreeSet<String> = BTreeSet::new();
+        for target in targets {
+            let normalized = normalize_rel_path(target)
+                .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(target.clone()))?;
+            normalized_targets.insert(normalized);
+        }
+        self.undo_active_records(
+            Some(&normalized_targets),
+            alternate_root,
+            expected_revisions,
+        )
     }
 
     /// Shared undo implementation for all active records or a target subset.
@@ -2831,13 +3112,24 @@ impl DesktopSpaceFlow {
         &mut self,
         targets: Option<&BTreeSet<String>>,
         alternate_root: Option<&Path>,
+        expected_revisions: Option<&BTreeMap<String, String>>,
     ) -> Result<UndoReport, DesktopSpaceError> {
+        let mut normalized_expected: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(expected_revisions) = expected_revisions {
+            for (key, value) in expected_revisions {
+                let normalized = normalize_rel_path(key)
+                    .ok_or_else(|| DesktopSpaceError::PathEscapesRoot(key.clone()))?;
+                normalized_expected.insert(normalized, value.trim().to_string());
+            }
+        }
         let active_indices: Vec<usize> = self
             .journal
             .records
             .iter()
             .enumerate()
-            .filter(|(_, record)| !record.undone)
+            .filter(|(_, record)| {
+                !record.undone && !record.purged && self.record_belongs_to_current_root(record)
+            })
             .map(|(index, _)| index)
             .collect();
         if active_indices.is_empty() {
@@ -2928,10 +3220,49 @@ impl DesktopSpaceFlow {
                     record.rel_path
                 )));
             }
-            if fs::symlink_metadata(&destination).is_ok() {
-                return Err(DesktopSpaceError::RestoreTargetOccupied(
-                    record.rel_path.clone(),
-                ));
+            let mut authorized_replace_revision: Option<ContentRevision> = None;
+            match fs::symlink_metadata(&destination) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(DesktopSpaceError::Io(format!(
+                        "inspect destination {}: {error}",
+                        record.rel_path
+                    )));
+                }
+                Ok(dest_meta) => {
+                    if is_symlink_or_reparse(&dest_meta)
+                        || dest_meta.is_dir()
+                        || !dest_meta.is_file()
+                        || is_cloud_placeholder_meta(&dest_meta)
+                        || staged_meta.is_dir()
+                    {
+                        return Err(DesktopSpaceError::RestoreTargetOccupied(
+                            record.rel_path.clone(),
+                        ));
+                    }
+                    let mut live_file = fs::File::open(&destination).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "open occupied destination {}: {error}",
+                            record.rel_path
+                        ))
+                    })?;
+                    let live_rev = ContentRevision::of_reader(&mut live_file).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "hash occupied destination {}: {error}",
+                            record.rel_path
+                        ))
+                    })?;
+                    match normalized_expected.get(&record.rel_path) {
+                        Some(expected_rev) if expected_rev.as_str() == live_rev.as_str() => {
+                            authorized_replace_revision = Some(live_rev);
+                        }
+                        _ => {
+                            return Err(DesktopSpaceError::RestoreTargetOccupied(
+                                record.rel_path.clone(),
+                            ));
+                        }
+                    }
+                }
             }
             let is_dir = staged_meta.is_dir();
             if !is_dir && !staged_meta.is_file() {
@@ -3004,6 +3335,7 @@ impl DesktopSpaceFlow {
                 is_dir,
                 staged_bytes,
                 staged_tree,
+                authorized_replace_revision,
             });
         }
 
@@ -3038,13 +3370,74 @@ impl DesktopSpaceFlow {
                     .staged_bytes
                     .as_ref()
                     .ok_or_else(|| DesktopSpaceError::VerificationFailed(item.rel_path.clone()))?;
-                move_file(&item.staged, &item.destination).map_err(DesktopSpaceError::Io)?;
-                let restored_bytes = fs::read(&item.destination).map_err(|error| {
-                    DesktopSpaceError::Io(format!(
-                        "read restored {}: {error}",
-                        item.destination.display()
-                    ))
-                })?;
+                let mut backup_path: Option<PathBuf> = None;
+                if let Some(expected_live_rev) = item.authorized_replace_revision.as_ref() {
+                    let dest_meta = fs::symlink_metadata(&item.destination).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "re-inspect destination {}: {error}",
+                            item.rel_path
+                        ))
+                    })?;
+                    if is_symlink_or_reparse(&dest_meta)
+                        || dest_meta.is_dir()
+                        || !dest_meta.is_file()
+                        || is_cloud_placeholder_meta(&dest_meta)
+                    {
+                        return Err(DesktopSpaceError::RestoreTargetOccupied(
+                            item.rel_path.clone(),
+                        ));
+                    }
+                    let mut live_file = fs::File::open(&item.destination).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "re-open destination {}: {error}",
+                            item.rel_path
+                        ))
+                    })?;
+                    let live_rev = ContentRevision::of_reader(&mut live_file).map_err(|error| {
+                        DesktopSpaceError::Io(format!(
+                            "re-hash destination {}: {error}",
+                            item.rel_path
+                        ))
+                    })?;
+                    if live_rev != *expected_live_rev {
+                        return Err(DesktopSpaceError::RestoreTargetOccupied(
+                            item.rel_path.clone(),
+                        ));
+                    }
+                    drop(live_file);
+                    let backup = unique_backup_path(&item.destination, self.cancelled)?;
+                    move_file(&item.destination, &backup).map_err(DesktopSpaceError::Io)?;
+                    backup_path = Some(backup);
+                }
+                if let Err(error) = move_file(&item.staged, &item.destination) {
+                    if let Some(backup) = backup_path.take() {
+                        if let Err(rollback_err) = restore_backup(&backup, &item.destination) {
+                            return Err(DesktopSpaceError::Io(format!(
+                                "{error}; rollback failed (backup preserved as {}): {rollback_err}",
+                                backup_file_label(&backup)
+                            )));
+                        }
+                    }
+                    return Err(DesktopSpaceError::Io(error));
+                }
+                let restored_bytes = match fs::read(&item.destination) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        if let Some(backup) = backup_path.take() {
+                            if let Err(rollback_err) = restore_backup(&backup, &item.destination) {
+                                return Err(DesktopSpaceError::Io(format!(
+                                    "read restored {}: {error}; rollback failed (backup preserved as {}): {rollback_err}",
+                                    item.rel_path,
+                                    backup_file_label(&backup)
+                                )));
+                            }
+                        }
+                        return Err(DesktopSpaceError::Io(format!(
+                            "read restored {}: {error}",
+                            item.rel_path
+                        )));
+                    }
+                };
                 let digest_ok =
                     ContentRevision::of_bytes(&restored_bytes) == item.original_revision;
                 let exact_ok = exact_bytes_same(&restored_bytes, staged_bytes);
@@ -3054,7 +3447,19 @@ impl DesktopSpaceFlow {
                 };
                 verified = digest_ok && exact_ok && snapshot_ok;
                 if !verified {
+                    if let Some(backup) = backup_path.take() {
+                        if let Err(rollback_err) = restore_backup(&backup, &item.destination) {
+                            return Err(DesktopSpaceError::Io(format!(
+                                "restore verification failed for {} and rollback failed (backup preserved as {}): {rollback_err}",
+                                item.rel_path,
+                                backup_file_label(&backup)
+                            )));
+                        }
+                    }
                     return Err(DesktopSpaceError::VerificationFailed(item.rel_path.clone()));
+                }
+                if let Some(backup) = backup_path.take() {
+                    let _ = fs::remove_file(&backup);
                 }
                 self.journal.records[item.record_index].undone = true;
                 self.journal.records[item.record_index].restored_to =
@@ -3117,7 +3522,12 @@ impl DesktopSpaceFlow {
             .records
             .iter()
             .rev()
-            .find(|record| record.rel_path == normalized && !record.undone && !record.purged)
+            .find(|record| {
+                record.rel_path == normalized
+                    && !record.undone
+                    && !record.purged
+                    && self.record_belongs_to_current_root(record)
+            })
             .cloned()
             .ok_or_else(|| DesktopSpaceError::NotCandidate(normalized.clone()))?;
         let items_dir = self.config.quarantine_root.join(QUARANTINE_ITEMS_DIR);
@@ -3244,7 +3654,7 @@ impl DesktopSpaceFlow {
         }
         let mut active_indices: Vec<usize> = Vec::new();
         for (index, record) in self.journal.records.iter().enumerate() {
-            if !record.undone && !record.purged {
+            if !record.undone && !record.purged && self.record_belongs_to_current_root(record) {
                 active_indices.push(index);
             }
         }
@@ -3483,7 +3893,10 @@ impl DesktopSpaceFlow {
                 .enumerate()
                 .rev()
                 .find(|(_, record)| {
-                    record.rel_path == normalized && !record.undone && !record.purged
+                    record.rel_path == normalized
+                        && !record.undone
+                        && !record.purged
+                        && self.record_belongs_to_current_root(record)
                 })
                 .map(|(index, _)| index)
                 .ok_or_else(|| {
@@ -3646,6 +4059,7 @@ impl DesktopSpaceFlow {
             ledger_path: None,
             ledger_event_id: None,
             ledger_summary: None,
+            ledger_warning: None,
         };
         #[cfg(feature = "directory")]
         {
@@ -3671,30 +4085,47 @@ impl DesktopSpaceFlow {
             let timestamp_unix_ms = u64::try_from(self.config.now_unix_seconds.max(0))
                 .unwrap_or(0)
                 .saturating_mul(1_000);
-            let mut ledger =
+            let ledger_result =
                 crate::workbench_hub::LongTermSavingsLedger::load_from_path(&ledger_file)
-                    .map_err(DesktopSpaceError::Io)?;
-            ledger
-                .record_purge_receipt(
-                    &event_id,
-                    &project_id,
-                    &rel_label,
-                    &receipt,
-                    timestamp_unix_ms,
-                )
-                .map_err(DesktopSpaceError::Io)?;
-            ledger
-                .save_to_path(&ledger_file)
-                .map_err(DesktopSpaceError::Io)?;
-            let summary = ledger.summary();
-            receipt.ledger_path = Some(ledger_file.to_string_lossy().into_owned());
-            receipt.ledger_event_id = Some(event_id);
-            receipt.ledger_summary = Some(crate::cleanup_quarantine::PurgeLedgerSummary {
-                actually_freed_bytes: summary.actually_freed_bytes,
-                purged_events: summary.purged_events,
-                total_entries: summary.total_entries,
-                last_updated_unix_ms: summary.last_updated_unix_ms,
-            });
+                    .map_err(|error| error.to_string())
+                    .and_then(|mut ledger| {
+                        ledger
+                            .record_purge_receipt(
+                                &event_id,
+                                &project_id,
+                                &rel_label,
+                                &receipt,
+                                timestamp_unix_ms,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        ledger
+                            .save_to_path(&ledger_file)
+                            .map_err(|error| error.to_string())?;
+                        Ok(ledger)
+                    });
+            match ledger_result {
+                Ok(ledger) => {
+                    let summary = ledger.summary();
+                    receipt.ledger_path = Some(ledger_file.to_string_lossy().into_owned());
+                    receipt.ledger_event_id = Some(event_id);
+                    receipt.ledger_summary = Some(crate::cleanup_quarantine::PurgeLedgerSummary {
+                        actually_freed_bytes: summary.actually_freed_bytes,
+                        purged_events: summary.purged_events,
+                        total_entries: summary.total_entries,
+                        last_updated_unix_ms: summary.last_updated_unix_ms,
+                    });
+                }
+                Err(error) => {
+                    receipt.ledger_path = None;
+                    receipt.ledger_event_id = None;
+                    receipt.ledger_summary = None;
+                    receipt.ledger_warning = Some(error.clone());
+                    return Err(DesktopSpaceError::LedgerWriteFailed {
+                        receipt: Box::new(receipt),
+                        error,
+                    });
+                }
+            }
         }
         Ok(receipt)
     }
@@ -3791,13 +4222,14 @@ impl DesktopSpaceFlow {
             caches: analysis.caches.clone(),
             duplicate_groups: analysis.duplicate_groups.clone(),
             candidates: analysis.candidates.clone(),
-            quarantine_journal: self.journal.records.clone(),
+            quarantine_journal: self.scoped_records.clone(),
             directory_audits: analysis.directory_audits.clone(),
         })
     }
 
     /// Persist the quarantine journal under the quarantine root.
-    fn flush_journal(&self) -> Result<(), DesktopSpaceError> {
+    fn flush_journal(&mut self) -> Result<(), DesktopSpaceError> {
+        self.refresh_scoped_records();
         let journal_dir = self.config.quarantine_root.join(QUARANTINE_JOURNAL_DIR);
         fs::create_dir_all(&journal_dir).map_err(|error| {
             DesktopSpaceError::Io(format!(
@@ -5953,6 +6385,7 @@ mod tests {
             tree_manifest: None,
             restored_to: None,
             purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
         });
         flow.flush_journal().expect("flush journal");
         revision
@@ -5991,6 +6424,7 @@ mod tests {
             tree_manifest: Some(snapshot.entries),
             restored_to: None,
             purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
         });
         flow.flush_journal().expect("flush journal");
     }
@@ -6004,7 +6438,7 @@ mod tests {
         let alternate = root.join("alternate");
         std::fs::create_dir_all(&alternate).expect("create alternate root");
         let report = flow
-            .undo_active_records(None, Some(alternate.as_path()))
+            .undo_active_records(None, Some(alternate.as_path()), None)
             .expect("undo to alternate root");
         assert!(report.all_verified);
         let restored = alternate.join("docs/report.txt");
@@ -6034,7 +6468,9 @@ mod tests {
             &[("a.bin", b"alpha")],
             &["empty"],
         );
-        let report = flow.undo_active_records(None, None).expect("undo dir");
+        let report = flow
+            .undo_active_records(None, None, None)
+            .expect("undo dir");
         assert!(report.all_verified);
         assert!(root.join("cache/bundle/a.bin").is_file());
         assert!(root.join("cache/bundle/empty").is_dir());
@@ -6052,7 +6488,7 @@ mod tests {
         let original = root.join("docs/report.txt");
         std::fs::create_dir_all(original.parent().expect("parent")).expect("mkdir");
         std::fs::write(&original, b"new user file").expect("write conflict");
-        let outcome = flow.undo_active_records(None, None);
+        let outcome = flow.undo_active_records(None, None, None);
         assert!(matches!(
             outcome,
             Err(DesktopSpaceError::RestoreTargetOccupied(_))
@@ -6086,7 +6522,7 @@ mod tests {
                 .join(QUARANTINE_ITEMS_DIR)
                 .join("docs/tamper.txt");
             std::fs::write(&staged, tampered).expect("tamper");
-            let outcome = flow.undo_active_records(None, None);
+            let outcome = flow.undo_active_records(None, None, None);
             assert!(matches!(
                 outcome,
                 Err(DesktopSpaceError::VerificationFailed(_))
@@ -6115,6 +6551,7 @@ mod tests {
             tree_manifest: None,
             restored_to: None,
             purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
         });
         let dir_staged = items_dir.join("legacy/dir");
         std::fs::create_dir_all(dir_staged.join("empty")).expect("mkdir dir");
@@ -6128,6 +6565,7 @@ mod tests {
             tree_manifest: None,
             restored_to: None,
             purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
         });
         flow.flush_journal().expect("flush legacy journal");
         let raw = std::fs::read_to_string(
@@ -6290,6 +6728,7 @@ mod tests {
             tree_manifest: None,
             restored_to: None,
             purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
         });
         flow.flush_journal().expect("flush journal");
         let plan = flow.prepare_purge_quarantine(None).expect("prepare purge");
@@ -6423,5 +6862,410 @@ mod tests {
         assert!(link_receipt.space_release_metrics.allocated_bytes_verified);
         assert!(surviving_external.is_file());
         std::fs::remove_dir_all(&link_root).expect("clean root");
+    }
+
+    #[cfg(feature = "directory")]
+    #[test]
+    fn p4a_o1_confirm_purge_preserves_receipt_when_ledger_write_fails() {
+        fn json_has_purged_record(value: &serde_json::Value, rel_path: &str) -> bool {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let matches_path = map.values().any(|v| v.as_str() == Some(rel_path));
+                    let purged =
+                        map.get("purged").and_then(serde_json::Value::as_bool) == Some(true);
+                    (matches_path && purged)
+                        || map.values().any(|v| json_has_purged_record(v, rel_path))
+                }
+                serde_json::Value::Array(items) => items
+                    .iter()
+                    .any(|item| json_has_purged_record(item, rel_path)),
+                _ => false,
+            }
+        }
+
+        fn file_has_purged_record(path: &std::path::Path, rel_path: &str) -> bool {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                return json_has_purged_record(&value, rel_path);
+            }
+            text.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|value| json_has_purged_record(&value, rel_path))
+            })
+        }
+
+        fn dir_has_purged_record(dir: &std::path::Path, rel_path: &str) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if dir_has_purged_record(&path, rel_path) {
+                        return true;
+                    }
+                } else if file_has_purged_record(&path, rel_path) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let root = p4a3_temp_root("purge-ledger-write-fail");
+        let mut flow = p4a3_flow(&root);
+        p4a3_seed_staged_file(
+            &mut flow,
+            "logs/fail-ledger.txt",
+            b"payload-for-ledger-failure-test",
+        );
+        let blocking_dir = root.join("ledger-is-dir");
+        std::fs::create_dir_all(&blocking_dir).expect("blocking ledger dir");
+        flow.config.savings_ledger_path = Some(blocking_dir);
+        let plan = flow
+            .prepare_purge_quarantine(None)
+            .expect("prepare purge plan");
+        let failure = match flow.confirm_purge_quarantine(&plan, &plan.confirmation_token, true) {
+            Ok(receipt) => panic!("expected ledger write failure, got {receipt:?}"),
+            Err(error) => error,
+        };
+        let (receipt, error) = match failure {
+            DesktopSpaceError::LedgerWriteFailed { receipt, error } => (receipt, error),
+            other => panic!("expected LedgerWriteFailed, got {other:?}"),
+        };
+        assert!(!error.is_empty());
+        assert_eq!(receipt.purged, vec!["logs/fail-ledger.txt".to_string()]);
+        assert_eq!(
+            receipt.total_bytes,
+            b"payload-for-ledger-failure-test".len() as u64
+        );
+        assert_eq!(
+            receipt.space_release_metrics.deleted_logical_bytes,
+            receipt.total_bytes
+        );
+        assert!(receipt.ledger_path.is_none());
+        assert!(receipt.ledger_summary.is_none());
+        assert_eq!(receipt.ledger_warning.as_deref(), Some(error.as_str()));
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("logs/fail-ledger.txt");
+        assert!(!staged.exists(), "staged file must be physically purged");
+        assert!(
+            dir_has_purged_record(&root, "logs/fail-ledger.txt")
+                || dir_has_purged_record(&flow.config.quarantine_root, "logs/fail-ledger.txt"),
+            "purge journal must record purged == true"
+        );
+        std::fs::remove_dir_all(&root).expect("clean root");
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let dir = base.join(format!(
+            "ds-desktop-organizer-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    fn stage_test_file_record(
+        flow: &mut DesktopSpaceFlow,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> ContentRevision {
+        let staged = flow
+            .config
+            .quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join(rel_path);
+        if let Some(parent) = staged.parent() {
+            std::fs::create_dir_all(parent).expect("create staged parent");
+        }
+        std::fs::write(&staged, bytes).expect("write staged");
+        let revision = ContentRevision::of_bytes(bytes);
+        flow.quarantine_snapshots
+            .insert(rel_path.to_string(), bytes.to_vec());
+        flow.journal.records.push(QuarantineJournalRecord {
+            rel_path: rel_path.to_string(),
+            quarantine_rel: rel_path.to_string(),
+            bytes: bytes.len() as u64,
+            original_revision: Some(revision.clone()),
+            undone: false,
+            tree_manifest: None,
+            restored_to: None,
+            purged: false,
+            source_root: Some(canonical_root_key(&flow.config.root)),
+        });
+        flow.flush_journal().expect("flush journal");
+        revision
+    }
+
+    #[test]
+    fn b14_quarantine_restore_requires_matching_revision_to_overwrite_occupied_target() {
+        let root = unique_test_dir("b14-root");
+        let quarantine_root = unique_test_dir("b14-quarantine");
+        std::fs::create_dir_all(root.join("cache")).expect("create cache dir");
+
+        let config = DesktopSpaceConfig::new(root.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow = DesktopSpaceFlow::open(config).expect("open flow");
+
+        let original = b"version-1-original";
+        stage_test_file_record(&mut flow, "cache/a.txt", original);
+        stage_test_file_record(&mut flow, "cache/b.txt", b"b-original");
+
+        let v2 = b"version-2-new-work";
+        std::fs::write(root.join("cache/a.txt"), v2).expect("write v2");
+        std::fs::create_dir_all(root.join("cache/b.txt")).expect("create occupied dir b");
+
+        assert!(matches!(
+            flow.undo_last_quarantine(),
+            Err(DesktopSpaceError::RestoreTargetOccupied(_))
+        ));
+        assert_eq!(
+            std::fs::read(root.join("cache/a.txt")).expect("read v2"),
+            v2
+        );
+
+        let mut wrong_map = std::collections::BTreeMap::new();
+        wrong_map.insert(
+            "cache/a.txt".to_string(),
+            ContentRevision::of_bytes(b"wrong").as_str().to_string(),
+        );
+        assert!(matches!(
+            flow.undo_last_quarantine_with_authorization(Some(&wrong_map)),
+            Err(DesktopSpaceError::RestoreTargetOccupied(_))
+        ));
+        assert_eq!(
+            std::fs::read(root.join("cache/a.txt")).expect("read v2"),
+            v2
+        );
+
+        let mut matching = std::collections::BTreeMap::new();
+        matching.insert(
+            "cache/a.txt".to_string(),
+            ContentRevision::of_bytes(v2).as_str().to_string(),
+        );
+        let report = flow
+            .undo_quarantine_items_with_authorization(
+                &["cache/a.txt".to_string()],
+                None,
+                Some(&matching),
+            )
+            .expect("authorized restore");
+        assert!(report.all_verified);
+        assert_eq!(
+            std::fs::read(root.join("cache/a.txt")).expect("read restored"),
+            original
+        );
+
+        let mut b_map = std::collections::BTreeMap::new();
+        b_map.insert(
+            "cache/b.txt".to_string(),
+            ContentRevision::of_bytes(b"anything").as_str().to_string(),
+        );
+        assert!(matches!(
+            flow.undo_quarantine_items_with_authorization(
+                &["cache/b.txt".to_string()],
+                None,
+                Some(&b_map),
+            ),
+            Err(DesktopSpaceError::RestoreTargetOccupied(_))
+        ));
+        assert!(root.join("cache/b.txt").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&quarantine_root);
+    }
+
+    #[test]
+    fn n6_quarantine_journal_is_isolated_by_canonical_root() {
+        let base = unique_test_dir("n6");
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        let quarantine_root = base.join("quarantine");
+        std::fs::create_dir_all(root_a.join("cache")).expect("create root a cache");
+        std::fs::create_dir_all(root_b.join("cache")).expect("create root b cache");
+        std::fs::create_dir_all(&quarantine_root).expect("create quarantine root");
+
+        let payload = b"root-a-payload";
+        let config_a =
+            DesktopSpaceConfig::new(root_a.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_a = DesktopSpaceFlow::open(config_a).expect("open flow a");
+        stage_test_file_record(&mut flow_a, "cache/a.txt", payload);
+        drop(flow_a);
+
+        let config_b =
+            DesktopSpaceConfig::new(root_b.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_b = DesktopSpaceFlow::open(config_b).expect("open flow b");
+        assert!(flow_b.journal_records().is_empty());
+        assert!(matches!(
+            flow_b.undo_last_quarantine(),
+            Err(DesktopSpaceError::NothingToUndo)
+        ));
+        assert!(matches!(
+            flow_b.undo_quarantine_items(&["cache/a.txt".to_string()]),
+            Err(DesktopSpaceError::NotCandidate(_))
+        ));
+        assert!(matches!(
+            flow_b.prepare_purge_quarantine(None),
+            Err(DesktopSpaceError::NothingToUndo)
+        ));
+        let purge_target = ["cache/a.txt".to_string()];
+        assert!(matches!(
+            flow_b.prepare_purge_quarantine(Some(&purge_target)),
+            Err(DesktopSpaceError::NotCandidate(_))
+        ));
+        drop(flow_b);
+
+        let config_a2 =
+            DesktopSpaceConfig::new(root_a.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_a2 = DesktopSpaceFlow::open(config_a2).expect("re-open flow a");
+        assert_eq!(flow_a2.journal_records().len(), 1);
+        let report = flow_a2.undo_last_quarantine().expect("restore root a");
+        assert!(report.all_verified);
+        assert_eq!(
+            std::fs::read(root_a.join("cache/a.txt")).expect("read restored a"),
+            payload
+        );
+        assert!(!root_b.join("cache/a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b3_legacy_unscoped_journal_record_fails_closed_by_default() {
+        let base = unique_test_dir("b3_legacy");
+        let root_a = base.join("root_a");
+        let root_b = base.join("root_b");
+        let quarantine_root = base.join("quarantine");
+        std::fs::create_dir_all(root_a.join("cache")).expect("mkdir root a cache");
+        std::fs::create_dir_all(root_b.join("cache")).expect("mkdir root b cache");
+        std::fs::create_dir_all(&quarantine_root).expect("mkdir quarantine");
+
+        let config_a =
+            DesktopSpaceConfig::new(root_a.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_a = DesktopSpaceFlow::open(config_a).expect("open flow a");
+        let _ = p4a3_seed_staged_file(&mut flow_a, "cache/legacy.txt", b"legacy");
+        let record = flow_a
+            .journal
+            .records
+            .last_mut()
+            .expect("staged journal record");
+        record.source_root = None;
+        let _ = flow_a.flush_journal();
+
+        let config_b =
+            DesktopSpaceConfig::new(root_b.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_b = DesktopSpaceFlow::open(config_b).expect("open flow b");
+        assert!(flow_b.journal_records().is_empty());
+        assert_eq!(flow_b.legacy_unscoped_record_count(), 1);
+        assert!(matches!(
+            flow_b.undo_last_quarantine_with_authorization(None),
+            Err(DesktopSpaceError::NothingToUndo)
+        ));
+        assert!(matches!(
+            flow_b.undo_quarantine_items_with_authorization(
+                &["cache/legacy.txt".to_string()],
+                None,
+                None,
+            ),
+            Err(DesktopSpaceError::NotCandidate(_))
+        ));
+        assert!(matches!(
+            flow_b.prepare_purge_quarantine(None),
+            Err(DesktopSpaceError::NothingToUndo)
+        ));
+        let selected = vec!["cache/legacy.txt".to_string()];
+        assert!(matches!(
+            flow_b.prepare_purge_quarantine(Some(selected.as_slice())),
+            Err(DesktopSpaceError::NotCandidate(_))
+        ));
+        assert!(!root_b.join("cache/legacy.txt").exists());
+        assert!(!root_a.join("cache/legacy.txt").exists());
+        let staged = quarantine_root
+            .join(QUARANTINE_ITEMS_DIR)
+            .join("cache")
+            .join("legacy.txt");
+        assert_eq!(std::fs::read(&staged).expect("read staged"), b"legacy");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m5_legacy_unscoped_journal_opt_in_allows_visibility_and_restore() {
+        let base = unique_test_dir("m5_legacy_opt_in");
+        let root_a = base.join("root_a");
+        let root_b = base.join("root_b");
+        let quarantine_root = base.join("quarantine");
+        std::fs::create_dir_all(&root_a).expect("mkdir root a");
+        std::fs::create_dir_all(&root_b).expect("mkdir root b");
+
+        let config_a =
+            DesktopSpaceConfig::new(root_a.clone(), quarantine_root.clone(), 1_700_000_000);
+        let mut flow_a = DesktopSpaceFlow::open(config_a).expect("open flow a");
+        let _ = p4a3_seed_staged_file(&mut flow_a, "cache/legacy.txt", b"legacy-opt-in");
+        let record = flow_a
+            .journal
+            .records
+            .last_mut()
+            .expect("staged journal record");
+        record.source_root = None;
+        let _ = flow_a.flush_journal();
+
+        let config_b =
+            DesktopSpaceConfig::new(root_b.clone(), quarantine_root.clone(), 1_700_000_000);
+        let flow_b = DesktopSpaceFlow::open(config_b).expect("open flow b");
+        assert!(flow_b.journal_records().is_empty());
+        assert_eq!(flow_b.legacy_unscoped_record_count(), 1);
+        drop(flow_b);
+
+        let mut config_opt_in =
+            DesktopSpaceConfig::new(root_b.clone(), quarantine_root.clone(), 1_700_000_000);
+        config_opt_in.allow_legacy_unscoped_journal = true;
+        let mut flow_opt_in = DesktopSpaceFlow::open(config_opt_in).expect("open opt-in flow");
+        assert_eq!(flow_opt_in.journal_records().len(), 1);
+        assert_eq!(flow_opt_in.legacy_unscoped_record_count(), 0);
+        let report = flow_opt_in
+            .undo_last_quarantine()
+            .expect("undo legacy record");
+        assert!(report.all_verified);
+        assert_eq!(
+            std::fs::read(root_b.join("cache/legacy.txt")).expect("read restored"),
+            b"legacy-opt-in"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reg2_unique_backup_path_fails_fast_on_overlong_filename_and_preserves_original() {
+        let base = unique_test_dir("reg2_overlong");
+        let dir = base.join("dir");
+        std::fs::create_dir_all(&dir).expect("mkdir dir");
+        let overlong_name = "a".repeat(255);
+        let overlong_path = dir.join(&overlong_name);
+        assert!(matches!(
+            unique_backup_path(&overlong_path, false),
+            Err(DesktopSpaceError::Io(_))
+        ));
+        assert!(matches!(
+            unique_backup_path(&dir.join("ok.txt"), true),
+            Err(DesktopSpaceError::Cancelled)
+        ));
+        let keep_path = dir.join("keep.txt");
+        std::fs::write(&keep_path, b"original-bytes").expect("write keep");
+        assert_eq!(
+            std::fs::read(&keep_path).expect("read keep"),
+            b"original-bytes"
+        );
+        assert!(unique_backup_path(&keep_path, false).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

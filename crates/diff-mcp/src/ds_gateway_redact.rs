@@ -43,6 +43,7 @@ const SCAN_SKIP_DIRS: [&str; 10] = [
     "__pycache__",
 ];
 static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_rich_doc_path(path: &Path) -> bool {
     path.extension()
@@ -790,14 +791,27 @@ impl DsGatewayState {
                         if self.contains_registered_secret(&key) {
                             return Err(rpc_err(-32603, "Raw secret leak blocked by @ds gateway"));
                         }
+                        if !is_valid_opaque_integrity_value("receipt_id", &key) {
+                            self.scrub_output_string(&mut key)?;
+                        }
                     } else {
                         self.scrub_output_string(&mut key)?;
                     }
-                    if is_opaque_integrity_field(&key) && entry.is_string() {
-                        if self.contains_registered_secret(entry.as_str().unwrap_or_default()) {
-                            return Err(rpc_err(-32603, "Raw secret leak blocked by @ds gateway"));
+                    let mut opaque_checked = false;
+                    if is_opaque_integrity_field(&key) {
+                        if let Some(text) = entry.as_str() {
+                            if self.contains_registered_secret(text) {
+                                return Err(rpc_err(
+                                    -32603,
+                                    "Raw secret leak blocked by @ds gateway",
+                                ));
+                            }
+                            if is_valid_opaque_integrity_value(&key, text) {
+                                opaque_checked = true;
+                            }
                         }
-                    } else {
+                    }
+                    if !opaque_checked {
                         self.ensure_zero_raw_leak_value_at(&mut entry, Some(&key))?;
                     }
                     if rebuilt.insert(key, entry).is_some() {
@@ -863,8 +877,22 @@ impl DsGatewayState {
     }
     /// Allocate the next durable receipt identifier (`ds_rcpt_000001`, ...).
     pub fn next_receipt_id(&mut self) -> String {
-        self.next_receipt_seq += 1;
-        format!("ds_rcpt_{:06}", self.next_receipt_seq)
+        let mut observed = GLOBAL_RECEIPT_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = observed.max(self.next_receipt_seq).saturating_add(1);
+            match GLOBAL_RECEIPT_SEQ.compare_exchange_weak(
+                observed,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.next_receipt_seq = next;
+                    return format!("ds_rcpt_{next:06}");
+                }
+                Err(current) => observed = current,
+            }
+        }
     }
 }
 /// Whether `token` is a syntactically valid `<<DS:[A-Z0-9_]+>>` session anchor.
@@ -881,7 +909,49 @@ pub(crate) fn is_ds_anchor_token(token: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 fn is_opaque_integrity_field(key: &str) -> bool {
-    key.ends_with("_digest") || key == "history_snapshot_id" || key == "receipt_id"
+    key.ends_with("_digest")
+        || key == "history_snapshot_id"
+        || key == "receipt_id"
+        || key == "approval_id"
+}
+
+fn is_valid_opaque_integrity_value(key: &str, value: &str) -> bool {
+    if key.ends_with("_digest") {
+        return is_cryptographic_digest_literal(value);
+    }
+    if key == "receipt_id" {
+        return value.strip_prefix("ds_rcpt_").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        });
+    }
+    if key == "approval_id" {
+        return value.strip_prefix("ds_appr_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        });
+    }
+    if key == "history_snapshot_id" {
+        if let Some(rest) = value.strip_prefix("anchor-") {
+            return has_two_ascii_segments(rest, b'-', |b| b.is_ascii_digit());
+        }
+        if let Some(rest) = value.strip_prefix("ds_gw_") {
+            return has_two_ascii_segments(rest, b'_', |b| b.is_ascii_hexdigit());
+        }
+        return false;
+    }
+    false
+}
+
+fn has_two_ascii_segments(rest: &str, separator: u8, predicate: fn(u8) -> bool) -> bool {
+    let Some((left, right)) = rest.split_once(separator as char) else {
+        return false;
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && left.bytes().all(predicate)
+        && right.bytes().all(predicate)
 }
 fn scan_anchor_sequence(
     text: &str,
@@ -1263,7 +1333,11 @@ fn ctx_candidate(
         kind,
     }
 }
-/// Clamp requested `context_pack` byte and fragment budgets to `max_response_bytes`.
+/// Maximum number of context-pack fragments returned in one response.
+const OPEN_CORE_MAX_FRAGMENTS: usize = 64;
+
+/// Clamp requested `context_pack` byte and fragment budgets to
+/// `max_response_bytes` and `OPEN_CORE_MAX_FRAGMENTS`.
 pub(crate) fn clamp_context_pack_budget(
     max_response_bytes: usize,
     requested_bytes: Option<usize>,
@@ -1272,7 +1346,9 @@ pub(crate) fn clamp_context_pack_budget(
     let max_bytes = requested_bytes
         .unwrap_or(max_response_bytes)
         .min(max_response_bytes);
-    let max_fragments = requested_fragments.unwrap_or(usize::MAX);
+    let max_fragments = requested_fragments
+        .unwrap_or(OPEN_CORE_MAX_FRAGMENTS)
+        .min(OPEN_CORE_MAX_FRAGMENTS);
     (max_bytes, max_fragments)
 }
 /// Handle the `@ds` redacted context tool: read bounded files under `canon_root`, redact before building impact objects/candidates, verify impact with re-read, build a context pack, and verify zero raw leaks on the wire payload.
@@ -1932,7 +2008,7 @@ mod tests {
     #[test]
     fn opaque_integrity_field_with_registered_secret_fails_closed() {
         let mut state = DsGatewayState::default();
-        let secret = "sk_live_registered_secret_123456";
+        let secret = concat!("sk_live_", "registered_secret_123456");
         let anchor = state.register_anchor(AnchorKind::Secret, secret);
         for key in ["plan_digest", "history_snapshot_id", "receipt_id"] {
             let mut value = json!({ key: format!("blake3:prefix_{secret}_suffix") });
@@ -1943,6 +2019,60 @@ mod tests {
             assert_eq!(error.1, "Raw secret leak blocked by @ds gateway");
             assert!(!value.to_string().contains(anchor.as_str()));
         }
+    }
+
+    #[test]
+    fn luhn_like_timestamp_approval_id_passes_unchanged() {
+        let mut state = DsGatewayState::default();
+        let original = json!({
+            "approval_id": "ds_appr_write_1798533519125",
+            "nested": {
+                "approval_id": "ds_appr_write_1798533519125_1"
+            },
+            "receipts": {
+                "ds_rcpt_1798533519125": {
+                    "approval_id": "ds_appr_write_1798533519125_1"
+                }
+            }
+        });
+        let mut value = original.clone();
+        state
+            .ensure_zero_raw_leak_value(&mut value)
+            .expect("timestamp-shaped approval ids must pass unchanged");
+        assert_eq!(value, original);
+        assert!(state.secret_to_anchor.is_empty());
+        assert!(state.anchor_to_secret.is_empty());
+    }
+
+    #[test]
+    fn invalid_opaque_integrity_shapes_fall_back_to_scrubbing() {
+        let card = concat!("4111", "1111", "1111", "1111");
+        for field in ["plan_digest", "approval_id", "receipt_id"] {
+            let mut state = DsGatewayState::default();
+            let mut value = json!({});
+            value[field] = json!(match field {
+                "plan_digest" => format!("blake3:{card}"),
+                "approval_id" => format!("spoofed-{card}"),
+                "receipt_id" => format!("ds_rcpt_bad_{card}"),
+                _ => unreachable!(),
+            });
+            state
+                .ensure_zero_raw_leak_value(&mut value)
+                .expect("invalid opaque shapes carrying leak-like values must be scrubbed");
+            let text = value[field].as_str().expect("string field");
+            assert!(!text.contains(card), "{field}: {text}");
+            assert!(text.contains("<<DS:SECRET_"), "{field}: {text}");
+            assert!(state.secret_to_anchor.contains_key(card));
+        }
+    }
+
+    #[test]
+    fn context_pack_fragment_budget_is_capped() {
+        let (_, max_fragments) = clamp_context_pack_budget(1024, None, None);
+        assert_eq!(max_fragments, OPEN_CORE_MAX_FRAGMENTS);
+        let (_, max_fragments) = clamp_context_pack_budget(1024, None, Some(1000));
+        assert_eq!(max_fragments, OPEN_CORE_MAX_FRAGMENTS);
+        assert_eq!(OPEN_CORE_MAX_FRAGMENTS, 64);
     }
 
     #[test]

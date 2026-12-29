@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use diff_mcp::stdio_tools::{
     StdioToolServer, ToolProfile, HIGH_LEVERAGE_5_TOOL_NAMES, HIGH_LEVERAGE_TOOL_NAMES,
-    MCP_PROTOCOL_VERSION, STDIO_TOOL_NAMES,
+    MCP_PROTOCOL_VERSION, P8A_WRITE_TOOL_NAMES, STDIO_TOOL_NAMES,
 };
 use serde_json::{json, Value};
 
@@ -149,7 +149,10 @@ fn profiles_advertise_storage_and_cleanup_and_keep_legacy_backward_compatible() 
             }
             ToolProfile::HighLeverage5 => {
                 assert_eq!(names, HIGH_LEVERAGE_5_TOOL_NAMES);
-                assert_eq!(names.len(), 7);
+                assert_eq!(names.len(), HIGH_LEVERAGE_5_TOOL_NAMES.len());
+                assert_eq!(names.len(), 10);
+                assert!(!names.contains(&"diffspan_quarantine"));
+                assert!(!names.contains(&"diffspan_restore"));
             }
             ToolProfile::FullCompatible14 => {
                 for required in STDIO_TOOL_NAMES {
@@ -161,10 +164,17 @@ fn profiles_advertise_storage_and_cleanup_and_keep_legacy_backward_compatible() 
                 for required in ["diffspan_canvas_render", "diffspan_canvas_read_annotations"] {
                     assert!(names.contains(&required), "full missing {required}");
                 }
+                for required in P8A_WRITE_TOOL_NAMES {
+                    assert!(names.contains(&required), "full missing {required}");
+                }
                 assert_eq!(
                     names.len(),
-                    STDIO_TOOL_NAMES.len() + HIGH_LEVERAGE_TOOL_NAMES.len() + 2
+                    STDIO_TOOL_NAMES.len()
+                        + HIGH_LEVERAGE_TOOL_NAMES.len()
+                        + 2
+                        + P8A_WRITE_TOOL_NAMES.len()
                 );
+                assert_eq!(names.len(), 23);
             }
             ToolProfile::DsGateway => {
                 for required in HIGH_LEVERAGE_TOOL_NAMES {
@@ -179,6 +189,14 @@ fn profiles_advertise_storage_and_cleanup_and_keep_legacy_backward_compatible() 
                 ] {
                     assert!(names.contains(&required), "ds-gateway missing {required}");
                 }
+                for required in P8A_WRITE_TOOL_NAMES {
+                    assert!(names.contains(&required), "ds-gateway missing {required}");
+                }
+                assert_eq!(
+                    names.len(),
+                    HIGH_LEVERAGE_TOOL_NAMES.len() + 3 + 2 + P8A_WRITE_TOOL_NAMES.len()
+                );
+                assert_eq!(names.len(), 15);
                 assert!(!names.contains(&"compare_files"));
             }
         }
@@ -290,6 +308,85 @@ fn storage_and_cleanup_are_read_only_enforce_root_boundary_and_refuse_destructiv
             serde_json::from_str(&tool_text(&cleanup_json)).expect("cleanup json");
         assert_eq!(cleanup_json_payload["mode"], json!("preview"));
         assert_eq!(cleanup_json_payload["read_only"], json!(true));
+
+        // Redaction is forced on even when callers explicitly request false.
+        let root_text = root.to_string_lossy().into_owned();
+        let temp_text = std::env::temp_dir().to_string_lossy().into_owned();
+        let temp_name = temp
+            .path()
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or_default()
+            .to_owned();
+
+        for tool in ["diffspan_storage", "diffspan_cleanup"] {
+            for args in [
+                json!({"redact_paths": false, "format": "json"}),
+                json!({"redact_paths": false}),
+            ] {
+                let wants_json = args.get("format").and_then(Value::as_str) == Some("json");
+                let reply = call_tool(&mut server, 6, tool, args);
+                assert!(reply.get("error").is_none(), "{reply}");
+                let payload: Value = if wants_json {
+                    serde_json::from_str(&tool_text(&reply)).expect("redaction json")
+                } else {
+                    reply["result"]["structuredContent"].clone()
+                };
+                assert_eq!(payload["redact_paths"], json!(true), "{reply}");
+                assert_eq!(payload["redact_paths_enforced"], json!(true), "{reply}");
+                let serialized = reply.to_string();
+                for forbidden in [root_text.as_str(), r"\\?\", "//?/"] {
+                    assert!(
+                        !serialized.contains(forbidden),
+                        "reply leaked `{forbidden}`: {serialized}"
+                    );
+                }
+                if !temp_text.is_empty() && temp_text != "/" {
+                    assert!(
+                        !serialized.contains(temp_text.as_str()),
+                        "reply leaked temp dir `{temp_text}`: {serialized}"
+                    );
+                }
+                if !temp_name.is_empty() {
+                    assert!(
+                        !serialized.contains(temp_name.as_str()),
+                        "reply leaked temp dir name `{temp_name}`: {serialized}"
+                    );
+                }
+            }
+        }
+
+        // Non-directory paths must be rejected without leaking the root path.
+        let non_directory = call_tool(
+            &mut server,
+            40,
+            "diffspan_storage",
+            json!({"path": "docs/readme.md", "redact_paths": false}),
+        );
+        assert_eq!(
+            non_directory["error"]["code"],
+            json!(-32602),
+            "{non_directory}"
+        );
+        let non_directory_serialized = non_directory.to_string();
+        for forbidden in [root_text.as_str(), r"\\?\", "//?/"] {
+            assert!(
+                !non_directory_serialized.contains(forbidden),
+                "non-directory error leaked `{forbidden}`: {non_directory_serialized}"
+            );
+        }
+        if !temp_text.is_empty() && temp_text != "/" {
+            assert!(
+                !non_directory_serialized.contains(temp_text.as_str()),
+                "non-directory error leaked temp dir `{temp_text}`: {non_directory_serialized}"
+            );
+        }
+        if !temp_name.is_empty() {
+            assert!(
+                !non_directory_serialized.contains(temp_name.as_str()),
+                "non-directory error leaked temp dir name `{temp_name}`: {non_directory_serialized}"
+            );
+        }
     }
     #[cfg(not(feature = "directory"))]
     {
@@ -308,6 +405,45 @@ fn storage_and_cleanup_are_read_only_enforce_root_boundary_and_refuse_destructiv
             .as_str()
             .unwrap_or("")
             .contains("directory"));
+
+        // Forced redaction must not leak root paths even when the directory
+        // feature is unavailable and the call fails.
+        let root_text = root.to_string_lossy().into_owned();
+        let temp_text = std::env::temp_dir().to_string_lossy().into_owned();
+        let temp_name = temp
+            .path()
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        for tool in ["diffspan_storage", "diffspan_cleanup"] {
+            for args in [
+                json!({"redact_paths": false, "format": "json"}),
+                json!({"redact_paths": false}),
+            ] {
+                let reply = call_tool(&mut server, 30, tool, args);
+                assert_eq!(reply["error"]["code"], json!(-32603), "{reply}");
+                let serialized = reply.to_string();
+                for forbidden in [root_text.as_str(), r"\\?\", "//?/"] {
+                    assert!(
+                        !serialized.contains(forbidden),
+                        "error leaked `{forbidden}`: {serialized}"
+                    );
+                }
+                if !temp_text.is_empty() && temp_text != "/" {
+                    assert!(
+                        !serialized.contains(temp_text.as_str()),
+                        "error leaked temp dir `{temp_text}`: {serialized}"
+                    );
+                }
+                if !temp_name.is_empty() {
+                    assert!(
+                        !serialized.contains(temp_name.as_str()),
+                        "error leaked temp dir name `{temp_name}`: {serialized}"
+                    );
+                }
+            }
+        }
     }
 
     // Non-preview/destructive cleanup modes are refused before any scan or write.

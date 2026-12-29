@@ -15,7 +15,9 @@ Read-only storage scan and cleanup preview (default PATH: .).
 OPTIONS:
   --residuals        include read-only app residual preview
   --agent-dirs       include recognized agent directory findings
+  --no-agent-dirs    exclude recognized agent directory findings
   --worktrees        include linked Git worktree safety findings
+  --no-worktrees     exclude linked Git worktree safety findings
   --redact-paths     redact host paths in the report
   --json             emit one JSON object on stdout
   --help, -h         show this help";
@@ -29,7 +31,9 @@ OPTIONS:
   --preview          required: explicitly request the read-only preview
   --residuals        include read-only app residual preview
   --agent-dirs       include recognized agent directory findings
+  --no-agent-dirs    exclude recognized agent directory findings
   --worktrees        include linked Git worktree safety findings
+  --no-worktrees     exclude linked Git worktree safety findings
   --redact-paths     redact host paths in the report
   --json             emit one JSON object on stdout
   --help, -h         show this help";
@@ -163,6 +167,10 @@ mod imp {
             worktrees: true,
             ..ParsedArgs::default()
         };
+        let mut saw_agent_dirs = false;
+        let mut saw_no_agent_dirs = false;
+        let mut saw_worktrees = false;
+        let mut saw_no_worktrees = false;
         let mut index = 0;
         while index < args.len() {
             let arg = args[index].as_str();
@@ -171,8 +179,22 @@ mod imp {
                     parsed.help = true;
                 }
                 "--residuals" => parsed.residuals = true,
-                "--agent-dirs" => parsed.agent_dirs = true,
-                "--worktrees" => parsed.worktrees = true,
+                "--agent-dirs" => {
+                    saw_agent_dirs = true;
+                    parsed.agent_dirs = true;
+                }
+                "--no-agent-dirs" => {
+                    saw_no_agent_dirs = true;
+                    parsed.agent_dirs = false;
+                }
+                "--worktrees" => {
+                    saw_worktrees = true;
+                    parsed.worktrees = true;
+                }
+                "--no-worktrees" => {
+                    saw_no_worktrees = true;
+                    parsed.worktrees = false;
+                }
                 "--redact-paths" => parsed.redact_paths = true,
                 "--json" => parsed.json = true,
                 "--preview" if is_clean => parsed.preview = true,
@@ -193,6 +215,12 @@ mod imp {
                 }
             }
             index += 1;
+        }
+        if saw_agent_dirs && saw_no_agent_dirs {
+            return Err("cannot combine `--agent-dirs` and `--no-agent-dirs`".to_string());
+        }
+        if saw_worktrees && saw_no_worktrees {
+            return Err("cannot combine `--worktrees` and `--no-worktrees`".to_string());
         }
         Ok(parsed)
     }

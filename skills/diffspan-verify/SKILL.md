@@ -55,10 +55,11 @@ optional `budget_bytes`. It returns `path:line` excerpts and explicitly
 reports `verified_missed_edits` and partial coverage rather than inventing
 missed-edit claims.
 
-CLI fallback: there is no standalone quick subcommand for this search in this
-build; use the `diffspan mcp` tool (`diffspan_investigate` with
-`format: "json"`) or `diff-cli compare --pretty` for the underlying evidence.
-Prefer the MCP tool whenever available.
+CLI fallback: use the formal CLI
+`diffspan search "<query>" --state-dir "$HOME/.diffspan" --json` for indexed
+workspaces, or the `diffspan mcp` tool (`diffspan_investigate` with
+`format: "json"`) for the underlying evidence. Prefer the MCP tool whenever
+available.
 
 ### 3. Multi-draft uniqueness / safe removal — `diffspan_drafts`
 
@@ -68,7 +69,23 @@ unique content locations, and blocked removals. A blocked removal means
 deleting that draft would lose unique content, ordering, multiplicity, or
 unconfirmed rewrite slots.
 
-CLI fallback: use the `diffspan mcp` tool (`diffspan_drafts` with
-`format: "json"`) or `diff-cli compare --pretty` with the draft evidence
-payload. Do not delete a draft flagged `blocked_from_removal` or
-`unique_content_loss: true`.
+CLI fallback: use the formal CLI
+`diffspan drafts draft_v1.md draft_v2.md --root . --json` (or the `diffspan mcp`
+tool `diffspan_drafts` with `format: "json"`). Do not delete a draft flagged
+`blocked_from_removal` or `unique_content_loss: true`.
+
+### 4. Exact duplicates — `diffspan_dup`
+
+Call before treating files as exact duplicates or reclaiming disk space. The
+scan is read-only and bounded, distinguishes hardlink aliases from reclaimable
+copies, and excludes `.git/` and credential material.
+
+CLI fallback: use the formal CLI `diffspan dup . --json`.
+
+### 5. Pre-share leak & hidden-content check — `diffspan_outbound_check`
+
+Call before sharing, uploading, or sending files outside the workspace. It
+reports leaked secrets and hidden content, never returns raw secret plaintext,
+and honestly reports partial coverage when a format or build limits scanning.
+
+CLI fallback: use the formal CLI `diffspan outbound scan <path...> --json`.

@@ -13,7 +13,7 @@ use crate::leak_detectors::{
 };
 
 type Span = (usize, usize);
-const TOKEN_PREFIXES: &str = "sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|AIza|AKIA|xoxb-|xoxp-";
+const TOKEN_PREFIXES: &str = "sk_live_|sk_test_|sk-proj-|ghp_|gho_|ghu_|ghs_|AIza|AKIA|xoxb-|xoxp-";
 const ENV_SECRET_MARKERS: &str = "API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|ACCESS_KEY";
 const REDACT_CORE_CREDENTIAL_RULE: &str = "leak.redact_core.credential";
 const REDACT_CORE_GENERIC_SECRET_RULE: &str = "leak.redact_core.generic_secret";
@@ -753,5 +753,39 @@ mod tests {
         assert!(direct
             .iter()
             .all(|hit| !hit.matched.contains("<DS>") && !hit.matched.contains("[REDACTED]")));
+    }
+
+    #[test]
+    fn detects_and_masks_openai_project_secret_prefix() {
+        let synthetic = format!("{}-{}-{}", "sk", "proj", "TestCanary0123456789");
+        let text = format!("token = {synthetic}\n");
+        let mut raw = Vec::new();
+        let findings = scan_text_for_leaks("outbound/openai.txt", &text, &mut raw);
+        assert!(
+            findings
+                .iter()
+                .any(|hit| hit.category == LeakCategory::ApiSecretOrToken),
+            "expected an ApiSecretOrToken finding for the synthetic project token"
+        );
+        assert!(
+            raw.iter().any(|token| token.contains(synthetic.as_str())),
+            "raw sink should retain the original matched token: {raw:?}"
+        );
+        assert!(
+            !format!("{findings:?}").contains(synthetic.as_str()),
+            "debug formatting must not leak the raw token"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|hit| !hit.masked_excerpt.contains(synthetic.as_str())),
+            "masked excerpts must not leak the raw token"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|hit| hit.masked_excerpt.contains("***")),
+            "masked excerpt should include masking markers"
+        );
     }
 }

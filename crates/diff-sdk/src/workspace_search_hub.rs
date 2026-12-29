@@ -298,6 +298,34 @@ fn strip_verbatim_prefix_text(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+/// Strips Windows extended-length (`\\?\` / `//?/`) prefixes from a path for
+/// registry persistence and display.
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let rest = if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        rest
+    } else {
+        return path.to_path_buf();
+    };
+    let unc_backslash = rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"));
+    let unc_slash = rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"));
+    if unc_backslash || unc_slash {
+        let tail = &rest[4..];
+        return if cfg!(windows) {
+            PathBuf::from(format!("\\\\{}", tail.replace('/', "\\")))
+        } else {
+            PathBuf::from(format!("//{}", tail.replace('\\', "/")))
+        };
+    }
+    PathBuf::from(rest)
+}
+
 /// Removes trailing `/` characters while preserving root paths.
 fn trim_trailing_slashes(mut value: String) -> String {
     while value.len() > 1 && value.ends_with('/') {
@@ -510,6 +538,9 @@ pub struct ProjectRemovalReceipt {
     pub alerts_cleaned: bool,
     /// Number of other projects preserved.
     pub preserved_other_projects: usize,
+    /// Whether a lingering tombstone entry was cleared from `pending_removals.json`.
+    #[serde(default)]
+    pub pending_removal_cleared: bool,
 }
 
 /// Manages workspace project registration, indexing, and synchronization guards.
@@ -616,10 +647,122 @@ impl WorkspaceSearchHub {
             }
         }
 
+        let mut pending = load_pending_removals(&self.state_dir).map_err(|err| {
+            redact_workspace_error(
+                &err,
+                Some(&self.state_dir),
+                &[root, canonical_root.as_path()],
+            )
+        })?;
+        let canonical_key = diff_local::normalize_platform_path_key(&canonical_root);
+        let stale_keys: Vec<String> = pending
+            .iter()
+            .filter(|(pending_id, pending_root_str)| {
+                pending_id.as_str() == project_id
+                    || root_key(Path::new(pending_root_str.as_str())).as_str()
+                        == new_root_key.as_str()
+                    || diff_local::normalize_platform_path_key(Path::new(pending_root_str.as_str()))
+                        .as_str()
+                        == canonical_key.as_str()
+            })
+            .map(|(pending_id, _)| pending_id.clone())
+            .collect();
+        if !stale_keys.is_empty() {
+            let mut active_root_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for other in &registry.projects {
+                active_root_keys.insert(root_key(&other.root_path));
+                active_root_keys.insert(diff_local::normalize_platform_path_key(&other.root_path));
+            }
+            let mut protected_db_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for other in &registry.projects {
+                for db_path in fts5_candidate_db_paths_for_root(&self.state_dir, &other.root_path) {
+                    protected_db_keys.insert(diff_local::normalize_platform_path_key(&db_path));
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        let mut sidecar = db_path.as_os_str().to_os_string();
+                        sidecar.push(suffix);
+                        let sidecar_path = PathBuf::from(sidecar);
+                        protected_db_keys
+                            .insert(diff_local::normalize_platform_path_key(&sidecar_path));
+                    }
+                }
+            }
+            let mut stale_roots: Vec<PathBuf> = vec![canonical_root.clone()];
+            for key in &stale_keys {
+                if let Some(pending_root_str) = pending.get(key) {
+                    stale_roots.push(PathBuf::from(pending_root_str));
+                }
+            }
+            for stale_root in &stale_roots {
+                if active_root_keys.contains(root_key(stale_root).as_str())
+                    || active_root_keys
+                        .contains(diff_local::normalize_platform_path_key(stale_root).as_str())
+                {
+                    // The root still belongs to an active project: clear only the
+                    // tombstone entry and never touch its database or sidecars.
+                    continue;
+                }
+                for db_path in fts5_candidate_db_paths_for_root(&self.state_dir, stale_root) {
+                    let mut candidates = vec![db_path.clone()];
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        let mut os = db_path.as_os_str().to_os_string();
+                        os.push(suffix);
+                        candidates.push(PathBuf::from(os));
+                    }
+                    for candidate in candidates {
+                        if protected_db_keys
+                            .contains(&diff_local::normalize_platform_path_key(&candidate))
+                        {
+                            continue;
+                        }
+                        let meta = match std::fs::symlink_metadata(&candidate) {
+                            Ok(meta) => meta,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(err) => {
+                                return Err(redact_workspace_error(
+                                    &format!(
+                                        "failed to inspect stale FTS5 file {}: {err}",
+                                        candidate.display()
+                                    ),
+                                    Some(&self.state_dir),
+                                    &[root, canonical_root.as_path()],
+                                ));
+                            }
+                        };
+                        if meta.file_type().is_symlink() || meta.is_dir() {
+                            continue;
+                        }
+                        std::fs::remove_file(&candidate).map_err(|err| {
+                            redact_workspace_error(
+                                &format!(
+                                    "failed to clear stale FTS5 file {}: {err}",
+                                    candidate.display()
+                                ),
+                                Some(&self.state_dir),
+                                &[root, canonical_root.as_path()],
+                            )
+                        })?;
+                    }
+                }
+            }
+            for key in &stale_keys {
+                pending.remove(key);
+            }
+            save_pending_removals_atomic(&self.state_dir, &pending).map_err(|err| {
+                redact_workspace_error(
+                    &err,
+                    Some(&self.state_dir),
+                    &[root, canonical_root.as_path()],
+                )
+            })?;
+        }
+
+        let clean_root = strip_verbatim_path(&canonical_root);
         let record = RegisteredProject {
             id: project_id.to_string(),
             name: name.to_string(),
-            root_path: canonical_root.clone(),
+            root_path: clean_root,
             volume_hint: None,
             paused: false,
             mount_state: MountState::Online,
@@ -1287,6 +1430,7 @@ impl WorkspaceSearchHub {
         let pending_refs: Vec<&Path> = pending_roots.iter().map(|p| p.as_path()).collect();
         let mut registry = WorkspaceRegistry::load_or_default(&registry_path)
             .map_err(|err| redact_workspace_error(&err, Some(&self.state_dir), &pending_refs))?;
+        let had_pending_tombstone = pending.contains_key(project_id);
         let removed_root: Option<PathBuf> = registry
             .project(project_id)
             .map(|p| p.root_path.clone())
@@ -1466,10 +1610,12 @@ impl WorkspaceSearchHub {
             .remove_project(project_id)
             .map_err(|err| redact_workspace_error(&err, Some(&self.state_dir), &root_refs))?
             > 0;
-        if pending.remove(project_id).is_some() {
+        let removed_pending_entry = pending.remove(project_id).is_some();
+        if removed_pending_entry {
             save_pending_removals_atomic(&self.state_dir, &pending)
                 .map_err(|err| redact_workspace_error(&err, Some(&self.state_dir), &root_refs))?;
         }
+        let pending_removal_cleared = had_pending_tombstone && removed_pending_entry;
 
         Ok(ProjectRemovalReceipt {
             project_id: project_id.to_string(),
@@ -1479,6 +1625,7 @@ impl WorkspaceSearchHub {
             change_index_cleaned,
             alerts_cleaned,
             preserved_other_projects,
+            pending_removal_cleared,
         })
     }
 }
@@ -2531,5 +2678,241 @@ mod tests {
             .unwrap();
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].rel_path, "safe.txt");
+    }
+
+    #[test]
+    fn r15_register_project_clears_lingering_tombstone_and_allows_search() {
+        let temp = TempRoot::new("r15_register");
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let root_p = temp.path().join("project_r15");
+        std::fs::create_dir_all(&root_p).unwrap();
+
+        let mut pending = std::collections::BTreeMap::new();
+        pending.insert("P_RE".to_string(), root_p.to_string_lossy().to_string());
+        super::save_pending_removals_atomic(&state_dir, &pending).unwrap();
+
+        let db_path = super::fts5_candidate_db_paths_for_root(&state_dir, &root_p)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| state_dir.join("fts5").join("orphan.sqlite"));
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&db_path, b"stale-db").unwrap();
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&wal_path, b"stale-wal").unwrap();
+
+        let mut hub = super::WorkspaceSearchHub::open(&state_dir).unwrap();
+        hub.register_project("P_RE", "P_RE", &root_p).unwrap();
+        let remaining = super::load_pending_removals(&state_dir).unwrap();
+        assert!(!remaining.contains_key("P_RE"));
+        assert!(!wal_path.exists());
+
+        std::fs::write(root_p.join("fresh.txt"), "FreshReRegisteredToken999").unwrap();
+        hub.sync_project("P_RE", FtsSyncMode::IncrementalStamp)
+            .unwrap();
+        let res = hub
+            .search_authorized("FreshReRegisteredToken999", Some("P_RE"), false, false, 10)
+            .unwrap();
+        assert_eq!(res.authorized_project_count, 1);
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].rel_path, "fresh.txt");
+    }
+
+    #[test]
+    fn r5_remove_project_distinguishes_tombstone_cleanup_from_noop() {
+        let temp = TempRoot::new("r5_remove_tombstone");
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let root_p = temp.path().join("project_r5");
+        std::fs::create_dir_all(&root_p).unwrap();
+        let mut hub = super::WorkspaceSearchHub::open(&state_dir).unwrap();
+
+        let unknown = hub.remove_project_cascade("unknown_r5").unwrap();
+        assert!(!unknown.removed_from_registry);
+        assert!(unknown.removed_db_files.is_empty());
+        assert!(!unknown.pending_removal_cleared);
+
+        let mut pending = std::collections::BTreeMap::new();
+        pending.insert("ghost_r5".to_string(), root_p.to_string_lossy().to_string());
+        super::save_pending_removals_atomic(&state_dir, &pending).unwrap();
+
+        let ghost = hub.remove_project_cascade("ghost_r5").unwrap();
+        assert!(!ghost.removed_from_registry);
+        assert!(ghost.removed_db_files.is_empty());
+        assert!(ghost.pending_removal_cleared);
+        assert!(!super::load_pending_removals(&state_dir)
+            .unwrap()
+            .contains_key("ghost_r5"));
+    }
+
+    #[test]
+    fn b4_register_project_tombstone_preserves_active_project_db_and_sidecars() {
+        let temp = TempRoot::new("b4_tombstone");
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut hub = super::WorkspaceSearchHub::open(&state_dir).unwrap();
+
+        let root_q_raw = temp.path().join("project_q");
+        let root_new_raw = temp.path().join("project_new");
+        std::fs::create_dir_all(&root_q_raw).unwrap();
+        std::fs::create_dir_all(&root_new_raw).unwrap();
+        std::fs::write(root_q_raw.join("doc.txt"), "ActiveProjectQToken777").unwrap();
+
+        hub.register_project("Q", "Q", &root_q_raw).unwrap();
+        hub.sync_project("Q", FtsSyncMode::IncrementalStamp)
+            .unwrap();
+
+        let root_q = super::strip_verbatim_path(&root_q_raw.canonicalize().unwrap());
+        let root_new = super::strip_verbatim_path(&root_new_raw.canonicalize().unwrap());
+        let initial_hits = hub
+            .search_authorized("ActiveProjectQToken777", Some("Q"), false, false, 10)
+            .unwrap();
+        assert_eq!(initial_hits.hits.len(), 1);
+        assert!(format!("{initial_hits:?}").contains("doc.txt"));
+
+        let db_path = super::fts5_db_path_for_root(&state_dir, &root_q);
+        assert!(
+            db_path.exists(),
+            "expected FTS5 db at {}",
+            db_path.display()
+        );
+        let sidecar_path = |suffix: &str| {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::path::PathBuf::from(os)
+        };
+        let wal_path = sidecar_path("-wal");
+        let shm_path = sidecar_path("-shm");
+        let journal_path = sidecar_path("-journal");
+        std::fs::write(&wal_path, b"wal-sentinel-b4-token").unwrap();
+        std::fs::write(&shm_path, b"shm-sentinel-b4-token").unwrap();
+        std::fs::write(&journal_path, b"journal-sentinel-b4-token").unwrap();
+        let expected_files: Vec<(std::path::PathBuf, Vec<u8>)> = vec![
+            (db_path.clone(), std::fs::read(&db_path).unwrap()),
+            (wal_path.clone(), std::fs::read(&wal_path).unwrap()),
+            (shm_path.clone(), std::fs::read(&shm_path).unwrap()),
+            (journal_path.clone(), std::fs::read(&journal_path).unwrap()),
+        ];
+
+        let mut pending = std::collections::BTreeMap::new();
+        pending.insert("P".to_string(), root_q.to_string_lossy().to_string());
+        super::save_pending_removals_atomic(&state_dir, &pending).unwrap();
+
+        let record = hub.register_project("P", "P_new", &root_new).unwrap();
+
+        let pending_after = super::load_pending_removals(&state_dir).unwrap();
+        assert!(!pending_after.contains_key("P"));
+
+        for (path, expected) in &expected_files {
+            assert!(
+                path.exists(),
+                "expected {} to survive tombstone cleanup",
+                path.display()
+            );
+            assert_eq!(&std::fs::read(path).unwrap(), expected);
+        }
+
+        let hits_after = hub
+            .search_authorized("ActiveProjectQToken777", Some("Q"), false, false, 10)
+            .unwrap();
+        assert_eq!(hits_after.hits.len(), 1);
+        assert!(format!("{hits_after:?}").contains("doc.txt"));
+
+        let record_root = record.root_path.to_string_lossy();
+        assert!(
+            !record_root.contains("\\\\?\\"),
+            "root_path was {record_root}"
+        );
+        assert!(!record_root.contains("//?/"), "root_path was {record_root}");
+        let registry_text =
+            std::fs::read_to_string(state_dir.join("workspace_registry.json")).unwrap();
+        assert!(!registry_text.contains("\\\\?\\"));
+        assert!(!registry_text.contains("//?/"));
+    }
+
+    #[test]
+    fn b4_register_project_different_id_same_root_case_and_verbatim_variant_preserves_active_db() {
+        let temp = TempRoot::new("b4_variant");
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut hub = super::WorkspaceSearchHub::open(&state_dir).unwrap();
+
+        let root_q_raw = temp.path().join("project_q");
+        let root_p2_raw = temp.path().join("project_p2");
+        let root_legacy_raw = temp.path().join("project_legacy");
+        std::fs::create_dir_all(&root_q_raw).unwrap();
+        std::fs::create_dir_all(&root_p2_raw).unwrap();
+        std::fs::create_dir_all(&root_legacy_raw).unwrap();
+        std::fs::write(root_q_raw.join("doc.txt"), "ActiveProjectQToken888").unwrap();
+
+        hub.register_project("Q", "Q", &root_q_raw).unwrap();
+        hub.sync_project("Q", FtsSyncMode::IncrementalStamp)
+            .unwrap();
+
+        let root_q = super::strip_verbatim_path(&root_q_raw.canonicalize().unwrap());
+        let db_path = super::fts5_db_path_for_root(&state_dir, &root_q);
+        assert!(
+            db_path.exists(),
+            "expected FTS5 db at {}",
+            db_path.display()
+        );
+        let sidecar_path = |suffix: &str| {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::path::PathBuf::from(os)
+        };
+        let wal_path = sidecar_path("-wal");
+        let shm_path = sidecar_path("-shm");
+        let journal_path = sidecar_path("-journal");
+        std::fs::write(&wal_path, b"wal-sentinel-legacy-token").unwrap();
+        std::fs::write(&shm_path, b"shm-sentinel-legacy-token").unwrap();
+        std::fs::write(&journal_path, b"journal-sentinel-legacy-token").unwrap();
+        let expected_files: Vec<(std::path::PathBuf, Vec<u8>)> = vec![
+            (db_path.clone(), std::fs::read(&db_path).unwrap()),
+            (wal_path.clone(), std::fs::read(&wal_path).unwrap()),
+            (shm_path.clone(), std::fs::read(&shm_path).unwrap()),
+            (journal_path.clone(), std::fs::read(&journal_path).unwrap()),
+        ];
+
+        let variant_root = if cfg!(windows) {
+            format!("\\\\?\\{}", root_q.to_string_lossy().to_uppercase())
+        } else {
+            format!("//?/{}", root_q.to_string_lossy())
+        };
+        let mut pending = std::collections::BTreeMap::new();
+        pending.insert("LEGACY_P".to_string(), variant_root);
+        super::save_pending_removals_atomic(&state_dir, &pending).unwrap();
+
+        let assert_q_files_intact = || {
+            for (path, expected) in &expected_files {
+                assert!(
+                    path.exists(),
+                    "expected {} to survive tombstone cleanup",
+                    path.display()
+                );
+                assert_eq!(&std::fs::read(path).unwrap(), expected);
+            }
+        };
+
+        hub.register_project("P2", "P2", &root_p2_raw).unwrap();
+        assert!(super::load_pending_removals(&state_dir)
+            .unwrap()
+            .contains_key("LEGACY_P"));
+        assert_q_files_intact();
+
+        hub.register_project("LEGACY_P", "LEGACY_P", &root_legacy_raw)
+            .unwrap();
+        assert!(!super::load_pending_removals(&state_dir)
+            .unwrap()
+            .contains_key("LEGACY_P"));
+        assert_q_files_intact();
+
+        let hits = hub
+            .search_authorized("ActiveProjectQToken888", Some("Q"), false, false, 10)
+            .unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert!(format!("{hits:?}").contains("doc.txt"));
     }
 }

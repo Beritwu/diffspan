@@ -844,3 +844,352 @@ fn invalid_argument_cases_never_emit_a_comparable_response() {
         "exported request: {request}"
     );
 }
+
+fn k11_run_cli(args: &[&str]) -> std::process::Output {
+    let binary = if let Some(path) = option_env!("CARGO_BIN_EXE_diffspan") {
+        std::path::PathBuf::from(path)
+    } else if let Some(path) = option_env!("CARGO_BIN_EXE_diff-cli") {
+        std::path::PathBuf::from(path)
+    } else {
+        panic!("cargo did not expose the diffspan binary path");
+    };
+    std::process::Command::new(binary)
+        .args(args)
+        .output()
+        .expect("diffspan subprocess should start")
+}
+
+fn k11_temp_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "diffspan-quick-{tag}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn k11_parse_stdout_json(output: &std::process::Output) -> serde_json::Value {
+    match serde_json::from_slice(&output.stdout) {
+        Ok(value) => value,
+        Err(err) => panic!(
+            "expected JSON on stdout ({err}); stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+fn k11_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    let mut directory = Vec::new();
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let checksum = k11_crc32(data);
+        let size = data.len() as u32;
+        let offset = archive.len() as u32;
+
+        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        archive.extend_from_slice(&20u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&checksum.to_le_bytes());
+        archive.extend_from_slice(&size.to_le_bytes());
+        archive.extend_from_slice(&size.to_le_bytes());
+        archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(name_bytes);
+        archive.extend_from_slice(data);
+
+        directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&checksum.to_le_bytes());
+        directory.extend_from_slice(&size.to_le_bytes());
+        directory.extend_from_slice(&size.to_le_bytes());
+        directory.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u32.to_le_bytes());
+        directory.extend_from_slice(&offset.to_le_bytes());
+        directory.extend_from_slice(name_bytes);
+    }
+
+    let directory_offset = archive.len() as u32;
+    let directory_size = directory.len() as u32;
+    archive.extend_from_slice(&directory);
+
+    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&directory_size.to_le_bytes());
+    archive.extend_from_slice(&directory_offset.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive
+}
+
+fn build_two_sheet_xlsx(sheet1_val: &str, sheet2_val: &str) -> Vec<u8> {
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets>
+<sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+<sheet name="Sheet2" sheetId="2" r:id="rId2"/>
+</sheets>
+</workbook>"#;
+    let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+
+    fn worksheet_xml(value: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>{value}</t></is></c></row>
+</sheetData>
+</worksheet>"#
+        )
+    }
+    let sheet1 = worksheet_xml(sheet1_val);
+    let sheet2 = worksheet_xml(sheet2_val);
+
+    build_stored_zip(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ("xl/worksheets/sheet2.xml", sheet2.as_bytes()),
+    ])
+}
+
+#[test]
+fn csv_key_only_without_tol_compares_values_and_never_fails_invalid_rule() {
+    let dir = k11_temp_dir("csv-key-only");
+    let left = dir.join("left.csv");
+    let right = dir.join("right.csv");
+    let payload = "id,name,score\n1,alice,10.00\n";
+    std::fs::write(&left, payload).expect("write left.csv");
+    std::fs::write(&right, payload).expect("write right.csv");
+
+    let identical = k11_run_cli(&[
+        left.to_string_lossy().as_ref(),
+        right.to_string_lossy().as_ref(),
+        "--key",
+        "id",
+        "--json",
+    ]);
+    assert_eq!(
+        identical.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&identical.stderr)
+    );
+    let value = k11_parse_stdout_json(&identical);
+    assert_eq!(value["status"], "completed", "json: {value}");
+    assert_eq!(
+        value["outcome"]["result"]["semantic"]["verdict"], "equivalent",
+        "json: {value}"
+    );
+
+    let changed_path = dir.join("changed.csv");
+    std::fs::write(&changed_path, "id,name,score\n1,alice,10.04\n").expect("write changed.csv");
+    let changed = k11_run_cli(&[
+        left.to_string_lossy().as_ref(),
+        changed_path.to_string_lossy().as_ref(),
+        "--key",
+        "id",
+        "--json",
+    ]);
+    assert_eq!(
+        changed.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    let value = k11_parse_stdout_json(&changed);
+    assert_eq!(value["status"], "completed", "json: {value}");
+    assert_eq!(
+        value["outcome"]["result"]["semantic"]["verdict"], "different",
+        "json: {value}"
+    );
+    let errors = &value["outcome"]["result"]["errors"];
+    let errors_are_empty = match errors {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    assert!(errors_are_empty, "expected no errors, got {errors}");
+    let rendered = value.to_string();
+    assert!(
+        !rendered.contains("invalid_rule"),
+        "unexpected invalid_rule error: {rendered}"
+    );
+    let changes = value["outcome"]["result"]["changes"]
+        .as_array()
+        .expect("changes array");
+    let score_change = changes.iter().any(|change| {
+        let rendered = change.to_string();
+        rendered.contains("score") && rendered.contains("10.00") && rendered.contains("10.04")
+    });
+    assert!(
+        score_change,
+        "expected score change 10.00 -> 10.04 in {changes:?}"
+    );
+}
+
+#[test]
+fn xlsx_sheet_option_selects_target_sheet_and_fails_closed_on_missing() {
+    let dir = k11_temp_dir("xlsx-sheet");
+    let left = dir.join("left.xlsx");
+    let right = dir.join("right.xlsx");
+    std::fs::write(&left, build_two_sheet_xlsx("same", "100")).expect("write left.xlsx");
+    std::fs::write(&right, build_two_sheet_xlsx("same", "200")).expect("write right.xlsx");
+
+    let sheet1 = k11_run_cli(&[
+        left.to_string_lossy().as_ref(),
+        right.to_string_lossy().as_ref(),
+        "--sheet",
+        "Sheet1",
+        "--json",
+    ]);
+    assert_eq!(
+        sheet1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&sheet1.stderr)
+    );
+    let value = k11_parse_stdout_json(&sheet1);
+    assert_eq!(value["status"], "completed", "json: {value}");
+    assert_eq!(
+        value["outcome"]["result"]["semantic"]["verdict"], "equivalent",
+        "json: {value}"
+    );
+
+    let sheet2 = k11_run_cli(&[
+        left.to_string_lossy().as_ref(),
+        right.to_string_lossy().as_ref(),
+        "--sheet",
+        "Sheet2",
+        "--json",
+    ]);
+    assert_eq!(
+        sheet2.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&sheet2.stderr)
+    );
+    let value = k11_parse_stdout_json(&sheet2);
+    assert_eq!(value["status"], "completed", "json: {value}");
+    assert_eq!(
+        value["outcome"]["result"]["semantic"]["verdict"], "different",
+        "json: {value}"
+    );
+    let changes = value["outcome"]["result"]["changes"]
+        .as_array()
+        .expect("changes array");
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.to_string().contains("Sheet2")),
+        "expected Sheet2 in changes: {changes:?}"
+    );
+
+    let ghost = k11_run_cli(&[
+        left.to_string_lossy().as_ref(),
+        right.to_string_lossy().as_ref(),
+        "--sheet",
+        "Ghost",
+        "--json",
+    ]);
+    assert_eq!(
+        ghost.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&ghost.stderr)
+    );
+    let ghost_json = serde_json::from_slice::<serde_json::Value>(&ghost.stdout)
+        .or_else(|_| serde_json::from_slice::<serde_json::Value>(&ghost.stderr));
+    let value = match ghost_json {
+        Ok(value) => value,
+        Err(err) => panic!(
+            "expected fail-closed JSON on stdout or stderr ({err}); stdout={}, stderr={}",
+            String::from_utf8_lossy(&ghost.stdout),
+            String::from_utf8_lossy(&ghost.stderr)
+        ),
+    };
+    let status_failed = value["status"] == "failed";
+    let state_failed = value["outcome"]["result"]["state"] == "failed";
+    assert!(
+        status_failed || state_failed,
+        "expected fail-closed result, got {value}"
+    );
+    let rendered = value.to_string();
+    assert!(
+        rendered.contains("invalid_rule") || rendered.contains("Ghost"),
+        "expected invalid_rule or Ghost in error JSON: {rendered}"
+    );
+
+    let left_txt = dir.join("left.txt");
+    let right_txt = dir.join("right.txt");
+    std::fs::write(&left_txt, "alpha\n").expect("write left.txt");
+    std::fs::write(&right_txt, "beta\n").expect("write right.txt");
+    let usage = k11_run_cli(&[
+        left_txt.to_string_lossy().as_ref(),
+        right_txt.to_string_lossy().as_ref(),
+        "--sheet",
+        "Sheet1",
+        "--json",
+    ]);
+    assert_eq!(
+        usage.status.code(),
+        Some(2),
+        "expected usage error for --sheet on non-workbook; stderr: {}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+}

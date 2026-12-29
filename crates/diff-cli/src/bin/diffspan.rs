@@ -1,8 +1,12 @@
-//! Quick positional binary entrypoint for diffspan.
+//! Single-binary entrypoint for diffspan.
 //!
 //! When invoked as `diffspan mcp ...` the binary runs the read-only MCP stdio
-//! server with optional cross-process bridge state; every other invocation is
-//! delegated unchanged to [`diff_cli::quick::run_from_env`].
+//! server with optional cross-process bridge state. Subcommands such as
+//! `compare`, `storage`, `clean`, `vault`, `run`, and the ops commands
+//! (`batch`, `merge`, `drafts`, `dup`, `quarantine`, `search`, `watch`,
+//! `backup`, `restore`, `outbound`) are routed to their dedicated handlers;
+//! every other invocation is delegated unchanged to
+//! [`diff_cli::quick::run_from_env`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -33,6 +37,14 @@ fn main() -> ExitCode {
     if let Some(first) = args.first().map(String::as_str) {
         if first == "storage" || first == "clean" {
             return diff_cli::storage_cli::run_subcommand(first, &args[1..]);
+        }
+    }
+    if args.first().map(String::as_str) == Some("compare") {
+        return diff_cli::quick::run_args(&args[1..]);
+    }
+    if let Some(first) = args.first().map(String::as_str) {
+        if diff_cli::ops_cli::is_ops_subcommand(first) {
+            return diff_cli::ops_cli::run_subcommand(first, &args[1..]);
         }
     }
     if args.first().map(String::as_str) == Some("mcp") {
@@ -183,6 +195,7 @@ fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
     let mut max_response_bytes: usize = 1_048_576;
     let mut sensitive_columns: Vec<String> = Vec::new();
     let mut explicit_profile: Option<ToolProfile> = None;
+    let mut seen_profile_flag: Option<&str> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -245,6 +258,13 @@ fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
                 sensitive_columns.push(value.clone());
             }
             "--tool-profile" | "--profile" => {
+                if explicit_profile.is_some() || seen_profile_flag.is_some() {
+                    return Err(
+                        "diffspan mcp: `--profile` and `--tool-profile` cannot be used together"
+                            .to_string(),
+                    );
+                }
+                seen_profile_flag = Some(arg);
                 index += 1;
                 let Some(value) = args.get(index) else {
                     return Err(format!("diffspan mcp: missing value for `{arg}`"));

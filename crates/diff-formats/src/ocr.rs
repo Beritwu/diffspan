@@ -63,6 +63,14 @@ pub struct OcrConfig {
     pub max_image_pixels: u64,
     /// Maximum number of embedded images permitted for one PDF page.
     pub max_images_per_page: usize,
+    /// Maximum number of detected text boxes permitted for a single page or image.
+    pub max_boxes_per_page: usize,
+    /// Maximum wall-clock OCR budget in milliseconds for a single page or
+    /// image.
+    ///
+    /// Defaults to 120,000 ms (2 minutes) as a hard per-page cap. Callers that
+    /// need tighter latency bounds may set a smaller value explicitly.
+    pub max_page_ocr_ms: u64,
 }
 
 impl Default for OcrConfig {
@@ -71,6 +79,8 @@ impl Default for OcrConfig {
             model_dir: None,
             max_image_pixels: 16_000_000,
             max_images_per_page: 8,
+            max_boxes_per_page: 256,
+            max_page_ocr_ms: 120_000,
         }
     }
 }
@@ -172,6 +182,10 @@ fn detect_model_suite(dir: &Path) -> Option<ModelSuite> {
         }
     }
 
+    if describe_partial_paddle_suite(dir).is_some() {
+        return None;
+    }
+
     if dir.join(DETECTION_MODEL_FILENAME).is_file()
         && dir.join(RECOGNITION_MODEL_FILENAME).is_file()
     {
@@ -179,6 +193,26 @@ fn detect_model_suite(dir: &Path) -> Option<ModelSuite> {
     }
 
     None
+}
+
+fn enforce_box_and_deadline_budget(
+    box_count: usize,
+    elapsed: std::time::Duration,
+    config: &OcrConfig,
+) -> Result<(), OcrError> {
+    if box_count > config.max_boxes_per_page {
+        return Err(OcrError::BudgetExceeded(format!(
+            "OCR detected more than {} text boxes on one page",
+            config.max_boxes_per_page
+        )));
+    }
+    if elapsed > std::time::Duration::from_millis(config.max_page_ocr_ms) {
+        return Err(OcrError::BudgetExceeded(format!(
+            "OCR page timeout after {} ms",
+            config.max_page_ocr_ms
+        )));
+    }
+    Ok(())
 }
 
 fn dir_has_models(dir: &Path) -> bool {
@@ -891,7 +925,21 @@ fn ctc_greedy_decode(logits: &NdTensor<f32, 3>, dict: &[String]) -> Result<Strin
 }
 
 impl PaddleOcrEngine {
-    fn recognize_rgb(&self, rgb: &[u8], width: u32, height: u32) -> Result<String, OcrError> {
+    fn recognize_rgb(
+        &self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        config: &OcrConfig,
+    ) -> Result<String, OcrError> {
+        let started = std::time::Instant::now();
+        let deadline = std::time::Duration::from_millis(config.max_page_ocr_ms);
+        if config.max_page_ocr_ms == 0 || started.elapsed() > deadline {
+            return Err(OcrError::BudgetExceeded(format!(
+                "OCR page budget exceeded ({} ms)",
+                config.max_page_ocr_ms
+            )));
+        }
         let rgb_img = image::RgbImage::from_raw(width, height, rgb.to_vec()).ok_or_else(|| {
             OcrError::ImageDecode(format!(
                 "failed to construct RGB image buffer for {width}x{height}"
@@ -1060,9 +1108,11 @@ impl PaddleOcrEngine {
                 }
 
                 boxes.push(TextBox { x0, y0, x1, y1 });
+                enforce_box_and_deadline_budget(boxes.len(), started.elapsed(), config)?;
             }
         }
 
+        enforce_box_and_deadline_budget(boxes.len(), started.elapsed(), config)?;
         sort_boxes_reading_order(&mut boxes);
         if boxes.is_empty() {
             return Ok(String::new());
@@ -1072,6 +1122,12 @@ impl PaddleOcrEngine {
         let mut lines: Vec<String> = Vec::new();
 
         for b in &boxes {
+            if started.elapsed() > deadline {
+                return Err(OcrError::BudgetExceeded(format!(
+                    "OCR page timeout after {} ms",
+                    config.max_page_ocr_ms
+                )));
+            }
             let box_w = b.x1 - b.x0;
             let box_h = b.y1 - b.y0;
             let crop = image::imageops::crop_imm(&rgb_img, b.x0, b.y0, box_w, box_h).to_image();
@@ -1182,11 +1238,19 @@ pub fn ocr_rgb_bytes(
         )));
     }
 
+    if config.max_page_ocr_ms == 0 {
+        return Err(OcrError::BudgetExceeded(
+            "OCR page timeout budget is 0 ms".to_string(),
+        ));
+    }
+
     let engine = load_or_get_engine(config)?;
 
     match engine.as_ref() {
-        LoadedOcrBackend::Paddle(paddle) => paddle.recognize_rgb(rgb, width, height),
+        LoadedOcrBackend::Paddle(paddle) => paddle.recognize_rgb(rgb, width, height, config),
         LoadedOcrBackend::Ocrs(ocrs_engine) => {
+            let started = std::time::Instant::now();
+            let deadline = std::time::Duration::from_millis(config.max_page_ocr_ms);
             let inference = catch_unwind(AssertUnwindSafe(|| -> Result<String, OcrError> {
                 let img_source =
                     ocrs::ImageSource::from_bytes(rgb, (width, height)).map_err(|error| {
@@ -1201,12 +1265,25 @@ pub fn ocr_rgb_bytes(
                         sanitize_diagnostic_message(&error.to_string())
                     ))
                 })?;
-                ocrs_engine.get_text(&ocr_input).map_err(|error| {
+                if started.elapsed() > deadline {
+                    return Err(OcrError::BudgetExceeded(format!(
+                        "OCR page timeout after {} ms",
+                        config.max_page_ocr_ms
+                    )));
+                }
+                let text = ocrs_engine.get_text(&ocr_input).map_err(|error| {
                     OcrError::InferenceFailed(format!(
                         "OCR inference failed: {}",
                         sanitize_diagnostic_message(&error.to_string())
                     ))
-                })
+                })?;
+                if started.elapsed() > deadline {
+                    return Err(OcrError::BudgetExceeded(format!(
+                        "OCR page timeout after {} ms",
+                        config.max_page_ocr_ms
+                    )));
+                }
+                Ok(text)
             }));
 
             match inference {
@@ -1768,5 +1845,95 @@ mod tests {
                 .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
             "CJK decode had no CJK ideograph: {cjk_text:?}"
         );
+    }
+
+    #[test]
+    fn mixed_partial_paddle_and_complete_ocrs_fails_closed_without_fallback() {
+        let unique = format!(
+            "diffspan-ocr-fail-closed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp OCR dir");
+        std::fs::write(dir.join(DETECTION_MODEL_FILENAME), b"ocrs-det").expect("write det");
+        std::fs::write(dir.join(RECOGNITION_MODEL_FILENAME), b"ocrs-rec").expect("write rec");
+        std::fs::write(dir.join(PPOCR_V5_DET_FILENAME), b"paddle-det").expect("write paddle det");
+
+        let config = OcrConfig {
+            model_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        assert!(
+            detect_model_suite(&dir).is_none(),
+            "partial Paddle suite must fail closed even when ocrs files are complete"
+        );
+        assert!(resolve_ocr_model_dir(&config).is_none());
+
+        match ocr_rgb_bytes(&[255u8; 12], 2, 2, &config) {
+            Err(OcrError::ModelsNotFound(msg)) => {
+                assert!(
+                    msg.contains(PPOCR_V5_REC_FILENAME),
+                    "missing message should mention rec file: {msg}"
+                );
+                assert!(
+                    msg.contains(PPOCR_V5_DICT_FILENAME),
+                    "missing message should mention dict file: {msg}"
+                );
+            }
+            Ok(_) => panic!("expected ModelsNotFound, got a successful OCR result"),
+            Err(_) => panic!("expected ModelsNotFound, got a different OCR error"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ocr_budget_rejects_excess_boxes_and_zero_or_expired_deadline() {
+        let zero_budget = OcrConfig {
+            max_page_ocr_ms: 0,
+            ..Default::default()
+        };
+        match ocr_rgb_bytes(&[255u8; 12], 2, 2, &zero_budget) {
+            Err(OcrError::BudgetExceeded(_)) => {}
+            Ok(_) => panic!("zero OCR page budget must be rejected"),
+            Err(_) => panic!("zero OCR page budget must return BudgetExceeded"),
+        }
+
+        let config = OcrConfig {
+            max_boxes_per_page: 2,
+            max_page_ocr_ms: 30_000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            enforce_box_and_deadline_budget(3, std::time::Duration::from_millis(1), &config),
+            Err(OcrError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            enforce_box_and_deadline_budget(2, std::time::Duration::from_millis(30_001), &config),
+            Err(OcrError::BudgetExceeded(_))
+        ));
+        assert!(
+            enforce_box_and_deadline_budget(2, std::time::Duration::from_millis(10), &config)
+                .is_ok()
+        );
+
+        let scratch_dir = std::path::PathBuf::from("../../../../scratch/p1b-zh-ocr-models");
+        if scratch_dir.is_dir() {
+            let scratch_config = OcrConfig {
+                model_dir: Some(scratch_dir),
+                max_boxes_per_page: 0,
+                ..Default::default()
+            };
+            let rgb = render_word_rgb("HELLO", 420, 140);
+            match ocr_rgb_bytes(&rgb, 420, 140, &scratch_config) {
+                Err(OcrError::BudgetExceeded(_)) => {}
+                Ok(_) => panic!("excess OCR boxes must be rejected"),
+                Err(_) => panic!("excess OCR boxes must return BudgetExceeded"),
+            }
+        }
     }
 }

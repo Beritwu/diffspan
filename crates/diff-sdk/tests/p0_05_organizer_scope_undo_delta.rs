@@ -587,6 +587,7 @@ fn undo_restores_directory_tree_and_verifies_recursively() {
         "records": [{
             "rel_path": "projects/bundle",
             "quarantine_rel": "projects/bundle",
+            "source_root": fs::canonicalize(&root).unwrap_or_else(|_| root.clone()).to_string_lossy(),
             "bytes": total_bytes,
             "original_revision": ContentRevision::of_bytes(b"directory-record").to_string(),
             "undone": false
@@ -693,6 +694,7 @@ fn undo_restores_directory_tree_and_verifies_recursively() {
                     "content_revision": ContentRevision::of_bytes(b"beta-beta").to_string()
                 }
             ],
+            "source_root": fs::canonicalize(&root).unwrap_or_else(|_| root.clone()).to_string_lossy(),
             "undone": false
         }]
     });

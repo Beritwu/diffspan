@@ -14,8 +14,8 @@
 
 **DiffSpan** 是面向两类高频 Agent 任务的确定性 Rust 引擎：
 
-- **只读存储扫描与清理预览**：面向 AI Agent 工作区（`.codex`、`.claude`、关联 Git worktree、缓存）及跨平台应用残留，并硬性保护凭据。CLI：`diffspan storage`、`diffspan clean --preview`。MCP：`diffspan_storage`、`diffspan_cleanup`。
-- **确定性结构化差异比对与核验**：面向真实文件、文档、CSV、XLSX、JSON 与目录。CLI：`diffspan`。MCP：`diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`。
+- **只读存储扫描、去重与隔离预览**：面向 AI Agent 工作区（`.codex`、`.claude`、关联 Git worktree、缓存）及跨平台应用残留，并硬性保护凭据。CLI：`diffspan storage`、`diffspan clean --preview`、`diffspan dup`、`diffspan quarantine`。MCP：`diffspan_storage`、`diffspan_cleanup`、`diffspan_dup`，以及在 `full` / `ds-gateway` profile 上按需启用的 `diffspan_quarantine`。
+- **确定性结构化差异比对、搜索、草稿管理、备份恢复与外发泄漏检查**：面向真实文件、文档、CSV、XLSX、JSON 与目录。CLI：`diffspan compare`、`diffspan batch`、`diffspan merge`、`diffspan drafts`、`diffspan search`、`diffspan watch`、`diffspan backup`、`diffspan restore`、`diffspan outbound`。MCP：`diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`、`diffspan_search`、`diffspan_outbound_check`，以及在 `full` / `ds-gateway` profile 上按需启用的 `diffspan_restore`。
 
 它比较字节和结构化内容，标明证据不完整的范围，并提供原生 MCP stdio 服务。上层模块提供 fail-closed 草稿审阅、Office 媒体覆盖检查、工作成果保护、跨平台残留应用缓存扫描，以及用于清理 Agent 工作目录的事务化归档/隔离/撤销流程。
 
@@ -62,6 +62,28 @@ printf 'id,score\n2,11.00\n1,10.04\n' > /tmp/scores-right.csv
 
 不带 `--preview` 的 `diffspan clean` 会被拒绝，并且不会修改任何文件。两条命令都是严格的只读预览。
 
+#### 单二进制 `diffspan` 完整 CLI 子命令矩阵
+
+| 子命令 | 用途 | 安全门控 |
+| --- | --- | --- |
+| `compare <left> <right>`（或位置参数 `<left> <right>`） | 文件、文档、CSV、XLSX、JSON 结构化差异 | 只读（默认） |
+| `storage` | 扫描 Agent 目录、worktree、残留 | 只读 |
+| `clean --preview` | 预览清理分桶 | 只读；不带 `--preview` 会被拒绝 |
+| `dup` | 有界精确重复发现 | 只读 |
+| `drafts` | 对竞争草稿分组并阻止不安全删除 | 只读 |
+| `batch` | 批量比对任务 | 只读（将 JSON 写入 stdout） |
+| `merge` | 三方合并与冲突报告 | 默认只读，写入需门控 |
+| `search` | 授权工作区 FTS5 搜索 | 查询只读；`--register` / `--sync` / `--remove` 写入索引状态并需要 `--confirm` |
+| `watch` | 监听路径并报告变更 | `status` 只读；`poll` / `reverify` 在 `--state-dir` 下更新派生索引状态（绝不写用户工作区文件） |
+| `backup` | 创建 / 列出 / 校验 / 清理（prune）备份 | `list` / `verify` 只读；`create` / `prune` 需 `--confirm`（永不删除唯一可用恢复锚点） |
+| `restore` | 预览或恢复备份 | `preview` 只读；`apply` 需要 `--confirm`（覆盖已有文件还须 `--authorize <rel=rev>`） |
+| `quarantine` | 列出 / 暂存 / 恢复 / 清除隔离区 | `list` 只读；`stage` / `restore` / `purge` 需要 `--confirm`；`restore` 覆盖占用目标须 `--authorize <rel=rev>`；`purge` 需要 `--token` |
+| `outbound` | 外发前泄漏与隐藏内容扫描 | `scan` 只读（发现阻断项时以退出码 1 fail-closed）；`sanitize` 写入独立净化副本并需要 `--confirm`（绝不修改输入） |
+| `vault` / `run` / `--open` | Vault 支持的执行 / 打开辅助 | 本地加密密钥库操作；`run` / `--open` 仅在内存中解封，不将明文写入磁盘 |
+| `mcp` | 启动 MCP 服务（stdio） | 默认只读工具 |
+
+涉及目录的子命令需要 `directory` Cargo feature。
+
 ### JSON 协议（`diff-cli`）
 
 ```sh
@@ -105,13 +127,13 @@ pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" 
 
 | `--tool-profile` | 工具 |
 | --- | --- |
-| `legacy`（未指定 `--state-dir` 时的默认值） | `compare_files`、`compare_csv`、`compare_directories`、`capabilities`、`next_page`、`cancel`、`release`、`context_pack`、`context_pack_continue`、`search_candidates`、`impact_trace` |
-| `high-leverage` | `diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`、`diffspan_storage`、`diffspan_cleanup` |
-| `high-leverage-5`（指定 `--state-dir` 时的默认值） | 五个 high-leverage 工具加上 `diffspan_canvas_render`、`diffspan_canvas_read_annotations` |
-| `full` | 全部 11 个 legacy 工具、五个 high-leverage 工具以及两个 canvas 工具 |
-| `ds-gateway` | 五个 high-leverage 工具加上 `ds_redact_context`、`write_rehydrated`、`undo_rehydrated_hunks` 以及两个 canvas 工具 |
+| `legacy`（未指定 `--state-dir` 时的默认值） | 11 个工具：`compare_files`、`compare_csv`、`compare_directories`、`capabilities`、`next_page`、`cancel`、`release`、`context_pack`、`context_pack_continue`、`search_candidates`、`impact_trace` |
+| `high-leverage` | 8 个只读工具：`diffspan_diff`、`diffspan_investigate`、`diffspan_drafts`、`diffspan_storage`、`diffspan_cleanup`、`diffspan_dup`、`diffspan_search`、`diffspan_outbound_check` |
+| `high-leverage-5`（指定 `--state-dir` 时的默认值） | 10 个工具：全部 8 个 high-leverage 只读工具加上 `diffspan_canvas_render`、`diffspan_canvas_read_annotations`（最小权限默认值，零写入 / 删除工具） |
+| `full` | 23 个工具：全部 11 个 legacy 工具 + 8 个 high-leverage 只读工具 + 2 个 canvas 工具 + 2 个受控写工具（`diffspan_quarantine`、`diffspan_restore`） |
+| `ds-gateway` | 15 个工具：8 个 high-leverage 只读工具 + 3 个 `@ds` gateway 工具（`ds_redact_context`、`write_rehydrated`、`undo_rehydrated_hunks`）+ 2 个 canvas 工具 + 2 个受控写工具（`diffspan_quarantine`、`diffspan_restore`） |
 
-未知工具名会被拒绝。写工具只存在于 `ds-gateway` profile，且仍须经过 gateway 的审批路径。
+未知工具名会被拒绝。`--profile` 与 `--tool-profile` 是等价别名，同时传入会以退出码 `2` 结束。`tools/list` 与 `tools/call` 执行完全相同的白名单（否则返回 `-32601` `tool_profile_denied`）。写工具（`diffspan_quarantine`、`diffspan_restore`、`write_rehydrated`、`undo_rehydrated_hunks`）不在 `legacy`、`high-leverage`、`high-leverage-5` 中，且必须显式确认（`confirm: true`、清除时摘要绑定的 `confirmation_token`、覆盖恢复时逐路径 `expected_revisions`，或 `@ds` gateway 的主机签名审批）。`diffspan_outbound_check` 在默认构型与 `--no-default-features` 构型下均可用，且绝不回传原始密钥明文。
 
 `diffspan_storage` 与 `diffspan_cleanup` 在授权根目录内是严格的**只读预览**。它们一次调用返回紧凑结论，包含分组桶计数/字节数（`clearable`、`keep`/受保护、`history`、`work`、`unknown`/需复核）、`estimated_reclaimable_bytes`、关联 Git worktree 安全状态、可选的 App 残留预览，以及 `concise_next_step`。`diffspan_cleanup` 默认 `mode: "preview"`，对于任何非预览或破坏性模式都会拒绝且不修改文件。同一套门面也可从 CLI 和 SDK 使用：
 
@@ -145,7 +167,7 @@ pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" 
 - 无法求值的公式差异会报告为未覆盖，而不是等价。
 - 当删除草稿会丢失独有段落、行顺序或多重性，或 `SubstantiveRewrite` 槽位未确认时，会阻止删除。
 - Office 清理覆盖会检查 `word/media/`、`xl/media/`、`ppt/media/`、绘图、图表、宏与公式。结构覆盖不完整会阻止自动删除。
-- Organizer 与隔离流程拒绝符号链接/重解析点穿越、日志化变更，并通过 undo 恢复字节。
+- Organizer 与隔离流程拒绝符号链接/重解析点穿越；变更前先写日志，并在 undo 恢复时逐字节核验。
 - 工作成果保护在缓存规则之前保护模型/检查点权重、实验结果输出、设计/CAD/源码资产与生成媒体；候选缓存目录在清理前会被审计并重新核验。
 - 精确重复检测优先使用内容修订与物理文件身份，并将硬链接别名只计一次。
 - 残留应用缓存扫描以只读方式覆盖 Windows、macOS 与 Linux 的应用缓存约定，脱敏所有主机路径，且绝不预选活跃应用数据或受保护的系统/个人目录。
@@ -159,7 +181,7 @@ pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" 
 | --- | --- |
 | 核心引擎 | `diff-core`、`diff-formats`、`diff-local`、`diff-plan`、`diff-mcp` |
 | 工作流 / 宿主集成 | `diff-sdk` 模块，如 `ai_draft_groups`、`multi_draft_composer`、`desktop_organizer_flows`、`git_style_organizer`、`work_product_guard`、`app_residual`、`storage_scan`、`cleanup_quarantine`、vault/sync 辅助模块、workbench/pilot |
-| 前端 | `diff-cli`、`diffspan`（`mcp`、`storage`、`clean --preview`）、`diff-plan-cli` |
+| 前端 | `diffspan`（`compare`、`storage`、`clean --preview`、`dup`、`drafts`、`batch`、`merge`、`search`、`watch`、`backup`、`restore`、`quarantine`、`outbound`、`vault`/`run`/`--open`、`mcp`）、协议前端 `diff-cli`、`diff-plan-cli` |
 | Agent 配套 | `skills/`（`diffspan-storage-cleanup`、`diffspan-verify`、删除前 hook、客户端配置片段） |
 
 细节、feature flag 与读写边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。协议字段见 [docs/usage.md](docs/usage.md) 与 [docs/protocol.md](docs/protocol.md)。
@@ -177,11 +199,14 @@ cargo build --locked -p diff-plan --bin diff-plan-cli
 ## 开发
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check --workspace --locked
+cargo clippy --no-deps --locked -p diff-mcp -p diff-cli -p diff-sdk --all-targets -- -D warnings
+rustfmt --edition 2021 --check --config skip_children=true <changed-file.rs>
 cargo test --workspace --locked
-cargo test --workspace --all-features --locked
+cargo test --workspace --no-default-features --locked
 ```
+
+`-- -D warnings` 在触及的 crate/文件上强制执行，既有工作区警告仍继续跟踪。
 
 [贡献指南](CONTRIBUTING.md) · [架构](ARCHITECTURE.md) · [报告问题](https://github.com/Beritwu/diffspan/issues/new/choose)
 

@@ -257,6 +257,8 @@ pub struct QuickInvocation {
     pub tol_column: Option<String>,
     /// Explicit CSV tolerance value, verbatim (strict decimal, no sign).
     pub tolerance: Option<String>,
+    /// Optional workbook worksheet name filter (`--sheet <name>`).
+    pub sheet: Option<String>,
     /// Effective comparison format after inference and validation.
     pub format: QuickFormat,
     /// Effective comparison mode after defaulting.
@@ -303,6 +305,7 @@ impl QuickInvocation {
         let mut print_request = false;
         let mut html_report: Option<String> = None;
         let mut overwrite_html = false;
+        let mut sheet: Option<String> = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -314,7 +317,7 @@ impl QuickInvocation {
                 ));
             }
             match arg {
-                "--key" | "--format" | "--mode" | "--tol" | "--html-report" => {
+                "--key" | "--format" | "--mode" | "--tol" | "--sheet" | "--html-report" => {
                     index += 1;
                     let value = match args.get(index) {
                         Some(value) if !value.trim().is_empty() => value.as_str(),
@@ -338,6 +341,12 @@ impl QuickInvocation {
                                 return Err(duplicate_option_error("--mode"));
                             }
                             mode_name = Some(value);
+                        }
+                        "--sheet" => {
+                            if sheet.is_some() {
+                                return Err(duplicate_option_error("--sheet"));
+                            }
+                            sheet = Some(value.to_string());
                         }
                         "--html-report" => {
                             if html_report.is_some() {
@@ -549,6 +558,13 @@ impl QuickInvocation {
             ));
         }
 
+        if sheet.is_some() && format != QuickFormat::Xlsx {
+            return Err(QuickCliError::usage(
+                QuickCliErrorKind::ConflictingOption,
+                "--sheet requires a workbook format (.xlsx/.xlsm/.xls/.xlsb/.ods or --format xlsx)",
+            ));
+        }
+
         let mode = match requested_mode {
             Some(mode) => mode,
             // Every semantic-capable format defaults to semantic mode; raw
@@ -571,6 +587,7 @@ impl QuickInvocation {
             key,
             tol_column: tol.map(|(column, _)| column.to_string()),
             tolerance: tol.map(|(_, decimal)| decimal.to_string()),
+            sheet,
             format,
             mode,
             json,
@@ -877,11 +894,12 @@ pub fn to_sdk_request(cmd: &QuickInvocation) -> SdkRequest {
         }),
         _ => request,
     };
-    let request = if cmd.format == QuickFormat::Csv {
+    let mut request = if cmd.format == QuickFormat::Csv {
         request.with_profile(diff_sdk::ProfileRef::new("csv-score", "1"))
     } else {
         request
     };
+    request.rules.container_name = cmd.sheet.clone();
     let format = match cmd.format {
         QuickFormat::Bytes | QuickFormat::Text => None,
         other => Some(other.as_str().to_string()),
@@ -1103,12 +1121,23 @@ fn describe_change(change: &diff_sdk::Change) -> String {
 
 /// Usage text printed for `--help`.
 pub const HELP_TEXT: &str = "\
-diffspan — quick content comparison
+diffspan — content comparison and local recovery toolkit
 
 USAGE:
   diffspan <left> <right> [options]
-  diffspan storage [PATH] [--residuals] [--agent-dirs] [--worktrees] [--redact-paths] [--json]
-  diffspan clean --preview [PATH] [--residuals] [--agent-dirs] [--worktrees] [--redact-paths] [--json]
+  diffspan compare <left> <right> [options]
+  diffspan batch <plan|run|status> [options]
+  diffspan merge [options] -- <paths...>
+  diffspan drafts <list|diff|accept|reject> [options]
+  diffspan dup [PATH] [options]
+  diffspan quarantine <list|restore|purge|verify> [options]
+  diffspan search <query> [PATH] [options]
+  diffspan watch [PATH] [options]
+  diffspan backup <create|list|verify|prune> --state-dir <dir> [options]
+  diffspan restore <preview|apply> --state-dir <dir> --anchor-id <id> --dest <dir> [options]
+  diffspan outbound <scan|sanitize> [PATH] [options]
+  diffspan storage [PATH] [--residuals] [--[no-]agent-dirs] [--[no-]worktrees] [options]
+  diffspan clean --preview [PATH] [--residuals] [--[no-]agent-dirs] [--[no-]worktrees] [options]
   diffspan mcp [--root <dir>] [--state-dir <dir>] [--max-response-bytes <n>] [--redact-column <col>]...
   diffspan vault <init|set|list|delete|open> [options]
   diffspan vault open <file.dsvault|.ds> [options]
@@ -1119,6 +1148,7 @@ OPTIONS:
   --key <col>        CSV key column (required for csv; never guessed)
   --tol <col>=<dec>  non-negative decimal absolute tolerance for one csv
                      value column (at most one rule)
+  --sheet <name>     worksheet name to compare (workbooks only: .xlsx/.xlsm/.xls/.xlsb/.ods)
   --format <fmt>     bytes | text | csv | compound_csv | document | xlsx |
                      json | jsonl | xml | html_table | syntax | image |
                      sqlite | archive | parquet | records | media |
@@ -1145,6 +1175,30 @@ EXIT CODES:
 /// Version line printed for `--version`.
 pub fn version_line() -> String {
     format!("diffspan {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Run the quick CLI with an explicit argument list.
+///
+/// Classifies `args` (already excluding the program name) and either prints
+/// help/version, exports the canonical request (`--print-request`), or runs
+/// the comparison and prints either one pure JSON document (`--json`,
+/// matching `diff-cli compare`) or the human summary.
+pub fn run_args(args: &[String]) -> std::process::ExitCode {
+    match classify_args(args) {
+        QuickCliOutcome::Help => {
+            write_stdout(HELP_TEXT);
+            std::process::ExitCode::from(EXIT_OK)
+        }
+        QuickCliOutcome::Version => {
+            write_stdout(&version_line());
+            std::process::ExitCode::from(EXIT_OK)
+        }
+        QuickCliOutcome::Error(error) => {
+            eprintln!("{}", error.to_line());
+            std::process::ExitCode::from(error.exit_code)
+        }
+        QuickCliOutcome::Invocation(cmd) => run_invocation(&cmd),
+    }
 }
 
 /// Run the quick CLI from the process environment.
@@ -1175,21 +1229,7 @@ pub fn run_from_env() -> std::process::ExitCode {
             return crate::vault_cli::run_subcommand("open", &args[1..]);
         }
     }
-    match classify_args(&args) {
-        QuickCliOutcome::Help => {
-            write_stdout(HELP_TEXT);
-            std::process::ExitCode::from(EXIT_OK)
-        }
-        QuickCliOutcome::Version => {
-            write_stdout(&version_line());
-            std::process::ExitCode::from(EXIT_OK)
-        }
-        QuickCliOutcome::Error(error) => {
-            eprintln!("{}", error.to_line());
-            std::process::ExitCode::from(error.exit_code)
-        }
-        QuickCliOutcome::Invocation(cmd) => run_invocation(&cmd),
-    }
+    run_args(&args)
 }
 
 fn run_mcp_subcommand(args: &[String]) -> std::process::ExitCode {

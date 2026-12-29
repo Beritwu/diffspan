@@ -1,10 +1,10 @@
-# DiffSpan Rust SDK、CLI 与 JSON/JSONL 协议
+# DiffSpan Rust SDK、CLI、JSON/JSONL 与 MCP 协议
 
 [简体中文](../README.zh-CN.md) · [English guide](usage.md) · [可执行样例](../fixtures/request.json)
 
 当前 SDK 协议为 `diff-sdk/1`。底层比较结果、请求字段与错误码沿用
 `diff-engine/1`（`diff-core` 的 `CompareRequest` / `CompareResult` /
-`DirectoryReport`），本文件定义其上的只读 SDK 封装与轻量 CLI 协议。
+`DirectoryReport`），本文件定义其上的只读 SDK 封装、轻量 CLI 协议与 MCP 工具面。
 
 ## 1. 边界与不变式
 
@@ -12,11 +12,20 @@
   不包含第二套比较算法或业务判定。
 - `diff-cli` 只做参数/标准输入输出编解码并调用 `diff-sdk`；不依赖
   `diff-core`/`diff-local`，不维护判定逻辑。
-- 比较协议只读。`CompareResponse.read_only` 恒为 `true`，
-  `CompareResponse.applicable` 恒为 `false`。SDK 中的整理、写回与 vault
-  模块走独立入口，不改变比较响应契约。目录报告内部的
+- 比较/审计类操作只读。`CompareResponse.read_only` 恒为 `true`（SDK 不写入），
+  `CompareResponse.applicable` 恒为 `false`（不提供写回）。目录报告内部的
   `DirectoryReport.read_only` 是输入未修改/摘要证明，和 SDK 操作只读含义不同，
   且 `content_hash_skipped` 时可为 `false`。
+- 写/变更能力不在比较 SDK 内，按语义分为三类，默认路径不写盘：
+  - **只读比较与审计**：`compare`、`batch`、`job`、`storage_scan`、`dup`、`drafts`、`outbound scan` 等，不修改输入。
+  - **可回滚受控写操作**：`diff_plan`、`desktop_organizer_flows` 隔离暂存/恢复、
+    `workbench_hub` / `tree_restore_engine`、`writeback_transaction`、
+    `git_style_organizer`、`outbound_leak_gate` 净化副本、`secret_vault`、
+    `workspace_search_hub` / `watch_monitor` / `index_watch` / `history_store`
+    派生索引与历史库；需显式确认（`--confirm` / `confirm: true`）或对应授权与修订绑定。
+  - **永久不可逆清理**：`backup prune`、`quarantine purge`；物理删除不可回滚，
+    强制要求显式确认（且 `purge` 须先预览取得摘要绑定 `confirmation_token`，
+    `backup prune` 永不删除任意项目唯一可用恢复锚点）。
 - 失败或未知层不得被提升为 `same`/`equivalent`；结果保留 `validate()` 可验证的
   原契约字段。
 - 相同构建、输入和区域设置下，同步比较的判定可复现。异步状态和取消时延取决于调度。
@@ -203,6 +212,21 @@ pub mod wire {
 `Item { schema_version, request_id, item_index, response }`、
 `Finished { schema_version, request_id, status, item_count, error_count, framing_ok }`。
 具体行格式见第 5 节。
+
+### 2.2 Rust SDK v0.1 双构型公共契约（default vs --no-default-features）
+
+Rust SDK 以 Cargo 特性 `directory`（默认开启）区分两种构型。下表中“核心可用”表示该域的主要类型与纯内存/只读 API 在 `--no-default-features` 下即可编译与使用；标为“需 `directory`”的项仅在 `default` 构型提供。所有公开接口在两个构型中保持同名类型与错误码语义一致，避免调用方按构型分叉。
+
+| 能力域 | 公开模块 / API | `--no-default-features` | `default`（启用 `directory`） |
+| --- | --- | --- | --- |
+| 协议比较与批量/任务 | `diff_core::*`, `capabilities`, `compare`, `batch`, `job`, `page`, `wire`, `change_facts`, `html_report`, `proof_bundle`, `rule_contract`, `rule_receipt` | 全可用（`compare_with_observer` 除外） | 全可用；`compare_with_observer` 需 `directory` |
+| 表格投影与三方合并 | `sheet_projection`, `sheet_projection_loaders`, `sheet_projection_text`, `sheet_projection_types`, `diff_plan`, `tree_three_way_merge`, `format_workbench`, `cross_format_alias` | 全可用 | 全可用 |
+| 多稿聚合与事务写回 | `ai_draft_groups`, `draft_retain_merge`, `multi_draft_composer`, `writeback_transaction`, `action_pr_runner`, `ci_verdict_report` | 全可用 | 全可用 |
+| 外发安检、脱敏与本地密钥库 | `outbound_leak_gate`, `leak_detectors`, `leak_text_scan`, `agent_context_guard`, `context_pack`, `secret_vault`, `secret_vault_store`, `dsvault_container` | 全可用 | 全可用 |
+| 本地存储扫描、保护与隔离 | `work_product_guard`, `cleanup_quarantine`, `desktop_organizer_flows`, `app_residual`, `git_style_organizer` | 核心可用 | 核心可用；`storage_scan`, `space_dups` 需 `directory` |
+| 全文检索、实时监听与时光机恢复 | `fts5_extract`, `fts5_search`, `bm25_index`, `searchable_segments`, `candidate_retrieval`, `multi_hop_impact`, `tree_restore_engine` | 核心可用 | 核心可用；`workspace_search_hub`, `workbench_hub`, `workspace_lifecycle`, `watch_monitor`, `index_watch`, `history_store`, `chunks` 需 `directory` |
+
+> 约定：`--no-default-features` 构建仍暴露完整类型、错误码与只读核心算法，用于嵌入轻量环境；依赖目录遍历、监听、索引落盘与恢复锚点的能力统一由 `directory` 特性门控。调用方可通过 `capabilities` 查询当前构型实际启用的能力，而不应硬编码假设。
 
 ## 3. 能力查询（`Capabilities`）
 
@@ -413,3 +437,93 @@ $request = Get-Content -Raw fixtures/request.json | ConvertFrom-Json
 - 分别核对 `data.status`、`data.coverage_state`、`data.changes_truncated` 和分页进度。读完现有条目时，原始计算仍可能只覆盖部分输入。
 - `framing_ok=false` 表示命令格式有误。合法命令也可能返回 `ok=false`，例如任务尚未就绪、游标过期或输入发生变化。程序应检查每条回复的 `error.code`。
 - 创建任务时可在 `options` 设置 `deadline_ms`、`max_total_read_bytes` 和 `max_snapshot_hash_bytes`。普通比较的单文件 `read_bytes` 和 `time_ms` 不约束整棵树的哈希工作量。目录分页不会逐页重扫，只有声明修订的文件无法核对内容漂移。即使 `read_only=true`，仍须检查覆盖缺口。
+
+## 9. 单二进制 `diffspan` 全量 CLI 子命令矩阵
+
+单一二进制 `diffspan` 同时提供只读比较/审计与受控写入子命令。凡涉及写盘、删除、覆盖或恢复的命令，均要求显式 `--confirm`（或先 `--preview` 取令牌再确认），默认不动盘。`diffspan <left> <right>` 为 `compare` 的顶层位置参数简写。`--json` 输出结构化结果；`--redact-paths` 对路径做脱敏。标注“需 `directory`”的子命令在 `--no-default-features` 构型下返回结构化错误并提示启用 `directory` 特性。
+
+| 子命令 | 用法（摘要） | 读写语义 | 构型要求 |
+| --- | --- | --- | --- |
+| `compare` | `diffspan compare <left> <right>`，或 `diffspan <left> <right>`；`--format`, `--mode quick/exact/semantic`, `--key`, `--tol`, `--sheet <name>`, `--html-report <path> [--overwrite-html]`, `--json`, `--print-request` | 严格只读；`--html-report` 仅在显式参数下写报告文件，不修改输入 | 双构型 |
+| `storage` | `diffspan storage [PATH] [--residuals] [--agent-dirs/--no-agent-dirs] [--worktrees/--no-worktrees] [--redact-paths] [--json]` | 严格只读 | 需 `directory` |
+| `clean` | `diffspan clean --preview` | 严格只读；缺少 `--preview` 时退出码 `2` 且不执行任何删除 | 需 `directory` |
+| `vault` | `diffspan vault <init/set/list/delete/rotate/open>`；`diffspan run [opts] -- <cmd>`；`diffspan --open <file.dsvault>` | 本地密钥库操作；`run` / `--open` 仅在进程内解封所需变量，不落盘明文 | 双构型 |
+| `mcp` | `diffspan mcp --root <dir>... [--state-dir <dir>] [--max-response-bytes <n>] [--sensitive-col <col>] [--profile/--tool-profile <high-leverage-5/high-leverage/legacy/full/ds-gateway>]` | 只读工具为主；写工具须逐次 `confirm: true`（见第 10 节） | 双构型（部分工具需 `directory`） |
+| `batch` | `diffspan batch --input <file 或 -> [--json] [--pretty] [--redact-paths]` | 只读批量比较 | 双构型 |
+| `merge` | `diffspan merge <base> <left> <right> [--out <path>] [--mode text/tree] [--apply --confirm] [--json] [--redact-paths]` | 默认仅预览；只有 `--apply --confirm` 才写出合并结果 | 双构型 |
+| `drafts` | `diffspan drafts <PATH...> [--root <dir>] [--json] [--redact-paths]` | 严格只读 | 双构型 |
+| `dup` | `diffspan dup [PATH] [--min-bytes <n>] [--include-hidden] [--json] [--redact-paths]` | 严格只读 | 需 `directory` |
+| `quarantine` | `diffspan quarantine <list/stage/restore/purge> --root <dir> --state-dir <dir> [--path <rel>...] [--id <id>...] [--preview] [--token <tok>] [--confirm] [--json] [--redact-paths]` | `list` 只读；`stage` / `restore` 需 `--confirm`；`restore` 覆盖占用目标须 `--authorize <rel=rev>`（MCP 为 `expected_revisions`），否则 fail closed 且不改盘；`purge` 需先 `--preview` 取令牌再 `--confirm --token <tok>` | 需 `directory` |
+| `search` | `diffspan search <QUERY> --state-dir <dir> [--project <id>] [--register <id> <name> <root> --confirm] [--sync <id> --confirm] [--remove <id> --confirm] [--include-deleted] [--limit <n>] [--json] [--redact-paths]` | 查询只读；注册/同步/移除索引需 `--confirm` | 需 `directory` |
+| `watch` | `diffspan watch <status/poll/reverify> --state-dir <dir> --project <id> [--json] [--redact-paths]` | `status` 只读；`poll` / `reverify` 在 `--state-dir` 下写派生索引状态（绝不写用户工作区文件） | 需 `directory` |
+| `backup` | `diffspan backup <create/list/verify/prune> --state-dir <dir> [--root <dir>] [--anchor-id <id>] [--project <id>] [--label <text>] [--quota-mb <n>] [--confirm] [--json] [--redact-paths]` | `list` / `verify` 只读；`create` / `prune` 需 `--confirm`；永不删除唯一可用恢复锚点 | 需 `directory` |
+| `restore` | `diffspan restore <preview/apply> --state-dir <dir> --anchor-id <id> --dest <dir> [--scope full/subtree/selected] [--prefix <rel>] [--path <rel>...] [--authorize <rel=rev>...] [--confirm] [--json] [--redact-paths]` | `preview` 只读；`apply` 需 `--confirm`；覆盖已有文件须 `--authorize <rel=rev>` | 需 `directory` |
+| `outbound` | `diffspan outbound scan <PATH...> [...]`；`diffspan outbound sanitize <INPUT> --out <OUTPUT> --confirm [--overwrite] [--allow-hidden-content <cat> --reason <text>] [...]` | `scan` 严格只读，发现阻断项（`passed: false`）时 fail-closed：CLI 退出码 `1` 并报告 `"ok": false, "passed": false, "gate_passed": false`（MCP `diffspan_outbound_check` 报告 `"ok": false, "passed": false, "gate_passed": false` 且 `isError: true`）；`sanitize` 写独立脱敏副本、绝不改原件；密钥与 PII 永不可豁免 | 双构型 |
+
+## 10. MCP 协议：26 个独立工具与 5 个 Profile 权限矩阵
+
+`diffspan mcp` 通过 stdio 提供 JSON-RPC 2.0 MCP 服务。`tools/list` 与 `tools/call` 使用同一套 Profile 过滤，保证列出即许可、调用必一致；越权调用返回 JSON-RPC `-32601`，并在 `error.data` 中携带 `abort_reason: "tool_profile_denied"`。`--profile` 与 `--tool-profile` 等价，二者同时传入时退出码 `2`。各 Profile 的工具集合如下（同一工具可在多个 Profile 中出现，独立工具去重后共 **26 个**）：
+
+| Profile | 工具数 | 工具集合 | 说明 |
+| --- | --- | --- | --- |
+| `legacy` | 11 | `compare_files`, `compare_csv`, `compare_directories`, `capabilities`, `next_page`, `cancel`, `release`, `context_pack`, `context_pack_continue`, `search_candidates`, `impact_trace` | 兼容旧客户端；无 `--state-dir` 时的默认 Profile |
+| `high-leverage` | 8 | `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup`, `diffspan_dup`, `diffspan_search`, `diffspan_outbound_check` | 全部为只读工具 |
+| `high-leverage-5` | 10 | 上述 8 个只读工具 + `diffspan_canvas_render`, `diffspan_canvas_read_annotations` | 带 `--state-dir` 时的默认最小权限 Profile；绝不含任何写/删工具 |
+| `full` | 23 | 11 个 legacy + 8 个 high-leverage + 2 个 canvas + 2 个受控写工具 `diffspan_quarantine`, `diffspan_restore` | 完整本机能力集 |
+| `ds-gateway` | 15 | 8 个 high-leverage + 3 个 `@ds` 网关工具 `ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks` + 2 个 canvas + 2 个受控写工具 `diffspan_quarantine`, `diffspan_restore` | 面向上下文脱敏与受控回填 |
+
+> 全局独立工具总数：**26 个**（11 legacy + 8 high-leverage + 2 canvas + 3 `@ds` 网关 + 2 受控写工具）。
+
+### 10.1 安全边界与通用约定
+
+- 所有工具遵守 `allowed_roots` 边界，拒绝 symlink/reparse 点与 `..` 越界路径。
+- 阻止访问 `.env`、`.dsvault`、`.pem`、`.key` 等敏感路径/文件。
+- 支持 `redact_paths` 对返回路径脱敏，并以 `max_response_bytes` 限制单次响应体积。
+- 输出格式统一支持 `format: "markdown"` 与 `format: "json"`。
+- 任何工具都不得回传原始敏感值或密钥明文；命中只返回定位与分类。
+- `diffspan_outbound_check` 在 `default` 与 `--no-default-features` 双构型下均可完整运行。
+- `diffspan_storage`、`diffspan_cleanup`、`diffspan_dup`、`diffspan_search`、`diffspan_quarantine`、`diffspan_restore` 在 `--no-default-features` 下返回结构化 JSON-RPC `-32603`，`error.data` 携带 `abort_reason: "feature_disabled"` 与 `feature: "directory"`。
+
+### 10.2 受控写工具确认协议
+
+- `diffspan_quarantine`
+  - `list`、`preview_stage`、`preview_purge` 为只读操作。
+  - `stage`、`restore` 强制 `confirm: true`，未提供即拒绝。
+  - `restore` 恢复至已占用目标时，必须为每个冲突路径提供逐路径匹配的 `expected_revisions`；否则 fail closed 且不改盘。
+  - `purge` 强制 `confirm: true` 且必须携带 `preview_purge` 返回的 `confirmation_token`。
+  - `stage`、`restore`、`purge` 成功执行后返回 `read_only: false, mutated: true`。
+  - 返回三口径 `PurgeReceipt`（计划/已删/未删）。若发生 `ledger_write_failed`，在 `-32603` 的 `error.data.receipt` 中完整保留已删清单，避免状态丢失。
+  - 混合保护目录整夹锁定，不做部分删除。
+- `diffspan_restore`
+  - `list_anchors`、`preview` 为只读；`preview` 返回 `conflict_revisions` 供后续授权使用。
+  - 锚点所有权按 `allowed_roots` 校验；位于根外的锚点 fail closed 并返回 `anchor_outside_allowed_roots`。
+  - `apply` 强制 `confirm: true`，且 `dest` 必须位于 `allowed_roots` 内；成功执行后返回 `read_only: false, mutated: true`。
+  - 覆盖已有文件时，必须为每个冲突路径提供逐路径匹配的 `expected_revisions`。
+
+### 10.3 调用示例（JSON-RPC `tools/call`）
+
+示例 1：`diffspan_outbound_check`（只读，双构型可用）
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diffspan_outbound_check","arguments":{"paths":["docs/notes.md"],"format":"json","redact_paths":true}}}
+```
+
+示例 2：`diffspan_quarantine` 先 `preview_purge` 取令牌，再 `purge` 确认
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diffspan_quarantine","arguments":{"action":"preview_purge","root":"<allowed-root>","state_dir":"<state-dir>"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diffspan_quarantine","arguments":{"action":"purge","root":"<allowed-root>","state_dir":"<state-dir>","confirm":true,"confirmation_token":"<token-from-preview>"}}}
+```
+
+示例 3：`diffspan_restore` 先 `preview` 获取冲突修订，再 `apply` 授权覆盖
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diffspan_restore","arguments":{"action":"preview","state_dir":"<state-dir>","anchor_id":"<anchor-id>","dest":"<dest-under-allowed-root>"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"diffspan_restore","arguments":{"action":"apply","state_dir":"<state-dir>","anchor_id":"<anchor-id>","dest":"<dest-under-allowed-root>","confirm":true,"expected_revisions":{"relative/path.txt":"<rev-from-preview>"}}}}
+```

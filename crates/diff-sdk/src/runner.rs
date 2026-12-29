@@ -1242,6 +1242,26 @@ fn compare_calamine_workbook_semantic(
     };
     let mut all_sheets: BTreeSet<String> = left_sheets.clone();
     all_sheets.extend(right_sheets.iter().cloned());
+    if let Some(target_sheet) = request
+        .rules
+        .container_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !left_sheets.contains(target_sheet) && !right_sheets.contains(target_sheet) {
+            mark_structured_failure(
+                &mut res,
+                ErrorCode::InvalidRule,
+                format!("worksheet `{target_sheet}` not found in either workbook"),
+                Side::Left,
+                ByteSpan::new(0, 0),
+                true,
+            );
+            return res;
+        }
+        all_sheets = std::iter::once(target_sheet.to_string()).collect();
+    }
 
     let append_unkeyed_sheet_changes =
         |sheet_name: &str,
@@ -1768,12 +1788,33 @@ fn compare_xlsx_semantic(
                             format!("malformed xlsx input: {e:?}"),
                         )
                     })?;
-                    let sheet = wb.sheets.first().ok_or_else(|| {
-                        (
-                            ErrorCode::DecodeError,
-                            "xlsx workbook has no worksheets".to_string(),
-                        )
-                    })?;
+                    let sheet = if let Some(target_sheet) = request
+                        .rules
+                        .container_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        wb.sheets
+                            .iter()
+                            .find(|s| s.name == target_sheet)
+                            .ok_or_else(|| {
+                                (
+                                    ErrorCode::InvalidRule,
+                                    format!(
+                                        "worksheet `{target_sheet}` not found in {} workbook",
+                                        side.as_str()
+                                    ),
+                                )
+                            })?
+                    } else {
+                        wb.sheets.first().ok_or_else(|| {
+                            (
+                                ErrorCode::DecodeError,
+                                "xlsx workbook has no worksheets".to_string(),
+                            )
+                        })?
+                    };
                     project_workbook_sheet(sheet, None, &key_cols).map_err(|e| {
                         (
                             ErrorCode::InvalidRule,
@@ -1973,10 +2014,36 @@ fn compare_xlsx_semantic(
         res.coverage.reason = Some(GapReason::Cancelled);
         return res;
     }
-    let partial = !report.uncovered_formula_sheets.is_empty();
+    let requested_sheet = request
+        .rules
+        .container_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(target) = requested_sheet {
+        if !report.sheets.iter().any(|s| s.name == target) {
+            mark_structured_failure(
+                &mut res,
+                ErrorCode::InvalidRule,
+                format!("worksheet `{target}` not found in either workbook"),
+                Side::Left,
+                ByteSpan::new(0, 0),
+                true,
+            );
+            return res;
+        }
+    }
+    let uncovered_formula_sheets: Vec<String> = report
+        .uncovered_formula_sheets
+        .iter()
+        .filter(|name| requested_sheet.is_none_or(|target| name.as_str() == target))
+        .cloned()
+        .collect();
+    let partial = !uncovered_formula_sheets.is_empty();
     let mut all_changes: Vec<Change> = report
         .cell_diffs
         .iter()
+        .filter(|c| requested_sheet.is_none_or(|target| c.sheet == target))
         .map(|c| {
             let kind = match c.kind {
                 CellDiffKind::LeftOnly => ChangeKind::LeftOnly,
@@ -1998,7 +2065,11 @@ fn compare_xlsx_semantic(
             ch
         })
         .collect();
-    for s in &report.sheets {
+    for s in report
+        .sheets
+        .iter()
+        .filter(|s| requested_sheet.is_none_or(|target| s.name == target))
+    {
         if matches!(
             s.status,
             SheetDiffStatus::LeftOnly | SheetDiffStatus::RightOnly
@@ -2019,11 +2090,18 @@ fn compare_xlsx_semantic(
             all_changes.push(ch);
         }
     }
-    let eq = report.equivalent
-        && !partial
-        && all_changes
-            .iter()
-            .all(|c| c.importance == Importance::Minor);
+    let eq = if requested_sheet.is_some() {
+        !partial
+            && all_changes
+                .iter()
+                .all(|c| c.importance == Importance::Minor)
+    } else {
+        report.equivalent
+            && !partial
+            && all_changes
+                .iter()
+                .all(|c| c.importance == Importance::Minor)
+    };
     finish_structured_semantic(
         request,
         &mut res,

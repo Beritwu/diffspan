@@ -223,3 +223,132 @@ fn storage_and_clean_help_and_errors() {
     let unknown = run_diffspan(&["storage", ".", "--bogus"]);
     assert_eq!(unknown.status.code(), Some(2));
 }
+
+fn create_linked_worktree(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).ok()?;
+    let run = |args: &[&str]| -> bool {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    if !run(&["init", "-q"]) {
+        return None;
+    }
+    if !run(&["config", "user.email", "diffspan@example.invalid"]) {
+        return None;
+    }
+    if !run(&["config", "user.name", "DiffSpan Test"]) {
+        return None;
+    }
+    std::fs::write(repo.join("README.md"), b"fixture\n").ok()?;
+    if !run(&["add", "README.md"]) {
+        return None;
+    }
+    if !run(&["commit", "-q", "-m", "fixture"]) {
+        return None;
+    }
+    let linked = root.join("linked-worktree");
+    let linked_arg = linked.to_str()?;
+    if !run(&["worktree", "add", "-q", "--detach", linked_arg]) {
+        return None;
+    }
+    Some(linked)
+}
+
+#[test]
+fn storage_default_includes_agent_findings_and_worktrees() {
+    let temp = TempDir::new("storage_default_includes_agent_findings_and_worktrees");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join(".codex")).expect("create .codex");
+    std::fs::write(root.join(".codex/auth.json"), b"{}").expect("write auth fixture");
+    let linked = create_linked_worktree(root);
+
+    let root_arg = root.to_str().expect("utf-8 root");
+    let output = run_diffspan(&["storage", root_arg, "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout_text(&output)).expect("parse storage json");
+    let agent_findings = report["agent_findings"]
+        .as_array()
+        .expect("agent_findings array");
+    assert!(
+        !agent_findings.is_empty(),
+        "expected agent findings: {report}"
+    );
+    let worktrees = report["worktrees"].as_array().expect("worktrees array");
+    if linked.is_some() {
+        assert!(
+            !worktrees.is_empty(),
+            "expected linked worktree findings: {report}"
+        );
+    }
+}
+
+#[test]
+fn storage_and_clean_honor_no_agent_dirs_and_no_worktrees() {
+    let temp = TempDir::new("storage_and_clean_honor_no_agent_dirs_and_no_worktrees");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join(".codex")).expect("create .codex");
+    std::fs::write(root.join(".codex/auth.json"), b"{}").expect("write auth fixture");
+    let _ = create_linked_worktree(root);
+    let root_arg = root.to_str().expect("utf-8 root");
+
+    let invocations: [&[&str]; 2] = [
+        &[
+            "storage",
+            root_arg,
+            "--no-agent-dirs",
+            "--no-worktrees",
+            "--json",
+        ],
+        &[
+            "clean",
+            "--preview",
+            root_arg,
+            "--no-agent-dirs",
+            "--no-worktrees",
+            "--json",
+        ],
+    ];
+    for args in invocations {
+        let output = run_diffspan(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout_text(&output)).expect("parse json report");
+        assert_eq!(report["agent_findings"], serde_json::json!([]));
+        assert_eq!(report["worktrees"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn storage_rejects_conflicting_agent_and_worktree_flags() {
+    let temp = TempDir::new("storage_rejects_conflicting_agent_and_worktree_flags");
+    let root_arg = temp.path().to_str().expect("utf-8 root");
+    let invocations: [&[&str]; 2] = [
+        &["storage", root_arg, "--agent-dirs", "--no-agent-dirs"],
+        &["storage", root_arg, "--worktrees", "--no-worktrees"],
+    ];
+    for args in invocations {
+        let output = run_diffspan(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -4441,4 +4441,51 @@ mod tests {
         assert!(pages[0].diagnostic.is_none());
         assert!(pages[0].text.contains("Quarterly Report"));
     }
+
+    #[test]
+    fn pure_chinese_contract_docx_detects_clause_and_amount_changes_and_matches_identical() {
+        const HEADER: &str = r#"<w:hdr><w:p><w:r><w:t>技术服务合同</w:t></w:r></w:p></w:hdr>"#;
+        const STYLES: &str = r#"<w:styles/>"#;
+        let doc_a = r#"<w:document><w:body><w:p><w:r><w:t>甲方同意向乙方支付服务费用共计人民币拾万元整，并于签约后七日内完成交付。</w:t></w:r></w:p></w:body></w:document>"#;
+        let doc_c = r#"<w:document><w:body><w:p><w:r><w:t>甲方同意向乙方支付服务费用共计人民币贰拾万元整，并于签约后十五日内完成交付。</w:t></w:r></w:p></w:body></w:document>"#;
+
+        let a = doc_bytes(doc_a, HEADER, STYLES);
+        let a_copy = doc_bytes(doc_a, HEADER, STYLES);
+        let c = doc_bytes(doc_c, HEADER, STYLES);
+
+        let identical = diff_docx(&a, &a_copy, &DocumentExtractLimits::default());
+        assert!(identical.visible_text_equivalent);
+        assert_eq!(identical.coverage, DocumentCoverage::Complete);
+        assert!(
+            identical
+                .part_diffs
+                .iter()
+                .all(|part| part.status == "identical"),
+            "all document parts should be identical"
+        );
+
+        let changed = diff_docx(&a, &c, &DocumentExtractLimits::default());
+        assert!(!changed.visible_text_equivalent);
+        assert!(!changed.original_bytes_equivalent);
+        assert_eq!(changed.coverage, DocumentCoverage::Complete);
+        let text_changed: Vec<_> = changed
+            .part_diffs
+            .iter()
+            .filter(|part| part.visible_text_differs)
+            .collect();
+        assert_eq!(
+            text_changed.len(),
+            1,
+            "only word/document.xml should report a visible text change"
+        );
+        assert_eq!(text_changed[0].part_name, "word/document.xml");
+        assert!(
+            matches!(
+                text_changed[0].status.as_str(),
+                "text_differs" | "text_and_structure_differs"
+            ),
+            "unexpected status for changed pure-Chinese document.xml: {}",
+            text_changed[0].status
+        );
+    }
 }

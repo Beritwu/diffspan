@@ -2019,8 +2019,7 @@ fn walk_live_dir(
     }
     let entries = match fs::read_dir(abs) {
         Ok(entries) => entries,
-        Err(err) => {
-            let _is_locked = crate::is_file_locked_or_sharing_error(&err);
+        Err(_) => {
             out.unreadable_dirs.push(rel.to_string());
             return;
         }

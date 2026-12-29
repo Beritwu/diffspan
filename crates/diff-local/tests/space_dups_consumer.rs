@@ -252,10 +252,11 @@ fn space_tree_and_duplicates_match_real_files() {
     );
     assert_eq!(group.reclaimable_min_bytes, expected_shared);
     assert_eq!(group.reclaimable_max_bytes, expected_shared);
-    // Scanned records carry no hint digests, so the group revision falls back
-    // to the empty-content anchor; assert the documented fallback rather than
-    // a content fingerprint the producer never computed.
-    assert_eq!(group.content_revision, ContentRevision::of_bytes(&[]));
+    // B-15: discover_exact_duplicates now computes and records the real
+    // full-file BLAKE3 content revision rather than falling back to the
+    // empty-input digest.
+    assert_eq!(group.content_revision, ContentRevision::of_bytes(shared_a));
+    assert_ne!(group.content_revision, ContentRevision::of_bytes(&[]));
 
     // Same-named files with different bytes must never be conflated, even
     // though `a/data.bin` and `b/data.bin` share a filename and a size.

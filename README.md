@@ -14,13 +14,21 @@
 
 **DiffSpan** is a deterministic Rust engine for two high-frequency agent jobs:
 
-- **Read-only storage & cleanup preview** for AI agent workspaces (`.codex`,
-  `.claude`, linked Git worktrees, caches) and cross-platform app residuals,
-  with hard credential protection. CLI: `diffspan storage`,
-  `diffspan clean --preview`. MCP: `diffspan_storage`, `diffspan_cleanup`.
-- **Deterministic structured diff & verification** for real-world files,
-  documents, CSV, XLSX, JSON, and directories. CLI: `diffspan`. MCP:
-  `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`.
+- **Read-only storage, duplicate & quarantine preview** for AI agent
+  workspaces (`.codex`, `.claude`, linked Git worktrees, caches) and
+  cross-platform app residuals, with hard credential protection. CLI:
+  `diffspan storage`, `diffspan clean --preview`, `diffspan dup`,
+  `diffspan quarantine`; MCP: `diffspan_storage`, `diffspan_cleanup`,
+  `diffspan_dup`, and opt-in `diffspan_quarantine` on the `full` /
+  `ds-gateway` profiles.
+- **Deterministic structured diff, search, drafts, backup/restore &
+  outbound leak check** for real-world files, documents, CSV, XLSX, JSON,
+  and directories. CLI: `diffspan compare`, `diffspan batch`,
+  `diffspan merge`, `diffspan drafts`, `diffspan search`,
+  `diffspan watch`, `diffspan backup`, `diffspan restore`,
+  `diffspan outbound`; MCP: `diffspan_diff`, `diffspan_investigate`,
+  `diffspan_drafts`, `diffspan_search`, `diffspan_outbound_check`, and
+  opt-in `diffspan_restore` on the `full` / `ds-gateway` profiles.
 
 It compares bytes and structured content, reports where evidence is
 incomplete, and exposes a native MCP stdio server. Upper layers add fail-closed
@@ -82,6 +90,28 @@ means different/partial/failed, `2` means usage error.
 `diffspan clean` without `--preview` is refused and modifies nothing. Both
 commands are strictly read-only previews.
 
+#### Full `diffspan` CLI subcommand matrix
+
+| Subcommand | Purpose | Safety gate |
+| --- | --- | --- |
+| `compare <left> <right>` (or positional `<left> <right>`) | Structured diff of files, documents, CSV, XLSX, JSON | Read-only (default) |
+| `storage` | Scan agent dirs, worktrees, residuals | Read-only |
+| `clean --preview` | Preview cleanup buckets | Read-only; without `--preview` refused |
+| `dup` | Bounded exact duplicate discovery | Read-only |
+| `drafts` | Group competing drafts and block unsafe removal | Read-only |
+| `batch` | Batch comparison jobs | Read-only (writes JSON to stdout) |
+| `merge` | Three-way merge with conflict report | Read-only unless write gate |
+| `search` | Authorized workspace FTS5 search | Query is read-only; `--register` / `--sync` / `--remove` write index state and require `--confirm` |
+| `watch` | Watch paths and report changes | `status` is read-only; `poll` / `reverify` update derived index state under `--state-dir` |
+| `backup` | Create / list / verify / prune backups | `list` / `verify` are read-only; `create` / `prune` require `--confirm` (never deletes sole usable anchor) |
+| `restore` | Preview or restore backup | Preview is read-only; `apply` requires `--confirm` (and `--authorize <rel=rev>` to overwrite existing files) |
+| `quarantine` | List / stage / restore / purge quarantine | Read-only `list`; `stage` / `restore` / `purge` require `--confirm`; `restore` overwriting occupied targets requires `--authorize <rel=rev>`; `purge` requires `--token` |
+| `outbound` | Pre-share leak & hidden-content scan | `scan` is read-only (exits 1 fail-closed on findings); `sanitize` writes a separate clean copy and requires `--confirm` (never modifies input) |
+| `vault` / `run` / `--open` | Vault-backed execution / open helper | Local encrypted vault operations; `run` / `--open` unseal in memory without writing plaintext to disk |
+| `mcp` | Start MCP server (stdio) | Read-only tools by default |
+
+Commands that operate on directories require the `directory` Cargo feature.
+
 ### JSON protocol (`diff-cli`)
 
 ```sh
@@ -142,14 +172,22 @@ Optional flags: `--state-dir`, `--max-response-bytes`, `--sensitive-col` /
 
 | `--tool-profile` | Tools |
 | --- | --- |
-| `legacy` (default without `--state-dir`) | `compare_files`, `compare_csv`, `compare_directories`, `capabilities`, `next_page`, `cancel`, `release`, `context_pack`, `context_pack_continue`, `search_candidates`, `impact_trace` |
-| `high-leverage` | `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup` |
-| `high-leverage-5` (default with `--state-dir`) | the five high-leverage tools plus `diffspan_canvas_render`, `diffspan_canvas_read_annotations` |
-| `full` | all 11 legacy tools plus the five high-leverage tools and both canvas tools |
-| `ds-gateway` | the five high-leverage tools plus `ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks`, and both canvas tools |
+| `legacy` (default without `--state-dir`) | 11 tools: `compare_files`, `compare_csv`, `compare_directories`, `capabilities`, `next_page`, `cancel`, `release`, `context_pack`, `context_pack_continue`, `search_candidates`, `impact_trace` |
+| `high-leverage` | 8 read-only tools: `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup`, `diffspan_dup`, `diffspan_search`, `diffspan_outbound_check` |
+| `high-leverage-5` (default with `--state-dir`) | 10 tools: all 8 read-only high-leverage tools plus `diffspan_canvas_render`, `diffspan_canvas_read_annotations` (minimum-privilege default, zero write/delete tools) |
+| `full` | 23 tools: all 11 legacy tools + 8 high-leverage read-only tools + 2 canvas tools + 2 controlled write tools (`diffspan_quarantine`, `diffspan_restore`) |
+| `ds-gateway` | 15 tools: 8 high-leverage read-only tools + 3 `@ds` gateway tools (`ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks`) + 2 canvas tools + 2 controlled write tools (`diffspan_quarantine`, `diffspan_restore`) |
 
-Unknown tool names are rejected. Write tools exist only on the `ds-gateway`
-profile and still require the gateway's approval path.
+Unknown tool names are rejected. `--profile` and `--tool-profile` are
+equivalent aliases; passing both together exits with code `2`. `tools/list`
+and `tools/call` enforce the exact same allowlist (`-32601`
+`tool_profile_denied` otherwise). Write tools (`diffspan_quarantine`,
+`diffspan_restore`, `write_rehydrated`, `undo_rehydrated_hunks`) are excluded
+from `legacy`, `high-leverage`, and `high-leverage-5`, and require explicit
+confirmation (`confirm: true`, digest-bound `confirmation_token` for purge,
+per-path `expected_revisions` for overwrite restore, or host-signed approval
+for `@ds` gateway). `diffspan_outbound_check` works in both default and
+`--no-default-features` builds and never returns raw secret plaintext.
 
 `diffspan_storage` and `diffspan_cleanup` are strictly **read-only previews**
 inside the authorized roots. They return one-call compact conclusions with
@@ -198,7 +236,7 @@ Safety rules that callers can rely on:
 - Formula differences that cannot be evaluated are reported as uncovered, not equivalent.
 - Draft removal is blocked when unique paragraphs, line order, or multiplicity would be lost, or when a `SubstantiveRewrite` slot is unconfirmed.
 - Office cleanup coverage inspects `word/media/`, `xl/media/`, `ppt/media/`, drawings, charts, macros, and formulas. Incomplete structural coverage blocks automated deletion.
-- Organizer and quarantine flows refuse symlink/reparse traversal, journal mutations, and restore bytes through undo.
+- Organizer and quarantine flows refuse symlink/reparse traversal; they journal mutations before moving files and verify restored bytes through undo.
 - Work-product guards protect model/checkpoint weights, experiment outputs, design/CAD/source assets, and generated media before cache rules; candidate cache directories are audited and re-verified before cleanup.
 - Exact duplicate detection prefers content revisions and physical file identity, accounting hardlinked aliases once.
 - The residual app-cache scanner covers Windows, macOS, and Linux app-cache conventions read-only, redacts all host paths, and never preselects active app data or protected system/personal directories.
@@ -212,7 +250,7 @@ Safety rules that callers can rely on:
 | --- | --- |
 | Core engine | `diff-core`, `diff-formats`, `diff-local`, `diff-plan`, `diff-mcp` |
 | Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, `work_product_guard`, `app_residual`, `storage_scan`, `cleanup_quarantine`, vault/sync helpers, workbench/pilot |
-| Front ends | `diff-cli`, `diffspan` (`mcp`, `storage`, `clean --preview`), `diff-plan-cli` |
+| Front ends | `diffspan` (`compare`, `storage`, `clean --preview`, `dup`, `drafts`, `batch`, `merge`, `search`, `watch`, `backup`, `restore`, `quarantine`, `outbound`, `vault`/`run`/`--open`, `mcp`), protocol frontend `diff-cli`, `diff-plan-cli` |
 | Agent companions | `skills/` (`diffspan-storage-cleanup`, `diffspan-verify`, pre-delete hook, client setup snippets) |
 
 Details, feature flags, and the write/read split are in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -233,11 +271,14 @@ Supported `op` values: `merge_preview`, `patch_preview`, `plan_approval`,
 ## Development
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check --workspace --locked
+cargo clippy --no-deps --locked -p diff-mcp -p diff-cli -p diff-sdk --all-targets -- -D warnings
+rustfmt --edition 2021 --check --config skip_children=true <changed-file.rs>
 cargo test --workspace --locked
-cargo test --workspace --all-features --locked
+cargo test --workspace --no-default-features --locked
 ```
+
+`-- -D warnings` is enforced on touched crates/files while pre-existing workspace warnings remain tracked.
 
 [Contributing](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.md) · [Report an issue](https://github.com/Beritwu/diffspan/issues/new/choose)
 

@@ -1,4 +1,7 @@
-//! Integration coverage for Stage 2 Items 11, 12 and 13 in
+//! Integration coverage for Stage 2 workbench hub items.
+#![cfg(feature = "directory")]
+
+//! Detailed Stage 2 Items 11, 12 and 13 scenarios in
 //! `diff_sdk::workbench_hub`.
 //!
 //! * Item 11: two-pass ingestion emits exact old/new transitions, unified

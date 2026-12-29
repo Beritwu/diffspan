@@ -547,6 +547,10 @@ pub struct PurgeReceipt {
     /// Summary of the persisted savings ledger after recording this purge, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_summary: Option<PurgeLedgerSummary>,
+    /// Diagnostic warning recorded when the purge succeeded on disk and in the
+    /// quarantine journal, but persisting the long-term savings ledger failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_warning: Option<String>,
 }
 
 /// Three-metric space release accounting shared across feature builds.
@@ -2905,6 +2909,7 @@ impl QuarantineSandboxExecutor {
             ledger_path: None,
             ledger_event_id: None,
             ledger_summary: None,
+            ledger_warning: None,
         })
     }
 

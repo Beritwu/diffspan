@@ -1265,49 +1265,61 @@ where
         // fingerprint hint are evidence of a broken digest, never duplicates,
         // so the group is flagged and nothing is marked reclaimable.
         let mut consumed = vec![false; byte_clusters.len()];
-        for i in 0..byte_clusters.len() {
-            if consumed[i] {
+        let mut clusters_by_hint: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (cluster_idx, (_bytes, members)) in byte_clusters.iter().enumerate() {
+            if members.is_empty() {
                 continue;
             }
-            let hint = match &records[byte_clusters[i].1[0]].hint_digest {
-                Some(h) => h.clone(),
-                None => continue,
-            };
-            for j in (i + 1)..byte_clusters.len() {
-                if consumed[j] {
-                    continue;
-                }
-                if records[byte_clusters[j].1[0]].hint_digest != Some(hint.clone()) {
-                    continue;
-                }
-                consumed[i] = true;
-                consumed[j] = true;
-                let members: Vec<(String, DuplicateDisposition)> = byte_clusters[i]
-                    .1
-                    .iter()
-                    .chain(byte_clusters[j].1.iter())
-                    .map(|&m| {
-                        (
-                            records[m].rel_path.clone(),
-                            DuplicateDisposition::SuspectedFingerprintCollision,
-                        )
-                    })
-                    .collect();
-                groups.push(DuplicateGroup {
-                    size_bytes: size,
-                    content_revision: hint.clone(),
-                    retained_original: members[0].0.clone(),
-                    members,
-                    reclaimable_min_bytes: 0,
-                    reclaimable_max_bytes: 0,
-                });
-                break;
+            if let Some(hint) = &records[members[0]].hint_digest {
+                clusters_by_hint
+                    .entry(hint.as_str().to_string())
+                    .or_default()
+                    .push(cluster_idx);
             }
+        }
+        for (_hint_key, cluster_indices) in clusters_by_hint {
+            if cluster_indices.len() < 2 {
+                continue;
+            }
+            let Some(hint) = records[byte_clusters[cluster_indices[0]].1[0]]
+                .hint_digest
+                .clone()
+            else {
+                continue;
+            };
+            for &cluster_idx in &cluster_indices {
+                consumed[cluster_idx] = true;
+            }
+            let mut members: Vec<(String, DuplicateDisposition)> = Vec::new();
+            for &cluster_idx in &cluster_indices {
+                for &m in &byte_clusters[cluster_idx].1 {
+                    members.push((
+                        records[m].rel_path.clone(),
+                        DuplicateDisposition::SuspectedFingerprintCollision,
+                    ));
+                }
+            }
+            groups.push(DuplicateGroup {
+                size_bytes: size,
+                content_revision: hint,
+                retained_original: members[0].0.clone(),
+                members,
+                reclaimable_min_bytes: 0,
+                reclaimable_max_bytes: 0,
+            });
         }
 
         // Byte-identical clusters become reclaimable duplicate groups.
-        for (cluster_idx, (_bytes, members)) in byte_clusters.into_iter().enumerate() {
+        for (cluster_idx, (bytes, members)) in byte_clusters.into_iter().enumerate() {
             if consumed[cluster_idx] || members.len() < 2 {
+                continue;
+            }
+            let content_revision = ContentRevision::of_bytes(&bytes);
+            if size > 0 && content_revision == ContentRevision::of_bytes(&[]) {
+                unverified.push(format!(
+                    "refusing to emit duplicate group for non-empty {size}-byte cluster: in-memory BLAKE3 revision equals the empty-input digest"
+                ));
+                complete = false;
                 continue;
             }
             let retained = members[0];
@@ -1364,11 +1376,6 @@ where
             }
             let min = reclaimable_allocated;
             let max = reclaimable_allocated;
-            let content_revision = members
-                .iter()
-                .filter_map(|&m| records[m].hint_digest.clone())
-                .next()
-                .unwrap_or_else(|| ContentRevision::of_bytes(&[]));
             groups.push(DuplicateGroup {
                 size_bytes: size,
                 content_revision,
@@ -1378,6 +1385,518 @@ where
                 reclaimable_max_bytes: max,
             });
         }
+    }
+
+    DuplicateScanReport {
+        groups,
+        unverified_or_drifted: unverified,
+        complete,
+    }
+}
+
+/// Default aggregate read budget for [`discover_exact_duplicates_streaming`]:
+/// 256 MiB across all file reads performed by a single scan call.
+pub const DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+enum ByteCompareOutcome {
+    Equal,
+    Different,
+    Error,
+    BudgetExceeded,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_duplicate_candidates(
+    root: &Path,
+    left_rel: &str,
+    right_rel: &str,
+    expected_len: u64,
+    max_total_read_bytes: u64,
+    total_bytes_read: &mut u64,
+    buf_left: &mut [u8],
+    buf_right: &mut [u8],
+    unverified: &mut Vec<String>,
+) -> ByteCompareOutcome {
+    use std::io::Read;
+
+    let mut left = match fs::File::open(root.join(left_rel)) {
+        Ok(file) => file,
+        Err(err) => {
+            unverified.push(format!("{left_rel}: open failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+    };
+    let mut right = match fs::File::open(root.join(right_rel)) {
+        Ok(file) => file,
+        Err(err) => {
+            unverified.push(format!("{right_rel}: open failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+    };
+    match left.metadata() {
+        Ok(meta) if meta.len() == expected_len => {}
+        Ok(meta) => {
+            unverified.push(format!(
+                "{left_rel}: length {} during comparison, expected {expected_len}",
+                meta.len()
+            ));
+            return ByteCompareOutcome::Error;
+        }
+        Err(err) => {
+            unverified.push(format!("{left_rel}: metadata failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+    }
+    match right.metadata() {
+        Ok(meta) if meta.len() == expected_len => {}
+        Ok(meta) => {
+            unverified.push(format!(
+                "{right_rel}: length {} during comparison, expected {expected_len}",
+                meta.len()
+            ));
+            return ByteCompareOutcome::Error;
+        }
+        Err(err) => {
+            unverified.push(format!("{right_rel}: metadata failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+    }
+
+    let mut remaining = expected_len;
+    while remaining > 0 {
+        let chunk = remaining.min(buf_left.len().min(buf_right.len()) as u64) as usize;
+        if total_bytes_read.saturating_add((chunk as u64).saturating_mul(2)) > max_total_read_bytes
+        {
+            return ByteCompareOutcome::BudgetExceeded;
+        }
+        if let Err(err) = left.read_exact(&mut buf_left[..chunk]) {
+            unverified.push(format!("{left_rel}: read failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+        *total_bytes_read = total_bytes_read.saturating_add(chunk as u64);
+        if let Err(err) = right.read_exact(&mut buf_right[..chunk]) {
+            unverified.push(format!("{right_rel}: read failed: {err}"));
+            return ByteCompareOutcome::Error;
+        }
+        *total_bytes_read = total_bytes_read.saturating_add(chunk as u64);
+        if buf_left[..chunk] != buf_right[..chunk] {
+            return ByteCompareOutcome::Different;
+        }
+        remaining -= chunk as u64;
+    }
+    ByteCompareOutcome::Equal
+}
+
+fn duplicate_content_revision_from_blake3_digest(digest: &[u8; 32]) -> ContentRevision {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(&mut hex, "{byte:02x}").expect("writing hex digest into a String cannot fail");
+    }
+    ContentRevision(format!("blake3:{hex}"))
+}
+
+fn finalize_duplicate_groups_for_size(
+    records: &[SpaceFileRecord],
+    size: u64,
+    clusters: &[(ContentRevision, Vec<usize>)],
+    unverified: &mut Vec<String>,
+    complete: &mut bool,
+) -> Vec<DuplicateGroup> {
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+
+    // Hint-digest collisions: distinct byte contents sharing one
+    // fingerprint hint are evidence of a broken digest, never duplicates,
+    // so the group is flagged and nothing is marked reclaimable.
+    let mut consumed = vec![false; clusters.len()];
+    let mut clusters_by_hint: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (cluster_idx, (_full_revision, members)) in clusters.iter().enumerate() {
+        if members.is_empty() {
+            continue;
+        }
+        if let Some(hint) = &records[members[0]].hint_digest {
+            clusters_by_hint
+                .entry(hint.as_str().to_string())
+                .or_default()
+                .push(cluster_idx);
+        }
+    }
+    for (_hint_key, cluster_indices) in clusters_by_hint {
+        if cluster_indices.len() < 2 {
+            continue;
+        }
+        let Some(hint) = records[clusters[cluster_indices[0]].1[0]]
+            .hint_digest
+            .clone()
+        else {
+            continue;
+        };
+        for &cluster_idx in &cluster_indices {
+            consumed[cluster_idx] = true;
+        }
+        let mut members: Vec<(String, DuplicateDisposition)> = Vec::new();
+        for &cluster_idx in &cluster_indices {
+            for &m in &clusters[cluster_idx].1 {
+                members.push((
+                    records[m].rel_path.clone(),
+                    DuplicateDisposition::SuspectedFingerprintCollision,
+                ));
+            }
+        }
+        groups.push(DuplicateGroup {
+            size_bytes: size,
+            content_revision: hint,
+            retained_original: members[0].0.clone(),
+            members,
+            reclaimable_min_bytes: 0,
+            reclaimable_max_bytes: 0,
+        });
+    }
+
+    // Byte-identical clusters become reclaimable duplicate groups.
+    for (cluster_idx, (full_revision, members)) in clusters.iter().enumerate() {
+        if consumed[cluster_idx] || members.len() < 2 {
+            continue;
+        }
+        if size > 0 && *full_revision == ContentRevision::of_bytes(&[]) {
+            unverified.push(format!(
+                "refusing to emit duplicate group for non-empty {size}-byte cluster: streaming BLAKE3 revision equals the empty-input digest"
+            ));
+            *complete = false;
+            continue;
+        }
+        let retained = members[0];
+        // Every physical identity seen among this cluster's members,
+        // seeded with the retained original's identity. A member whose
+        // identity is already present is a hardlink alias even when the
+        // first path seen for that object was not the retained original.
+        let mut seen_ids: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut reclaimable_allocated = 0u64;
+        let mut member_list = vec![(
+            records[retained].rel_path.clone(),
+            DuplicateDisposition::LastRetainedOriginal,
+        )];
+        if let Some(pid) = records[retained].physical_id {
+            seen_ids.insert((pid.volume_id, pid.object_id));
+        }
+        for &m in &members[1..] {
+            let rec = &records[m];
+            match rec.physical_id {
+                Some(pid) => {
+                    let key = (pid.volume_id, pid.object_id);
+                    if seen_ids.contains(&key) {
+                        member_list.push((
+                            rec.rel_path.clone(),
+                            DuplicateDisposition::HardlinkAliasNoReclaim,
+                        ));
+                    } else {
+                        seen_ids.insert(key);
+                        // Removing this non-retained physical object
+                        // reclaims at most its allocated blocks (bounded
+                        // by logical size so NTFS resident padding cannot
+                        // overclaim), never its sparse logical length and
+                        // never once per hardlink path.
+                        reclaimable_allocated = reclaimable_allocated
+                            .saturating_add(rec.allocated_bytes.min(rec.logical_bytes));
+                        member_list.push((
+                            rec.rel_path.clone(),
+                            DuplicateDisposition::ByteVerifiedDuplicateReclaimable,
+                        ));
+                    }
+                }
+                None => {
+                    // Identity-less records are treated as distinct
+                    // physical objects, each reclaiming its own allocation
+                    // capped at the verified logical length.
+                    reclaimable_allocated = reclaimable_allocated
+                        .saturating_add(rec.allocated_bytes.min(rec.logical_bytes));
+                    member_list.push((
+                        rec.rel_path.clone(),
+                        DuplicateDisposition::ByteVerifiedDuplicateReclaimable,
+                    ));
+                }
+            }
+        }
+        let min = reclaimable_allocated;
+        let max = reclaimable_allocated;
+        groups.push(DuplicateGroup {
+            size_bytes: size,
+            content_revision: full_revision.clone(),
+            retained_original: records[retained].rel_path.clone(),
+            members: member_list,
+            reclaimable_min_bytes: min,
+            reclaimable_max_bytes: max,
+        });
+    }
+
+    groups
+}
+
+/// Discovers byte-identical duplicate files under `root` using bounded,
+/// streaming 64 KiB reads instead of loading whole files into memory.
+///
+/// Candidate records are first filtered by metadata checks (regular file,
+/// length match, no symlink/reparse point, no cloud placeholder), then
+/// bucketed by [`SpaceFileRecord::logical_bytes`]. Multi-member buckets pass
+/// through three tiers: a head+tail 64 KiB fast filter, a full streaming
+/// `blake3` digest in 64 KiB chunks, and a chunked byte-by-byte equality
+/// check. Aggregate bytes read are capped by `max_total_read_bytes`; when the
+/// budget would be exceeded, scanning stops cleanly, `complete` becomes
+/// `false`, and a budget-exceeded note is recorded in
+/// `unverified_or_drifted`.
+///
+/// Git internal metadata (any path with a `.git` segment) is skipped
+/// silently and does not mark the scan incomplete.
+pub fn discover_exact_duplicates_streaming(
+    root: &Path,
+    records: &[SpaceFileRecord],
+    max_total_read_bytes: u64,
+) -> DuplicateScanReport {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK: usize = 64 * 1024;
+
+    let mut unverified: Vec<String> = Vec::new();
+    let mut complete = true;
+    let mut size_buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        if is_git_internal_rel_path(&rec.rel_path) {
+            continue;
+        }
+        if rec.unreadable || rec.symlink_loop {
+            unverified.push(rec.rel_path.clone());
+            complete = false;
+            continue;
+        }
+        match fs::symlink_metadata(root.join(&rec.rel_path)) {
+            Ok(meta) => {
+                if crate::is_cloud_placeholder(&meta) {
+                    unverified.push(format!("{}: cloud placeholder not hydrated", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+                if is_symlink_or_reparse(&meta) {
+                    unverified.push(format!("{}: symlink or reparse point", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+                if !meta.is_file() {
+                    unverified.push(format!("{}: not a regular file", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+                if meta.len() != rec.logical_bytes {
+                    unverified.push(format!(
+                        "{}: length {} before read, expected {}",
+                        rec.rel_path,
+                        meta.len(),
+                        rec.logical_bytes
+                    ));
+                    complete = false;
+                    continue;
+                }
+            }
+            Err(err) => {
+                unverified.push(format!("{}: metadata failed: {err}", rec.rel_path));
+                complete = false;
+                continue;
+            }
+        }
+        size_buckets.entry(rec.logical_bytes).or_default().push(idx);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    let mut total_bytes_read: u64 = 0;
+    let mut budget_exceeded = false;
+
+    let mut buf = vec![0u8; CHUNK];
+    let mut buf_a = vec![0u8; CHUNK];
+    let mut buf_b = vec![0u8; CHUNK];
+
+    'sizes: for (size, members) in size_buckets {
+        if members.len() < 2 {
+            continue;
+        }
+
+        // Step 1: head+tail 64 KiB fast filter.
+        let mut head_tail_buckets: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        for &idx in &members {
+            let rec = &records[idx];
+            if size == 0 {
+                let digest = *blake3::hash(&[]).as_bytes();
+                head_tail_buckets.entry(digest).or_default().push(idx);
+                continue;
+            }
+            let head_len = size.min(CHUNK as u64) as usize;
+            if total_bytes_read.saturating_add(head_len as u64) > max_total_read_bytes {
+                budget_exceeded = true;
+                break 'sizes;
+            }
+            let path = root.join(&rec.rel_path);
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) => {
+                    unverified.push(format!("{}: open failed: {err}", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+            };
+            let mut hasher = blake3::Hasher::new();
+            if let Err(err) = file.read_exact(&mut buf[..head_len]) {
+                unverified.push(format!("{}: read failed: {err}", rec.rel_path));
+                complete = false;
+                continue;
+            }
+            total_bytes_read = total_bytes_read.saturating_add(head_len as u64);
+            hasher.update(&buf[..head_len]);
+            if size > CHUNK as u64 {
+                let tail_len = CHUNK;
+                if total_bytes_read.saturating_add(tail_len as u64) > max_total_read_bytes {
+                    budget_exceeded = true;
+                    break 'sizes;
+                }
+                if let Err(err) = file.seek(SeekFrom::Start(size - tail_len as u64)) {
+                    unverified.push(format!("{}: seek failed: {err}", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+                if let Err(err) = file.read_exact(&mut buf[..tail_len]) {
+                    unverified.push(format!("{}: tail read failed: {err}", rec.rel_path));
+                    complete = false;
+                    continue;
+                }
+                total_bytes_read = total_bytes_read.saturating_add(tail_len as u64);
+                hasher.update(&buf[..tail_len]);
+            }
+            let digest = *hasher.finalize().as_bytes();
+            head_tail_buckets.entry(digest).or_default().push(idx);
+        }
+
+        // Step 2: full streaming blake3 digest in 64 KiB chunks.
+        let mut full_digest_buckets: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        for sub_members in head_tail_buckets.values() {
+            if sub_members.len() < 2 {
+                continue;
+            }
+            for &idx in sub_members {
+                let rec = &records[idx];
+                if total_bytes_read.saturating_add(rec.logical_bytes) > max_total_read_bytes {
+                    budget_exceeded = true;
+                    break 'sizes;
+                }
+                let path = root.join(&rec.rel_path);
+                let mut file = match fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        unverified.push(format!("{}: open failed: {err}", rec.rel_path));
+                        complete = false;
+                        continue;
+                    }
+                };
+                let mut hasher = blake3::Hasher::new();
+                let mut file_read: u64 = 0;
+                let mut read_ok = true;
+                while file_read < rec.logical_bytes {
+                    let want = (rec.logical_bytes - file_read).min(CHUNK as u64) as usize;
+                    match file.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hasher.update(&buf[..n]);
+                            file_read += n as u64;
+                            total_bytes_read = total_bytes_read.saturating_add(n as u64);
+                        }
+                        Err(err) => {
+                            unverified.push(format!("{}: read failed: {err}", rec.rel_path));
+                            complete = false;
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !read_ok {
+                    continue;
+                }
+                if file_read != rec.logical_bytes {
+                    unverified.push(format!(
+                        "{}: length {} after scan, expected {}",
+                        rec.rel_path, file_read, rec.logical_bytes
+                    ));
+                    complete = false;
+                    continue;
+                }
+                let digest = *hasher.finalize().as_bytes();
+                full_digest_buckets.entry(digest).or_default().push(idx);
+            }
+        }
+
+        // Step 3: chunked 64 KiB byte-by-byte equality check.
+        let mut size_clusters: Vec<(ContentRevision, Vec<usize>)> = Vec::new();
+        for (full_digest, sub_members) in &full_digest_buckets {
+            if sub_members.len() < 2 {
+                continue;
+            }
+            let full_revision = duplicate_content_revision_from_blake3_digest(full_digest);
+            let mut clusters: Vec<Vec<usize>> = Vec::new();
+            for &idx in sub_members {
+                let mut matched = false;
+                let mut skip_candidate = false;
+                for cluster in &mut clusters {
+                    let rep = cluster[0];
+                    match compare_duplicate_candidates(
+                        root,
+                        &records[idx].rel_path,
+                        &records[rep].rel_path,
+                        size,
+                        max_total_read_bytes,
+                        &mut total_bytes_read,
+                        &mut buf_a,
+                        &mut buf_b,
+                        &mut unverified,
+                    ) {
+                        ByteCompareOutcome::Equal => {
+                            cluster.push(idx);
+                            matched = true;
+                            break;
+                        }
+                        ByteCompareOutcome::Different => {}
+                        ByteCompareOutcome::Error => {
+                            complete = false;
+                            skip_candidate = true;
+                            break;
+                        }
+                        ByteCompareOutcome::BudgetExceeded => {
+                            budget_exceeded = true;
+                            break 'sizes;
+                        }
+                    }
+                }
+                if skip_candidate {
+                    continue;
+                }
+                if !matched {
+                    clusters.push(vec![idx]);
+                }
+            }
+            for cluster in clusters {
+                size_clusters.push((full_revision.clone(), cluster));
+            }
+        }
+
+        groups.extend(finalize_duplicate_groups_for_size(
+            records,
+            size,
+            &size_clusters,
+            &mut unverified,
+            &mut complete,
+        ));
+    }
+
+    if budget_exceeded {
+        complete = false;
+        unverified.push(format!(
+            "streaming duplicate scan exceeded read budget of {max_total_read_bytes} bytes"
+        ));
     }
 
     DuplicateScanReport {
@@ -1972,6 +2491,109 @@ mod tests {
             .map(|(path, _)| path.as_str())
             .collect();
         assert_eq!(members, vec!["docs/a.txt", "docs/b.txt"]);
+    }
+
+    #[test]
+    fn discover_exact_duplicates_streaming_finds_large_duplicates_and_skips_git_and_unreadable() {
+        let base = std::env::temp_dir().join(format!(
+            "space_dups_streaming_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::create_dir_all(base.join(".git/worktrees/a")).unwrap();
+        fs::create_dir_all(base.join(".git/worktrees/b")).unwrap();
+        let big: Vec<u8> = (0..(160 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(base.join("docs/a.bin"), &big).unwrap();
+        fs::write(base.join("docs/b.bin"), &big).unwrap();
+        fs::write(base.join("docs/c.bin"), &big).unwrap();
+        let mut near = big.clone();
+        let mid = near.len() / 2;
+        near[mid] ^= 0xFF;
+        fs::write(base.join("docs/near.bin"), &near).unwrap();
+        fs::write(base.join("docs/unreadable.bin"), b"unreadable-canary").unwrap();
+        fs::write(base.join("docs/loop.bin"), b"loop-canary").unwrap();
+        fs::write(base.join(".git/worktrees/a/ORIG_HEAD"), b"samegit1").unwrap();
+        fs::write(base.join(".git/worktrees/b/ORIG_HEAD"), b"samegit1").unwrap();
+
+        let (mut records, scan_complete) = scan_real_directory(&base);
+        assert!(scan_complete);
+        let unreadable_idx = records
+            .iter()
+            .position(|r| r.rel_path == "docs/unreadable.bin")
+            .expect("unreadable record must be scanned");
+        records[unreadable_idx].unreadable = true;
+        let loop_idx = records
+            .iter()
+            .position(|r| r.rel_path == "docs/loop.bin")
+            .expect("loop record must be scanned");
+        records[loop_idx].symlink_loop = true;
+
+        let report = discover_exact_duplicates_streaming(
+            &base,
+            &records,
+            DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES,
+        );
+        assert!(!report.complete);
+        assert!(report
+            .unverified_or_drifted
+            .iter()
+            .any(|msg| msg.contains("docs/unreadable.bin")));
+        assert!(report
+            .unverified_or_drifted
+            .iter()
+            .any(|msg| msg.contains("docs/loop.bin")));
+        assert!(report
+            .unverified_or_drifted
+            .iter()
+            .all(|msg| !msg.contains(".git")));
+        assert!(report
+            .groups
+            .iter()
+            .all(|group| group.members.iter().all(|(path, _)| !path.contains(".git"))));
+
+        let group = report
+            .groups
+            .iter()
+            .find(|group| group.size_bytes == 160 * 1024)
+            .expect("duplicate group for 160 KiB files");
+        assert_eq!(group.members.len(), 3);
+        let names: BTreeSet<&str> = group
+            .members
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["docs/a.bin", "docs/b.bin", "docs/c.bin"])
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_exact_duplicates_streaming_respects_read_budget() {
+        let base = std::env::temp_dir().join(format!(
+            "space_dups_streaming_budget_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        let content = vec![7u8; 128 * 1024];
+        fs::write(base.join("docs/x.bin"), &content).unwrap();
+        fs::write(base.join("docs/y.bin"), &content).unwrap();
+
+        let (records, scan_complete) = scan_real_directory(&base);
+        assert!(scan_complete);
+        let report = discover_exact_duplicates_streaming(&base, &records, 64 * 1024);
+        assert!(!report.complete);
+        assert!(report
+            .unverified_or_drifted
+            .iter()
+            .any(|msg| msg.contains("budget")));
+        assert!(report.groups.is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2899,6 +3521,131 @@ mod tests {
             .unknown_entries
             .iter()
             .any(|e| e.starts_with("scan depth limit exceeded:")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn create_temp_workspace_for_duplicate_test(label: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("space_dups_{label}_{}_{nonce}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temporary test workspace");
+        base
+    }
+
+    fn record_index_for_duplicate_test(records: &[SpaceFileRecord], name: &str) -> usize {
+        records
+            .iter()
+            .position(|record| record.rel_path.ends_with(name))
+            .expect("test file record should exist")
+    }
+
+    fn assert_single_collision_group(groups: &[DuplicateGroup]) {
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.members.len(), 3);
+        assert!(group.members.iter().all(|(_, disposition)| matches!(
+            disposition,
+            DuplicateDisposition::SuspectedFingerprintCollision
+        )));
+        assert_eq!(group.reclaimable_min_bytes, 0);
+        assert_eq!(group.reclaimable_max_bytes, 0);
+    }
+
+    #[test]
+    fn streaming_duplicate_group_records_real_blake3_content_revision() {
+        let base = create_temp_workspace_for_duplicate_test("b15_streaming_real_revision");
+        let payload = b"exact-duplicate-payload-for-b15-verification";
+        fs::write(base.join("first.bin"), payload).expect("write first duplicate file");
+        fs::write(base.join("second.bin"), payload).expect("write second duplicate file");
+
+        let (records, scan_complete) = scan_real_directory_for_workspace(&base);
+        assert!(scan_complete);
+        let report = discover_exact_duplicates_streaming(
+            &base,
+            &records,
+            DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES,
+        );
+
+        assert!(report.complete);
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.content_revision, ContentRevision::of_bytes(payload));
+        assert_ne!(group.content_revision, ContentRevision::of_bytes(&[]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_equal_length_files_with_middle_byte_flip_produce_no_duplicate_group() {
+        let base = create_temp_workspace_for_duplicate_test("b15_middle_byte_flip");
+        let first = vec![0x5A_u8; 160 * 1024];
+        let mut second = first.clone();
+        second[80 * 1024] ^= 0xFF;
+        fs::write(base.join("first.bin"), &first).expect("write first flipped-candidate file");
+        fs::write(base.join("second.bin"), &second).expect("write second flipped-candidate file");
+
+        let (records, scan_complete) = scan_real_directory_for_workspace(&base);
+        assert!(scan_complete);
+        let report = discover_exact_duplicates_streaming(
+            &base,
+            &records,
+            DEFAULT_STREAMING_DUP_READ_BUDGET_BYTES,
+        );
+
+        assert!(report.complete);
+        assert!(report.groups.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn three_distinct_clusters_sharing_hint_digest_all_marked_collision() {
+        let base = create_temp_workspace_for_duplicate_test("n38_three_hint_collisions");
+        let payload_a = b"collision-a";
+        let payload_b = b"collision-b";
+        let payload_c = b"collision-c";
+        fs::write(base.join("a.bin"), payload_a).expect("write collision file a");
+        fs::write(base.join("b.bin"), payload_b).expect("write collision file b");
+        fs::write(base.join("c.bin"), payload_c).expect("write collision file c");
+
+        let (mut records, scan_complete) = scan_real_directory_for_workspace(&base);
+        assert!(scan_complete);
+        let index_a = record_index_for_duplicate_test(&records, "a.bin");
+        let index_b = record_index_for_duplicate_test(&records, "b.bin");
+        let index_c = record_index_for_duplicate_test(&records, "c.bin");
+        let shared_hint = ContentRevision::of_bytes(b"shared-fingerprint-hint");
+        for index in [index_a, index_b, index_c] {
+            records[index].hint_digest = Some(shared_hint.clone());
+        }
+
+        let in_memory_report = discover_exact_duplicates(&records, |rel| {
+            fs::read(base.join(rel)).map_err(|e| e.to_string())
+        });
+        assert!(in_memory_report.complete);
+        assert_single_collision_group(&in_memory_report.groups);
+
+        let clusters = vec![
+            (ContentRevision::of_bytes(payload_a), vec![index_a]),
+            (ContentRevision::of_bytes(payload_b), vec![index_b]),
+            (ContentRevision::of_bytes(payload_c), vec![index_c]),
+        ];
+        let mut unverified = Vec::new();
+        let mut complete = true;
+        let finalized_groups = finalize_duplicate_groups_for_size(
+            &records,
+            payload_a.len() as u64,
+            &clusters,
+            &mut unverified,
+            &mut complete,
+        );
+        assert!(complete);
+        assert!(unverified.is_empty());
+        assert_single_collision_group(&finalized_groups);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -725,6 +725,9 @@ pub struct RuleSpec {
     /// Versioned extended rule declarations negotiated by the SDK before execution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_rules: Vec<DeclaredRule>,
+    /// Optional container or worksheet name filter (for example an Excel sheet name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
 }
 
 /// Resource budget for one comparison. Zero means zero allowance; defaults

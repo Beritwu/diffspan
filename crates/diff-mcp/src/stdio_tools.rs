@@ -146,43 +146,54 @@ pub const STDIO_TOOL_NAMES: [&str; 11] = [
 ];
 
 /// The high-leverage intent, verification, and read-only storage/cleanup
-/// preview tools added by Stage 2 Items 14–16 and the storage/cleanup pass.
-pub const HIGH_LEVERAGE_TOOL_NAMES: [&str; 5] = [
+/// preview tools added by Stage 2 Items 14–16 and the storage/cleanup pass,
+/// plus the three P8A read-only discovery tools.
+pub const HIGH_LEVERAGE_TOOL_NAMES: [&str; 8] = [
     "diffspan_diff",
     "diffspan_investigate",
     "diffspan_drafts",
     "diffspan_storage",
     "diffspan_cleanup",
+    "diffspan_dup",
+    "diffspan_search",
+    "diffspan_outbound_check",
 ];
 
-/// The seven default `5+2` tools: the five high-leverage intent/storage tools
-/// plus the two co-create visual canvas tools.
-pub const HIGH_LEVERAGE_5_TOOL_NAMES: [&str; 7] = [
+/// The ten default `5+2` tools: the eight high-leverage intent/storage and
+/// P8A discovery tools plus the two co-create visual canvas tools.
+pub const HIGH_LEVERAGE_5_TOOL_NAMES: [&str; 10] = [
     "diffspan_diff",
     "diffspan_investigate",
     "diffspan_drafts",
     "diffspan_storage",
     "diffspan_cleanup",
+    "diffspan_dup",
+    "diffspan_search",
+    "diffspan_outbound_check",
     "diffspan_canvas_render",
     "diffspan_canvas_read_annotations",
 ];
+
+/// The two P8A write tools (`diffspan_quarantine`, `diffspan_restore`),
+/// re-exported from [`crate::p8a_tools`] for profile and allowlist checks.
+pub use crate::p8a_tools::P8A_WRITE_TOOL_NAMES;
 
 /// Tool advertisement profile of a [`StdioToolServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolProfile {
     /// Advertise only the high-leverage intent, verification, and read-only
-    /// storage/cleanup tools (profile name `high-leverage`).
+    /// storage/cleanup and P8A discovery tools (profile name `high-leverage`).
     HighLeverage3,
-    /// Advertise the five high-leverage tools plus the two co-create visual
-    /// canvas tools (profile name `high-leverage-5`).
+    /// Advertise the high-leverage intent/storage and P8A discovery tools plus
+    /// the two co-create visual canvas tools (profile name `high-leverage-5`).
     HighLeverage5,
     /// Advertise and allow only the 11 historical stdio tools.
     Legacy11,
-    /// Advertise and allow the 11 legacy tools plus the high-leverage tools and
-    /// 2 canvas tools (profile name `full`).
+    /// Advertise and allow the 11 legacy tools plus the high-leverage tools,
+    /// the 2 canvas tools, and the 2 P8A write tools (profile name `full`).
     FullCompatible14,
-    /// Advertise the high-leverage tools plus the 3 `@ds` gateway tools and
-    /// the 2 canvas tools (profile name `ds-gateway`).
+    /// Advertise the high-leverage tools plus the 3 `@ds` gateway tools, the
+    /// 2 canvas tools, and the 2 P8A write tools (profile name `ds-gateway`).
     DsGateway,
 }
 
@@ -597,6 +608,13 @@ impl StdioToolServer {
             | "diffspan_diff"
             | "diffspan_investigate"
             | "diffspan_drafts"
+            | "diffspan_storage"
+            | "diffspan_cleanup"
+            | "diffspan_dup"
+            | "diffspan_search"
+            | "diffspan_outbound_check"
+            | "diffspan_quarantine"
+            | "diffspan_restore"
             | "ds_redact_context"
             | "write_rehydrated"
             | "undo_rehydrated_hunks"
@@ -607,7 +625,12 @@ impl StdioToolServer {
                 let (reply, ok, output_len) = match result {
                     Ok((text, payload)) => {
                         let output_len = text.len();
-                        if is_high_leverage_tool(method) {
+                        if is_high_leverage_tool(method)
+                            || crate::p8a_tools::is_p8a_write_tool(method)
+                        {
+                            let is_tool_error = payload.get("gate_passed")
+                                == Some(&Value::Bool(false))
+                                || payload.get("ok") == Some(&Value::Bool(false));
                             let wrapped = json!({
                                 "content": [{ "type": "text", "text": text }],
                                 "structuredContent": high_leverage_structured_content(
@@ -615,7 +638,7 @@ impl StdioToolServer {
                                     &params,
                                     payload,
                                 ),
-                                "isError": false
+                                "isError": is_tool_error
                             });
                             (self.serialize_checked_result(id, wrapped), true, output_len)
                         } else {
@@ -741,6 +764,7 @@ impl StdioToolServer {
             let mut tools = high_leverage_tool_definitions();
             tools.extend(crate::ds_gateway::ds_gateway_tool_definitions());
             tools.extend(crate::canvas_session::canvas_tool_definitions());
+            tools.extend(crate::p8a_tools::p8a_write_tool_definitions());
             return self.serialize_checked_result(id, json!({"tools": tools}));
         }
         let mut tools = json!({
@@ -923,6 +947,7 @@ impl StdioToolServer {
         ) {
             array.extend(high_leverage_tool_definitions());
             array.extend(crate::canvas_session::canvas_tool_definitions());
+            array.extend(crate::p8a_tools::p8a_write_tool_definitions());
         }
         self.serialize_checked_result(id, tools)
     }
@@ -963,6 +988,8 @@ impl StdioToolServer {
         let (reply, ok, output_len) = match result {
             Ok((text, payload)) => {
                 let output_len = text.len();
+                let is_tool_error = payload.get("gate_passed") == Some(&Value::Bool(false))
+                    || payload.get("ok") == Some(&Value::Bool(false));
                 let wrapped = json!({
                     "content": [{ "type": "text", "text": text }],
                     "structuredContent": high_leverage_structured_content(
@@ -970,7 +997,7 @@ impl StdioToolServer {
                         &arguments,
                         payload,
                     ),
-                    "isError": false
+                    "isError": is_tool_error
                 });
                 (self.serialize_checked_result(id, wrapped), true, output_len)
             }
@@ -1062,7 +1089,7 @@ impl StdioToolServer {
         if !is_tool_allowed_in_profile(self.profile, name) {
             return Err(profile_denied_error(self.profile, name));
         }
-        if is_high_leverage_tool(name) {
+        if is_high_leverage_tool(name) || crate::p8a_tools::is_p8a_write_tool(name) {
             self.check_revoked(name)?;
             let json_mode = parse_output_format(arguments.get("format"))?;
             let mut output = self.run_high_leverage_tool(name, arguments)?;
@@ -1077,7 +1104,6 @@ impl StdioToolServer {
                         None,
                     )
                 })?;
-                text = redact_secret_patterns(&text);
                 for _ in 0..6 {
                     let length = text.len();
                     if let Some(object) = output.payload.as_object_mut() {
@@ -1095,7 +1121,6 @@ impl StdioToolServer {
                             None,
                         )
                     })?;
-                    let next = redact_secret_patterns(&next);
                     let stable = next.len() == length;
                     text = next;
                     if stable {
@@ -1111,7 +1136,6 @@ impl StdioToolServer {
             let mut payload = self.dispatch_tool(name, arguments)?;
             self.sanitize_payload(&mut payload);
             let text = serde_json::to_string(&payload).unwrap_or_default();
-            let text = redact_secret_patterns(&text);
             self.last_metrics.body_output_bytes = text.len();
             Ok((text, payload))
         }
@@ -1223,7 +1247,7 @@ impl StdioToolServer {
         Ok(page)
     }
 
-    /// Execute one of the three high-leverage intent tools.
+    /// Execute one of the high-leverage intent tools or a P8A discovery/write tool.
     fn run_high_leverage_tool(
         &mut self,
         name: &str,
@@ -1236,6 +1260,42 @@ impl StdioToolServer {
             "diffspan_drafts" => self.run_diffspan_drafts(params)?,
             "diffspan_storage" => self.run_diffspan_storage(params)?,
             "diffspan_cleanup" => self.run_diffspan_cleanup(params)?,
+            name if crate::p8a_tools::is_p8a_readonly_tool(name) => {
+                let ctx = crate::p8a_tools::P8aToolContext {
+                    allowed_roots: &self.allowed_roots,
+                    canon_allowed_roots: &self.canon_allowed_roots,
+                    state_dir: self.state_dir.as_deref(),
+                    max_response_bytes: self.max_response_bytes,
+                };
+                let out = crate::p8a_tools::run_p8a_readonly_tool(&ctx, name, params)?;
+                self.last_metrics.scanned_files = out.scanned_files;
+                self.last_metrics.skipped_files = out.skipped_files;
+                self.last_metrics.returned_fragments = out.returned_fragments;
+                self.last_metrics.coverage_partial = out.coverage_partial;
+                self.last_metrics.body_output_bytes = out.markdown.len();
+                HighLeverageOutput {
+                    markdown: out.markdown,
+                    payload: out.payload,
+                }
+            }
+            name if crate::p8a_tools::is_p8a_write_tool(name) => {
+                let ctx = crate::p8a_tools::P8aToolContext {
+                    allowed_roots: &self.allowed_roots,
+                    canon_allowed_roots: &self.canon_allowed_roots,
+                    state_dir: self.state_dir.as_deref(),
+                    max_response_bytes: self.max_response_bytes,
+                };
+                let out = crate::p8a_tools::run_p8a_write_tool(&ctx, name, params)?;
+                self.last_metrics.scanned_files = out.scanned_files;
+                self.last_metrics.skipped_files = out.skipped_files;
+                self.last_metrics.returned_fragments = out.returned_fragments;
+                self.last_metrics.coverage_partial = out.coverage_partial;
+                self.last_metrics.body_output_bytes = out.markdown.len();
+                HighLeverageOutput {
+                    markdown: out.markdown,
+                    payload: out.payload,
+                }
+            }
             _ => return Err((-32601, format!("Method not found: `{name}`"), None)),
         };
         self.sanitize_payload(&mut output.payload);
@@ -1247,6 +1307,7 @@ impl StdioToolServer {
             &self.last_metrics,
             elapsed_ms,
             markdown_len,
+            matches!(name, "diffspan_quarantine" | "diffspan_restore"),
         );
         Ok(output)
     }
@@ -4464,6 +4525,11 @@ impl StdioToolServer {
         } else {
             "diffspan_storage"
         };
+        let include_residuals = parse_bool_param(params, "include_residuals", false)?;
+        let include_agent_dirs = parse_bool_param(params, "include_agent_dirs", true)?;
+        let include_worktrees = parse_bool_param(params, "include_worktrees", true)?;
+        let _requested_redact_paths = parse_bool_param(params, "redact_paths", true)?;
+        let redact_paths = true;
         let raw_path = match params.get("path") {
             None | Some(Value::Null) => ".".to_string(),
             Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
@@ -4484,21 +4550,14 @@ impl StdioToolServer {
         };
         let canon = self.resolve_and_check_path(&raw_path)?;
         if !canon.is_dir() {
-            return Err((
-                -32602,
-                format!(
-                    "Invalid params: {tool_name} path must be a directory inside allowed_root: {}",
-                    canon.display()
-                ),
-                None,
+            let shown_path = "<redacted>".to_string();
+            let message = diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                "Invalid params: {tool_name} path must be a directory inside allowed_root: {shown_path}"
             ));
+            return Err((-32602, message, None));
         }
         let owning = self.owning_canon_root(&canon);
         refuse_if_sensitive_path(owning, &canon)?;
-        let include_residuals = parse_bool_param(params, "include_residuals", false)?;
-        let include_agent_dirs = parse_bool_param(params, "include_agent_dirs", true)?;
-        let include_worktrees = parse_bool_param(params, "include_worktrees", true)?;
-        let redact_paths = parse_bool_param(params, "redact_paths", false)?;
 
         #[cfg(feature = "directory")]
         {
@@ -4508,9 +4567,12 @@ impl StdioToolServer {
             config.include_worktrees = include_worktrees;
             config.redact_paths = redact_paths;
             let report = diff_sdk::storage_scan::scan_storage(&config).map_err(|error| {
+                let message = diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                    "{tool_name}: {error}; no files were modified"
+                ));
                 (
                     -32603,
-                    format!("{tool_name}: {error}; no files were modified"),
+                    message,
                     Some(json!({
                         "read_only": true,
                         "no_files_modified": true,
@@ -4519,16 +4581,28 @@ impl StdioToolServer {
                 )
             })?;
             let mut payload = serde_json::to_value(&report).map_err(|error| {
-                (
-                    -32603,
-                    format!("{tool_name}: failed to serialize report: {error}"),
-                    None,
-                )
+                let message = diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                    "{tool_name}: failed to serialize report: {error}"
+                ));
+                (-32603, message, None)
             })?;
+            let stripped_root = payload
+                .get("root")
+                .and_then(Value::as_str)
+                .and_then(|root| {
+                    root.strip_prefix(r"\\?\")
+                        .or_else(|| root.strip_prefix("//?/"))
+                })
+                .map(str::to_string);
+            if let Some(stripped_root) = stripped_root {
+                payload["root"] = Value::String(stripped_root);
+            }
             if let Some(object) = payload.as_object_mut() {
                 object.insert("read_only".to_string(), json!(true));
                 object.insert("preview_only".to_string(), json!(true));
                 object.insert("no_files_modified".to_string(), json!(true));
+                object.insert("redact_paths".to_string(), json!(true));
+                object.insert("redact_paths_enforced".to_string(), json!(true));
                 if cleanup_preview {
                     object.insert("mode".to_string(), json!("preview"));
                 }
@@ -4711,6 +4785,109 @@ impl StdioToolServer {
         });
         let encoded = envelope.to_string();
         if encoded.len() > self.max_response_bytes {
+            let mutated = result
+                .pointer("/structuredContent/mutated")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || result.get("mutated").and_then(Value::as_bool) == Some(true)
+                || result
+                    .pointer("/structuredContent/read_only")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                || result.get("read_only").and_then(Value::as_bool) == Some(false)
+                || result
+                    .pointer("/structuredContent/no_files_modified")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                || result.get("no_files_modified").and_then(Value::as_bool) == Some(false);
+            if mutated {
+                let mut trimmed = result.clone();
+                if let Some(object) = trimmed
+                    .as_object_mut()
+                    .filter(|object| object.contains_key("content"))
+                {
+                    object.insert(
+                        "content".to_string(),
+                        json!([{ "type": "text", "text": "mutated: true (truncated)" }]),
+                    );
+                }
+                let trimmed_envelope = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": trimmed
+                });
+                let trimmed_encoded = trimmed_envelope.to_string();
+                if trimmed_encoded.len() <= self.max_response_bytes {
+                    return trimmed_encoded;
+                }
+                let source = result.pointer("/structuredContent").unwrap_or(&result);
+                let summary_fields = [
+                    "action",
+                    "anchor_id",
+                    "event_id",
+                    "ledger_event_id",
+                    "manifest_digest",
+                    "total_bytes",
+                    "deleted_logical_bytes",
+                    "freed_allocated_bytes",
+                    "volume_free_delta_bytes",
+                    "deleted_count",
+                    "staged_count",
+                    "restored_count",
+                    "verified_complete",
+                    "all_verified",
+                    "ledger_warning",
+                ];
+                let mut receipt_summary = serde_json::Map::new();
+                let containers = [
+                    Some(source),
+                    source.get("receipt"),
+                    source.pointer("/receipt/space_release_metrics"),
+                    source.get("report"),
+                    source.get("outcome"),
+                ];
+                for container in containers.into_iter().flatten() {
+                    if let Some(object) = container.as_object() {
+                        for field in summary_fields {
+                            if let Some(value) = object.get(field).filter(|value| {
+                                value.is_boolean() || value.is_number() || value.is_string()
+                            }) {
+                                receipt_summary
+                                    .entry(field.to_string())
+                                    .or_insert(value.clone());
+                            }
+                        }
+                    }
+                }
+                let array_counts = [
+                    ("/report/restored", "restored_count"),
+                    ("/report/quarantined", "staged_count"),
+                    ("/receipt/purged", "deleted_count"),
+                    ("/outcome/verified_entries", "restored_count"),
+                ];
+                for (ptr, target_key) in array_counts {
+                    if let Some(items) = source.pointer(ptr).and_then(Value::as_array) {
+                        receipt_summary
+                            .entry(target_key.to_string())
+                            .or_insert_with(|| json!(items.len()));
+                    }
+                }
+                return rpc_error_with_data(
+                    id,
+                    -32603,
+                    "Response exceeds max_response_bytes budget after mutation; files were modified",
+                    Some(json!({
+                        "abort_reason": "response_budget_exceeded_after_mutation",
+                        "read_only": false,
+                        "truncated": true,
+                        "coverage_partial": true,
+                        "no_files_modified": false,
+                        "mutated": true,
+                        "mutation_state": "committed",
+                        "receipt_summary": receipt_summary,
+                    })),
+                );
+            }
             return rpc_error(
                 id,
                 -32603,
@@ -4899,30 +5076,151 @@ const SENSITIVE_POINTER_MARKERS: &[&str] = &[
     "encryption_key",
 ];
 
-/// Structural keys whose values are metadata or paths and are kept verbatim
-/// when a payload is scrubbed recursively.
-const HARMLESS_STRUCTURAL_KEYS: &[&str] = &[
-    "left_path",
-    "right_path",
-    "revision",
-    "left_revision",
-    "right_revision",
-    "rule_digest",
-    "output_digest",
-    "allowed_root",
-    "allowed_roots",
-    "locator",
-    "source_location",
-    "object_path",
-    "rel_path",
-    "relative_path",
-    "path",
-    "seed",
-    "draft_name",
-    "member_name",
-    "baseline_name",
-    "schema_version",
-];
+/// True when a structural integrity/token field carries a value that strictly
+/// matches one of the known generated shapes, so it can be kept verbatim.
+fn is_valid_structural_integrity_value(key: &str, value: &str) -> bool {
+    let key_is_integrity = key.ends_with("_digest")
+        || matches!(
+            key,
+            "revision"
+                | "left_revision"
+                | "right_revision"
+                | "content_revision"
+                | "original_revision"
+                | "confirmation_token"
+                | "anchor_id"
+                | "receipt_id"
+                | "approval_id"
+                | "history_snapshot_id"
+        );
+    if !key_is_integrity {
+        return false;
+    }
+    value_has_structural_integrity_shape(value)
+}
+
+/// True when `value` is one of the tightly-scoped integrity/token shapes.
+fn value_has_structural_integrity_shape(value: &str) -> bool {
+    if let Some(hex) = value.strip_prefix("blake3:") {
+        return is_lower_hex_exact(hex, 64);
+    }
+    if let Some(rest) = value.strip_prefix("anchor-") {
+        let mut parts = rest.split('-');
+        let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        return !left.is_empty()
+            && !right.is_empty()
+            && left.bytes().all(|b| b.is_ascii_digit())
+            && right.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = value.strip_prefix("ds_rcpt_") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = value.strip_prefix("ds_appr_") {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    }
+    if let Some(rest) = value.strip_prefix("ds_gw_") {
+        let mut parts = rest.split('_');
+        let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        return !left.is_empty()
+            && !right.is_empty()
+            && left.bytes().all(|b| b.is_ascii_hexdigit())
+            && right.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    is_lower_hex_exact(value, 64)
+}
+
+/// True when `value` is exactly `len` lowercase ASCII hex characters.
+fn is_lower_hex_exact(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Redact credential-shaped tokens that are not introduced by `key=` syntax.
+fn redact_bare_credential_tokens(text: &str) -> String {
+    let out = redact_secret_patterns(text);
+    const BARE_CREDENTIAL_PREFIXES: &[&str] = &[
+        "sk_live_", "sk_test_", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "AKIA", "AIza",
+        "xoxb-", "xoxp-",
+    ];
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for found in diff_sdk::leak_text_scan::scan_with_redact_core(&out) {
+        if !found.is_credential {
+            continue;
+        }
+        let (start, end) = (found.start, found.end);
+        if start >= end || end > out.len() {
+            continue;
+        }
+        if !out.is_char_boundary(start) || !out.is_char_boundary(end) {
+            continue;
+        }
+        let slice = &out[start..end];
+        if slice == REDACTED || slice.starts_with("<<DS:") {
+            continue;
+        }
+        spans.push((start, end));
+    }
+    let bytes = out.as_bytes();
+    for prefix in BARE_CREDENTIAL_PREFIXES {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(prefix) else {
+                break;
+            };
+            let start = search_from + rel;
+            let after = start + prefix.len();
+            let mut end = after;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'&')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if out[after..end].chars().count() >= 4 {
+                spans.push((start, end));
+            }
+            search_from = after;
+        }
+    }
+    if spans.is_empty() {
+        return out;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.1 = last.1.max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut result = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if start > cursor {
+            result.push_str(&out[cursor..start]);
+        }
+        result.push_str(REDACTED);
+        cursor = end;
+    }
+    if cursor < out.len() {
+        result.push_str(&out[cursor..]);
+    }
+    result
+}
 
 /// True when `key` looks like a secret-bearing field name.
 fn is_secret_key_name(key: &str) -> bool {
@@ -5198,7 +5496,11 @@ fn redact_secret_strings_in_value(value: &mut Value) {
                 }
             }
             for (key, child) in map.iter_mut() {
-                if HARMLESS_STRUCTURAL_KEYS.contains(&key.as_str()) {
+                if matches!(
+                    child,
+                    Value::String(text)
+                        if is_valid_structural_integrity_value(key.as_str(), text.as_str())
+                ) {
                     continue;
                 }
                 redact_secret_strings_in_value(child);
@@ -5210,7 +5512,7 @@ fn redact_secret_strings_in_value(value: &mut Value) {
             }
         }
         Value::String(text) => {
-            let redacted = redact_secret_patterns(text);
+            let redacted = redact_bare_credential_tokens(text);
             if redacted != text.as_str() {
                 *text = redacted;
             }
@@ -5415,7 +5717,7 @@ fn estimate_high_leverage_envelope_len(
     metrics: &ToolCallMetrics,
 ) -> usize {
     let mut sim = payload.clone();
-    inject_metrics(&mut sim, metrics, u64::MAX, markdown.len());
+    inject_metrics(&mut sim, metrics, u64::MAX, markdown.len(), false);
     let text = if json_mode {
         let mut text = serde_json::to_string(&sim).unwrap_or_default();
         for _ in 0..6 {
@@ -6023,10 +6325,11 @@ fn is_high_leverage_tool(name: &str) -> bool {
 }
 
 /// Return metadata-only `structuredContent` for default Markdown replies of
-/// high-leverage tools, while preserving the full payload for `format: "json"`
-/// and for legacy/gateway tools.
+/// high-leverage tools, while preserving the full payload for `format: "json"`,
+/// for P8A read-only discovery tools, and for legacy/gateway tools.
 fn high_leverage_structured_content(method_or_name: &str, args: &Value, payload: Value) -> Value {
     if is_high_leverage_tool(method_or_name)
+        && !crate::p8a_tools::is_p8a_readonly_tool(method_or_name)
         && !parse_output_format(args.get("format")).unwrap_or(false)
     {
         let mut summary = crate::lean_render::build_lean_structured_summary(&payload);
@@ -6034,6 +6337,7 @@ fn high_leverage_structured_content(method_or_name: &str, args: &Value, payload:
             let storage_keys = [
                 "root",
                 "redact_paths",
+                "redact_paths_enforced",
                 "total_scanned_bytes",
                 "estimated_reclaimable_bytes",
                 "buckets",
@@ -6059,10 +6363,11 @@ fn high_leverage_structured_content(method_or_name: &str, args: &Value, payload:
     }
 }
 
-/// Whether `name` is any callable tool (legacy 11, high-leverage 3, `@ds` gateway 3, or canvas 2).
+/// Whether `name` is any callable tool (legacy 11, high-leverage/P8A, `@ds` gateway 3, or canvas 2).
 fn is_known_tool(name: &str) -> bool {
     STDIO_TOOL_NAMES.contains(&name)
         || HIGH_LEVERAGE_TOOL_NAMES.contains(&name)
+        || P8A_WRITE_TOOL_NAMES.contains(&name)
         || crate::ds_gateway::DS_GATEWAY_TOOL_NAMES.contains(&name)
         || crate::canvas_session::CANVAS_TOOL_NAMES.contains(&name)
 }
@@ -6088,11 +6393,13 @@ fn is_tool_allowed_in_profile(profile: ToolProfile, name: &str) -> bool {
         ToolProfile::FullCompatible14 => {
             STDIO_TOOL_NAMES.contains(&name)
                 || HIGH_LEVERAGE_TOOL_NAMES.contains(&name)
+                || P8A_WRITE_TOOL_NAMES.contains(&name)
                 || crate::canvas_session::CANVAS_TOOL_NAMES.contains(&name)
         }
         ToolProfile::DsGateway => {
             HIGH_LEVERAGE_TOOL_NAMES.contains(&name)
                 || crate::ds_gateway::DS_GATEWAY_TOOL_NAMES.contains(&name)
+                || P8A_WRITE_TOOL_NAMES.contains(&name)
                 || crate::canvas_session::CANVAS_TOOL_NAMES.contains(&name)
         }
     }
@@ -6240,9 +6547,9 @@ fn format_coverage_notes_lines(format_coverage: &BTreeMap<String, Value>) -> Str
 }
 
 /// Compact MCP tool schemas for the high-leverage intent, verification, and
-/// read-only storage/cleanup preview tools.
+/// read-only storage/cleanup preview tools, plus the P8A read-only tools.
 fn high_leverage_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "diffspan_diff",
             "description": "Call FIRST before writing ad-hoc scripts to compare Excel workbooks (cell-level), CSV tables (row-level), PDFs (page-level), Office/Word docs, JSON/config, or text files. Strictly read-only byte/structured verification with automatic format detection; reports where coverage is partial instead of guessing equality. Pass left and right as exact relative paths with file extensions inside allowed_root. Default output is lean Markdown with a compact structuredContent; pass format \"json\" for the full structured result.",
@@ -6449,7 +6756,10 @@ fn high_leverage_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+
+    tools.extend(crate::p8a_tools::p8a_readonly_tool_definitions());
+    tools
 }
 
 /// Parse an optional boolean tool argument with a default.
@@ -6926,27 +7236,62 @@ fn inject_metrics(
     metrics: &ToolCallMetrics,
     elapsed_ms: u64,
     body_output_bytes: usize,
+    is_non_scan_tool: bool,
 ) {
-    let metrics_value = json!({
-        "pre_pack_candidates": metrics.pre_pack_candidates,
-        "pre_pack_total_bytes": metrics.pre_pack_total_bytes,
-        "dedup_saved_bytes": metrics.dedup_saved_bytes,
-        "returned_fragments": metrics.returned_fragments,
-        "body_output_bytes": body_output_bytes,
-        "elapsed_ms": elapsed_ms,
-        "scanned_files": metrics.scanned_files,
-        "skipped_files": metrics.skipped_files,
-        "coverage_partial": metrics.coverage_partial,
-        "read_only": true,
-        "redaction_mode": REDACTION_MODE,
-    });
-    if let Some(object) = payload.as_object_mut() {
-        if let Some(map) = metrics_value.as_object() {
-            for (key, value) in map {
-                object.insert(key.clone(), value.clone());
-            }
+    let is_read_only = payload
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if is_read_only && is_non_scan_tool {
+        let metrics_value = json!({
+            "read_only": true,
+            "elapsed_ms": elapsed_ms,
+            "body_output_bytes": body_output_bytes,
+            "returned_fragments": metrics.returned_fragments,
+            "redaction_mode": REDACTION_MODE,
+        });
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("read_only".to_string(), json!(true));
+            object.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+            object.insert("body_output_bytes".to_string(), json!(body_output_bytes));
+            object.insert("metrics".to_string(), metrics_value);
         }
-        object.insert("metrics".to_string(), metrics_value);
+    } else if is_read_only {
+        let metrics_value = json!({
+            "pre_pack_candidates": metrics.pre_pack_candidates,
+            "pre_pack_total_bytes": metrics.pre_pack_total_bytes,
+            "dedup_saved_bytes": metrics.dedup_saved_bytes,
+            "returned_fragments": metrics.returned_fragments,
+            "body_output_bytes": body_output_bytes,
+            "elapsed_ms": elapsed_ms,
+            "scanned_files": metrics.scanned_files,
+            "skipped_files": metrics.skipped_files,
+            "coverage_partial": metrics.coverage_partial,
+            "read_only": true,
+            "redaction_mode": REDACTION_MODE,
+        });
+        if let Some(object) = payload.as_object_mut() {
+            if let Some(map) = metrics_value.as_object() {
+                for (key, value) in map {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            object.insert("metrics".to_string(), metrics_value);
+        }
+    } else {
+        let metrics_value = json!({
+            "read_only": false,
+            "mutated": true,
+            "elapsed_ms": elapsed_ms,
+            "body_output_bytes": body_output_bytes,
+            "returned_fragments": metrics.returned_fragments,
+            "redaction_mode": REDACTION_MODE,
+        });
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("read_only".to_string(), json!(false));
+            object.insert("mutated".to_string(), json!(true));
+            object.insert("metrics".to_string(), metrics_value);
+        }
     }
 }
 
@@ -8416,7 +8761,7 @@ mod tests {
     fn context_pack_and_gateway_clamp_to_max_response_bytes() {
         assert_eq!(
             crate::ds_gateway_redact::clamp_context_pack_budget(128 * 1024, None, None),
-            (128 * 1024, usize::MAX)
+            (128 * 1024, 64)
         );
         assert_eq!(
             crate::ds_gateway_redact::clamp_context_pack_budget(
@@ -8611,5 +8956,48 @@ mod tests {
             .is_empty());
 
         cleanup_temp_dir(&root);
+    }
+
+    #[test]
+    fn obs5_structural_integrity_whitelist_redacts_disguised_secrets_and_preserves_valid_digests() {
+        let hex64 = "a".repeat(64);
+        let blake3 = format!("blake3:{hex64}");
+        let valid = json!({
+            "rule_digest": blake3,
+            "anchor_id": "anchor-100-200",
+            "receipt_id": "ds_rcpt_000001",
+            "approval_id": "ds_appr_write_1798533519125_42_1",
+            "confirmation_token": hex64,
+        });
+        let mut scrubbed = valid.clone();
+        redact_secret_strings_in_value(&mut scrubbed);
+        assert_eq!(scrubbed, valid);
+        assert_eq!(
+            scrubbed["rule_digest"],
+            json!(format!("blake3:{}", "a".repeat(64)))
+        );
+        assert_eq!(scrubbed["anchor_id"], json!("anchor-100-200"));
+        assert_eq!(scrubbed["receipt_id"], json!("ds_rcpt_000001"));
+        assert_eq!(
+            scrubbed["approval_id"],
+            json!("ds_appr_write_1798533519125_42_1")
+        );
+        assert_eq!(scrubbed["confirmation_token"], json!("a".repeat(64)));
+
+        let disguised = ["sk", "_", "live", "_", "disguised_9876543210"].concat();
+        let mut payload = json!({
+            "foo_digest": disguised,
+            "bar_digest": "token=hidden_val",
+            "anchor_id": "api_key=leaked_val",
+        });
+        redact_secret_strings_in_value(&mut payload);
+        assert_eq!(payload["foo_digest"], json!(REDACTED));
+        assert_ne!(payload["bar_digest"], json!("token=hidden_val"));
+        assert_ne!(payload["anchor_id"], json!("api_key=leaked_val"));
+        let rendered = payload.to_string();
+        assert!(!rendered.contains("disguised_9876543210"));
+        assert!(!rendered.contains("hidden_val"));
+        assert!(!rendered.contains("leaked_val"));
+        assert!(!rendered.contains("sk_live_"));
     }
 }

@@ -53,12 +53,17 @@ struct McpChild {
 
 impl McpChild {
     fn start(root: &Path, state_dir: &Path) -> Self {
+        Self::start_with_extra(root, state_dir, &[])
+    }
+
+    fn start_with_extra(root: &Path, state_dir: &Path, extra_args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_diffspan"))
             .arg("mcp")
             .arg("--root")
             .arg(root)
             .arg("--state-dir")
             .arg(state_dir)
+            .args(extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -127,6 +132,27 @@ fn read_state_events(state_dir: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn mcp_rejects_conflicting_profile_and_tool_profile_flags() {
+    let temp = TempDir::new("mcp_rejects_conflicting_profile_and_tool_profile_flags");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_diffspan"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(temp.path())
+        .arg("--profile")
+        .arg("high-leverage")
+        .arg("--tool-profile")
+        .arg("legacy")
+        .output()
+        .expect("run diffspan mcp");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("cannot be used together"),
+        "expected profile conflict error, stderr: {stderr}"
+    );
+}
+
+#[test]
 fn diffspan_mcp_high_leverage_stdio_session_and_telemetry() {
     let temp = TempDir::new("session");
     let root = temp.path().join("root");
@@ -164,23 +190,24 @@ fn diffspan_mcp_high_leverage_stdio_session_and_telemetry() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("name"))
         .collect();
+    let expected_tools = [
+        "diffspan_diff",
+        "diffspan_investigate",
+        "diffspan_drafts",
+        "diffspan_storage",
+        "diffspan_cleanup",
+        "diffspan_dup",
+        "diffspan_search",
+        "diffspan_outbound_check",
+        "diffspan_canvas_render",
+        "diffspan_canvas_read_annotations",
+    ];
     assert_eq!(
         names.len(),
-        7,
-        "default --state-dir profile must advertise 5+2 tools: {names:?}"
+        expected_tools.len(),
+        "default --state-dir profile must advertise 8+2 tools: {names:?}"
     );
-    for (name, expected) in names.iter().zip(
-        [
-            "diffspan_diff",
-            "diffspan_investigate",
-            "diffspan_drafts",
-            "diffspan_storage",
-            "diffspan_cleanup",
-            "diffspan_canvas_render",
-            "diffspan_canvas_read_annotations",
-        ]
-        .iter(),
-    ) {
+    for (name, expected) in names.iter().zip(expected_tools.iter()) {
         assert_eq!(name, expected);
     }
 
@@ -286,4 +313,165 @@ fn diffspan_mcp_rejects_invalid_cli_arguments_with_exit_code_two() {
         .output()
         .expect("run diffspan mcp with unknown flag");
     assert_eq!(unknown_flag.status.code(), Some(2));
+}
+
+#[test]
+fn diffspan_mcp_profile_and_tool_profile_are_equivalent_and_reject_duplicate_flags() {
+    fn send_request(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        use std::io::{BufRead as _, Write as _};
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        writeln!(stdin, "{request}").expect("write JSON-RPC request");
+        stdin.flush().expect("flush JSON-RPC request");
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).expect("read JSON-RPC response");
+            assert!(
+                read > 0,
+                "MCP server closed stdout before answering {method}"
+            );
+            let response: serde_json::Value =
+                serde_json::from_str(&line).expect("parse JSON-RPC response");
+            if response.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                return response;
+            }
+        }
+    }
+
+    fn notify_initialized(mcp: &mut McpChild) {
+        use std::io::Write as _;
+        writeln!(
+            mcp.stdin,
+            "{}",
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .expect("write initialized notification");
+        mcp.stdin.flush().expect("flush initialized notification");
+    }
+
+    fn initialize_and_tool_names(mcp: &mut McpChild) -> (serde_json::Value, Vec<String>) {
+        let initialize = send_request(
+            &mut mcp.stdin,
+            &mut mcp.reader,
+            1,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "s2-14-diffspan-cli-test", "version": "0.1.0"},
+            }),
+        );
+        notify_initialized(mcp);
+        let tools = send_request(
+            &mut mcp.stdin,
+            &mut mcp.reader,
+            2,
+            "tools/list",
+            serde_json::json!({}),
+        );
+        let names = tools["result"]["tools"]
+            .as_array()
+            .expect("tools/list result.tools should be an array")
+            .iter()
+            .map(|tool| {
+                tool["name"]
+                    .as_str()
+                    .expect("tool entry should have a string name")
+                    .to_string()
+            })
+            .collect();
+        (initialize, names)
+    }
+
+    fn reported_tool_profile(initialize: &serde_json::Value) -> &str {
+        initialize["result"]["toolProfile"]
+            .as_str()
+            .or_else(|| initialize["result"]["serverInfo"]["toolProfile"].as_str())
+            .unwrap_or_else(|| {
+                panic!("initialize response should report toolProfile: {initialize}")
+            })
+    }
+
+    fn close_stdin_and_wait(mcp: McpChild) -> Option<i32> {
+        let McpChild {
+            mut child,
+            stdin,
+            reader,
+        } = mcp;
+        drop(stdin);
+        drop(reader);
+        child.wait().expect("wait for diffspan mcp").code()
+    }
+
+    let temp = TempDir::new("profile_alias");
+    let root = temp.path();
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+    let mut profile_flag = McpChild::start_with_extra(root, &state_dir, &["--profile", "full"]);
+    let (profile_initialize, profile_tools) = initialize_and_tool_names(&mut profile_flag);
+
+    let mut tool_profile_flag =
+        McpChild::start_with_extra(root, &state_dir, &["--tool-profile", "full"]);
+    let (tool_profile_initialize, tool_profile_tools) =
+        initialize_and_tool_names(&mut tool_profile_flag);
+
+    assert_eq!(reported_tool_profile(&profile_initialize), "full");
+    assert_eq!(reported_tool_profile(&tool_profile_initialize), "full");
+    assert_eq!(
+        profile_tools, tool_profile_tools,
+        "--profile full and --tool-profile full should advertise identical tools"
+    );
+    assert_eq!(
+        profile_tools.len(),
+        23,
+        "full profile should advertise 23 tools: {profile_tools:?}"
+    );
+    for required in [
+        "diffspan_dup",
+        "diffspan_search",
+        "diffspan_outbound_check",
+        "diffspan_quarantine",
+        "diffspan_restore",
+    ] {
+        assert!(
+            profile_tools.iter().any(|name| name == required),
+            "full profile missing {required}: {profile_tools:?}"
+        );
+    }
+
+    assert_eq!(close_stdin_and_wait(profile_flag), Some(0));
+    assert_eq!(close_stdin_and_wait(tool_profile_flag), Some(0));
+
+    let duplicate_flags = Command::new(env!("CARGO_BIN_EXE_diffspan"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(root)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--profile")
+        .arg("full")
+        .arg("--tool-profile")
+        .arg("full")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run diffspan mcp with duplicate profile flags");
+    assert_eq!(
+        duplicate_flags.status.code(),
+        Some(2),
+        "--profile and --tool-profile must be mutually exclusive even with equal values; stderr: {}",
+        String::from_utf8_lossy(&duplicate_flags.stderr)
+    );
 }

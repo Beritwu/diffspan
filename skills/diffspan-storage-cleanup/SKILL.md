@@ -30,12 +30,23 @@ Call the DiffSpan MCP tools when available:
    agent caches, duplicates, and worktrees.
 2. `diffspan_cleanup` with `mode: "preview"` (the default) before any cleanup.
    Any non-preview/destructive mode is refused and modifies nothing.
+3. `diffspan_dup` for read-only bounded exact duplicate discovery,
+   distinguishing hardlink aliases from reclaimable copies and excluding
+   `.git/` and credentials. `diffspan_quarantine` is only available when
+   explicitly enabled on the `full` or `ds-gateway` profiles.
 
 CLI fallback when MCP is unavailable:
 
 ```sh
 diffspan storage . --agent-dirs --worktrees --residuals --json
 diffspan clean --preview . --agent-dirs --worktrees --residuals --json
+diffspan dup . --json
+
+# Reversible quarantine workflow (stage/restore/purge require explicit user confirmation)
+diffspan quarantine list --root . --state-dir "$HOME/.diffspan" --json
+diffspan quarantine stage --root . --state-dir "$HOME/.diffspan" --path <rel> --confirm --json
+diffspan quarantine purge --root . --state-dir "$HOME/.diffspan" --preview --json
+diffspan quarantine purge --root . --state-dir "$HOME/.diffspan" --confirm --token <token> --json
 ```
 
 For a specific root, replace `.` with the target directory inside the allowed

@@ -7,6 +7,29 @@
 //! an approved rehydration commit, selective hunk-level partial undo, durable
 //! receipt reload, full undo back to the original bytes, and path traversal
 //! rejection.
+//!
+//! # B-20 Root Cause Analysis (L154 `assert_no_rpc_error` Ubuntu CI flake)
+//!
+//! The intermittent Ubuntu CI failure at L154 had two independent root causes:
+//!
+//! 1. **Luhn false positive on the legacy `approval_id`.** The old default
+//!    `approval_id = format!("ds_appr_{label}_{millis}")` embedded a 13-digit
+//!    Unix millisecond timestamp and was not whitelisted in
+//!    `is_opaque_integrity_field` / `is_valid_opaque_integrity_value`. Roughly
+//!    10% of 13-digit timestamps pass the Luhn checksum, so
+//!    `ensure_zero_raw_leak_value` misclassified the `approval_id` as a payment
+//!    card / credential leak (`"Raw secret leak blocked by @ds gateway"`),
+//!    failing the `assert_no_rpc_error` call at L154 intermittently.
+//! 2. **Approval-ID collision risk.** The old generator lacked both the process
+//!    PID and a monotonic `AtomicU64` sequence counter, so rapid
+//!    same-millisecond or multi-process invocations could collide.
+//!
+//! **Fix:** `approval_params` now emits
+//! `ds_appr_{label}_{millis}_{pid}_{seq}` (a monotonic `APPROVAL_SEQ` plus
+//! `std::process::id()`), both commit handlers return `"approval_id"` in their
+//! structured output, and
+//! `ds_gateway_redact::is_valid_opaque_integrity_value` strictly validates the
+//! `ds_appr_[a-z0-9_]+` shape.
 
 #![cfg(feature = "directory")]
 #![forbid(unsafe_code)]
@@ -589,36 +612,48 @@ fn ds_gateway_redact_write_rehydrated_and_partial_hunk_undo_lifecycle() {
     let receipt_entry = receipt_json["receipts"]
         .get(receipt_id.as_str())
         .expect("persisted receipt entry");
-    let history_snapshot_id = receipt_entry["history_snapshot_id"]
-        .as_str()
-        .expect("history_snapshot_id")
-        .to_string();
-    assert!(
-        !history_snapshot_id.is_empty(),
-        "history_snapshot_id must be recorded"
-    );
     assert!(
         receipt_entry["before_digest"]
             .as_str()
             .is_some_and(|digest| digest.starts_with("blake3:")),
         "before_digest must be a content revision"
     );
-    let manifest_path = state_dir
-        .join("history_vault")
-        .join("manifests")
-        .join(format!("{history_snapshot_id}.manifest"));
-    assert!(
-        manifest_path.is_file(),
-        "HistoryVault snapshot manifest must exist on disk: {}",
-        manifest_path.display()
-    );
-    let chunk_entries = fs::read_dir(state_dir.join("history_vault").join("chunks"))
-        .expect("history vault chunks dir")
-        .count();
-    assert!(
-        chunk_entries > 0,
-        "HistoryVault pre-commit snapshot must persist chunks"
-    );
+    #[cfg(feature = "directory")]
+    let manifest_path = {
+        let history_snapshot_id = receipt_entry["history_snapshot_id"]
+            .as_str()
+            .expect("history_snapshot_id")
+            .to_string();
+        assert!(
+            !history_snapshot_id.is_empty(),
+            "history_snapshot_id must be recorded"
+        );
+        let manifest_path = state_dir
+            .join("history_vault")
+            .join("manifests")
+            .join(format!("{history_snapshot_id}.manifest"));
+        assert!(
+            manifest_path.is_file(),
+            "HistoryVault snapshot manifest must exist on disk: {}",
+            manifest_path.display()
+        );
+        let chunk_entries = fs::read_dir(state_dir.join("history_vault").join("chunks"))
+            .expect("history vault chunks dir")
+            .count();
+        assert!(
+            chunk_entries > 0,
+            "HistoryVault pre-commit snapshot must persist chunks"
+        );
+        manifest_path
+    };
+    #[cfg(not(feature = "directory"))]
+    {
+        let _ = &state_dir;
+        assert!(
+            receipt_entry["history_snapshot_id"].is_null(),
+            "history_snapshot_id must be absent without the directory feature"
+        );
+    }
 
     // --- Self-signed undo guard: approved=true without host token fails closed ---
     let self_signed_undo = call_tool(
@@ -806,6 +841,7 @@ fn ds_gateway_redact_write_rehydrated_and_partial_hunk_undo_lifecycle() {
     let final_receipt_text =
         fs::read_to_string(&receipt_path).expect("read receipt after final undo");
     assert_no_raw_needles(&final_receipt_text, "receipt after final undo");
+    #[cfg(feature = "directory")]
     assert!(
         manifest_path.is_file(),
         "HistoryVault snapshot manifest must remain after undo"
@@ -839,5 +875,619 @@ fn ds_gateway_redact_write_rehydrated_and_partial_hunk_undo_lifecycle() {
             .as_slice(),
         b"outside-original\n".as_slice(),
         "path traversal must never touch a file outside the workspace root"
+    );
+}
+
+#[test]
+fn ds_gateway_luhn_valid_timestamp_approval_id_passes_without_false_positive() {
+    let temp = TempDir::new("luhn_approval");
+    let root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    fs::create_dir_all(&root).expect("create workspace root");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let config_path = root.join("config.env.txt");
+    fs::write(&config_path, ORIGINAL_CONFIG).expect("write config.env.txt");
+    fs::write(root.join("service.conf"), ORIGINAL_SERVICE).expect("write service.conf");
+
+    let mut server =
+        StdioToolServer::new_ds_gateway(root.clone(), 1_048_576, vec![], Some(state_dir.clone()))
+            .expect("ds gateway server");
+    let init = initialize(&mut server);
+    assert_no_rpc_error(&init, "initialize");
+
+    let redact = call_tool(
+        &mut server,
+        1,
+        "ds_redact_context",
+        json!({
+            "seed_path": "config.env.txt",
+            "sensitive_entities": [ENTITY_NAME],
+            "sensitive_secrets": [SECRET_ROTATED],
+        }),
+    );
+    assert_no_rpc_error(&redact, "redact config for luhn approval");
+    assert_no_raw_needles(&redact.raw, "redact config for luhn approval");
+
+    // Preview with a deterministic Luhn-valid 13-digit Unix millisecond
+    // timestamp. This exact shape previously tripped the gateway's raw-secret
+    // scanner and produced "Raw secret leak blocked by @ds gateway".
+    let preview = call_tool(
+        &mut server,
+        2,
+        "write_rehydrated",
+        json!({
+            "path": "config.env.txt",
+            "content": UPDATED_ANCHORED_CONTENT,
+            "approved": false,
+            "approval_id": "ds_appr_write_1798533519125",
+        }),
+    );
+    assert_no_rpc_error(&preview, "write preview luhn approval");
+    assert_no_raw_needles(&preview.raw, "write preview luhn approval");
+    let preview_sc = structured(&preview);
+    assert_eq!(preview_sc["requires_approval"], json!(true));
+    let plan_digest = preview_sc["plan_digest"]
+        .as_str()
+        .expect("plan_digest")
+        .to_string();
+
+    let write_token = server.issue_ds_host_approval(&plan_digest, "test-host");
+    let commit = call_tool(
+        &mut server,
+        3,
+        "write_rehydrated",
+        json!({
+            "path": "config.env.txt",
+            "content": UPDATED_ANCHORED_CONTENT,
+            "approved": true,
+            "host_approval_token": write_token.as_str(),
+            "approval_id": "ds_appr_write_1798533519125_1",
+        }),
+    );
+    assert_no_rpc_error(&commit, "write commit luhn approval");
+    assert_no_raw_needles(&commit.raw, "write commit luhn approval");
+    let commit_sc = structured(&commit);
+    assert_eq!(commit_sc["committed"], json!(true));
+    let receipt_id = commit_sc["receipt_id"]
+        .as_str()
+        .expect("receipt_id")
+        .to_string();
+    let hunk_ids = commit_sc["hunk_ids"].clone();
+    assert_eq!(
+        fs::read(&config_path)
+            .expect("read config after write")
+            .as_slice(),
+        EXPECTED_AFTER_WRITE.as_bytes(),
+        "approved write must produce EXPECTED_AFTER_WRITE"
+    );
+
+    let undo_preview = call_tool(
+        &mut server,
+        4,
+        "undo_rehydrated_hunks",
+        json!({
+            "receipt_id": receipt_id.as_str(),
+            "hunk_ids": hunk_ids.clone(),
+            "approved": false,
+            "approval_id": "ds_appr_undo_1798533519125_2",
+        }),
+    );
+    assert_no_rpc_error(&undo_preview, "undo preview luhn approval");
+    assert_no_raw_needles(&undo_preview.raw, "undo preview luhn approval");
+    let undo_preview_sc = structured(&undo_preview);
+    assert_eq!(undo_preview_sc["requires_approval"], json!(true));
+    let undo_plan_digest = undo_preview_sc["plan_digest"]
+        .as_str()
+        .expect("undo plan_digest")
+        .to_string();
+
+    let undo_token = server.issue_ds_host_approval(&undo_plan_digest, "test-host");
+    let undo_commit = call_tool(
+        &mut server,
+        5,
+        "undo_rehydrated_hunks",
+        json!({
+            "receipt_id": receipt_id.as_str(),
+            "hunk_ids": hunk_ids,
+            "approved": true,
+            "host_approval_token": undo_token.as_str(),
+            "approval_id": "ds_appr_undo_1798533519125_2",
+        }),
+    );
+    assert_no_rpc_error(&undo_commit, "undo commit luhn approval");
+    assert_no_raw_needles(&undo_commit.raw, "undo commit luhn approval");
+    let undo_commit_sc = structured(&undo_commit);
+    assert_eq!(undo_commit_sc["committed"], json!(true));
+    assert_eq!(
+        fs::read(&config_path)
+            .expect("read config after undo")
+            .as_slice(),
+        ORIGINAL_CONFIG.as_bytes(),
+        "undoing every hunk must restore the original file byte-for-byte"
+    );
+}
+
+#[test]
+fn ds_gateway_fifty_iterations_approval_stability_stress() {
+    let temp = TempDir::new("fifty_iterations_stress");
+    let root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    fs::create_dir_all(&root).expect("create workspace root");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let config_path = root.join("config.env.txt");
+    fs::write(&config_path, ORIGINAL_CONFIG).expect("write config.env.txt");
+    fs::write(root.join("service.conf"), ORIGINAL_SERVICE).expect("write service.conf");
+
+    let mut server =
+        StdioToolServer::new_ds_gateway(root.clone(), 1_048_576, vec![], Some(state_dir.clone()))
+            .expect("ds gateway server");
+    let init = initialize(&mut server);
+    assert_no_rpc_error(&init, "initialize");
+
+    let mut seen_approval_ids: Vec<String> = Vec::new();
+    let pid_marker = format!("_{}_", std::process::id());
+
+    for iter in 0..50usize {
+        fs::write(&config_path, ORIGINAL_CONFIG).expect("restore config for iteration");
+        let base_call_id = (iter as i64) * 10 + 1;
+
+        let redact = call_tool(
+            &mut server,
+            base_call_id,
+            "ds_redact_context",
+            json!({
+                "seed_path": "config.env.txt",
+                "sensitive_entities": [ENTITY_NAME],
+                "sensitive_secrets": [SECRET_ROTATED],
+            }),
+        );
+        assert_no_rpc_error(&redact, &format!("iteration {iter} redact"));
+        assert_no_raw_needles(&redact.raw, &format!("iteration {iter} redact"));
+
+        // Preview without an explicit approval_id so the gateway's default
+        // monotonic `ds_appr_write_<millis>_<pid>_<seq>` generator is exercised.
+        let preview = call_tool(
+            &mut server,
+            base_call_id + 1,
+            "write_rehydrated",
+            json!({
+                "path": "config.env.txt",
+                "content": UPDATED_ANCHORED_CONTENT,
+                "approved": false,
+            }),
+        );
+        assert_no_rpc_error(&preview, &format!("iteration {iter} write preview"));
+        assert_no_raw_needles(&preview.raw, &format!("iteration {iter} write preview"));
+        let preview_sc = structured(&preview);
+        assert_eq!(
+            preview_sc["requires_approval"],
+            json!(true),
+            "iteration {iter} write preview must require approval"
+        );
+        let plan_digest = preview_sc["plan_digest"]
+            .as_str()
+            .expect("write plan_digest")
+            .to_string();
+
+        let write_token = server.issue_ds_host_approval(&plan_digest, "test-host");
+        let commit = call_tool(
+            &mut server,
+            base_call_id + 2,
+            "write_rehydrated",
+            json!({
+                "path": "config.env.txt",
+                "content": UPDATED_ANCHORED_CONTENT,
+                "approved": true,
+                "host_approval_token": write_token.as_str(),
+            }),
+        );
+        assert_no_rpc_error(&commit, &format!("iteration {iter} write commit"));
+        assert_no_raw_needles(&commit.raw, &format!("iteration {iter} write commit"));
+        let commit_sc = structured(&commit);
+        assert_eq!(
+            commit_sc["committed"],
+            json!(true),
+            "iteration {iter} write must commit"
+        );
+        let write_approval_id = commit_sc["approval_id"]
+            .as_str()
+            .expect("write commit must return approval_id");
+        assert!(
+            write_approval_id.starts_with("ds_appr_"),
+            "write approval_id must use the ds_appr_ prefix: {write_approval_id}"
+        );
+        assert!(
+            write_approval_id.contains(&pid_marker),
+            "write approval_id must include the process PID: {write_approval_id}"
+        );
+        seen_approval_ids.push(write_approval_id.to_string());
+        let receipt_id = commit_sc["receipt_id"]
+            .as_str()
+            .expect("receipt_id")
+            .to_string();
+        let hunk_ids = commit_sc["hunk_ids"].clone();
+        assert_eq!(
+            fs::read(&config_path)
+                .expect("read config after write")
+                .as_slice(),
+            EXPECTED_AFTER_WRITE.as_bytes(),
+            "iteration {iter} write must produce EXPECTED_AFTER_WRITE"
+        );
+
+        let undo_preview = call_tool(
+            &mut server,
+            base_call_id + 3,
+            "undo_rehydrated_hunks",
+            json!({
+                "receipt_id": receipt_id.as_str(),
+                "hunk_ids": hunk_ids.clone(),
+                "approved": false,
+            }),
+        );
+        assert_no_rpc_error(&undo_preview, &format!("iteration {iter} undo preview"));
+        assert_no_raw_needles(&undo_preview.raw, &format!("iteration {iter} undo preview"));
+        let undo_preview_sc = structured(&undo_preview);
+        assert_eq!(
+            undo_preview_sc["requires_approval"],
+            json!(true),
+            "iteration {iter} undo preview must require approval"
+        );
+        let undo_plan_digest = undo_preview_sc["plan_digest"]
+            .as_str()
+            .expect("undo plan_digest")
+            .to_string();
+
+        let undo_token = server.issue_ds_host_approval(&undo_plan_digest, "test-host");
+        let undo_commit = call_tool(
+            &mut server,
+            base_call_id + 4,
+            "undo_rehydrated_hunks",
+            json!({
+                "receipt_id": receipt_id.as_str(),
+                "hunk_ids": hunk_ids,
+                "approved": true,
+                "host_approval_token": undo_token.as_str(),
+            }),
+        );
+        assert_no_rpc_error(&undo_commit, &format!("iteration {iter} undo commit"));
+        assert_no_raw_needles(&undo_commit.raw, &format!("iteration {iter} undo commit"));
+        let undo_commit_sc = structured(&undo_commit);
+        assert_eq!(
+            undo_commit_sc["committed"],
+            json!(true),
+            "iteration {iter} undo must commit"
+        );
+        let undo_approval_id = undo_commit_sc["approval_id"]
+            .as_str()
+            .expect("undo commit must return approval_id");
+        assert!(
+            undo_approval_id.starts_with("ds_appr_"),
+            "undo approval_id must use the ds_appr_ prefix: {undo_approval_id}"
+        );
+        assert!(
+            undo_approval_id.contains(&pid_marker),
+            "undo approval_id must include the process PID: {undo_approval_id}"
+        );
+        seen_approval_ids.push(undo_approval_id.to_string());
+        assert_eq!(
+            fs::read(&config_path)
+                .expect("read config after undo")
+                .as_slice(),
+            ORIGINAL_CONFIG.as_bytes(),
+            "iteration {iter} undo must restore ORIGINAL_CONFIG byte-for-byte"
+        );
+    }
+
+    assert!(
+        !seen_approval_ids.is_empty(),
+        "stress run must collect approval_ids from commit calls"
+    );
+    assert_eq!(
+        seen_approval_ids.len(),
+        100,
+        "50 iterations x (write commit + undo commit) must yield 100 approval_ids"
+    );
+
+    let mut unique_ids = std::collections::HashSet::new();
+    for id in &seen_approval_ids {
+        assert!(
+            unique_ids.insert(id.clone()),
+            "approval_id collision across rapid same-millisecond calls: {id}"
+        );
+    }
+    assert_eq!(
+        unique_ids.len(),
+        100,
+        "all 100 approval_ids must be globally unique"
+    );
+}
+
+#[test]
+fn ds_gateway_multithreaded_concurrent_approval_race_free() {
+    const THREADS: usize = 8;
+    const CYCLES_PER_THREAD: usize = 10;
+
+    let mut all_approval_ids: Vec<String> = Vec::new();
+    let mut all_receipt_ids: Vec<String> = Vec::new();
+
+    let barrier = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for thread_idx in 0..THREADS {
+            let barrier = &barrier;
+            handles.push(scope.spawn(move || {
+                let temp = TempDir::new(&format!("mt_t{thread_idx}"));
+                let root = temp.path().join("workspace");
+                let state_dir = temp.path().join("state");
+                fs::create_dir_all(&root).expect("create workspace root");
+                fs::create_dir_all(&state_dir).expect("create state dir");
+                let config_path = root.join("config.env.txt");
+                fs::write(&config_path, ORIGINAL_CONFIG).expect("write config.env.txt");
+                fs::write(root.join("service.conf"), ORIGINAL_SERVICE)
+                    .expect("write service.conf");
+
+                let mut server = StdioToolServer::new_ds_gateway(
+                    root.clone(),
+                    1_048_576,
+                    vec![],
+                    Some(state_dir.clone()),
+                )
+                .expect("ds gateway server");
+                let init = initialize(&mut server);
+                assert_no_rpc_error(&init, &format!("thread {thread_idx} initialize"));
+
+                barrier.wait();
+
+                let pid_marker = format!("_{}_", std::process::id());
+                let mut approval_ids: Vec<String> = Vec::with_capacity(CYCLES_PER_THREAD * 2);
+                let mut receipt_ids: Vec<String> = Vec::with_capacity(CYCLES_PER_THREAD);
+
+                for iter in 0..CYCLES_PER_THREAD {
+                    fs::write(&config_path, ORIGINAL_CONFIG)
+                        .expect("restore config for iteration");
+                    let base_call_id = (iter as i64) * 10 + 1;
+
+                    let redact = call_tool(
+                        &mut server,
+                        base_call_id,
+                        "ds_redact_context",
+                        json!({
+                            "seed_path": "config.env.txt",
+                            "sensitive_entities": [ENTITY_NAME],
+                            "sensitive_secrets": [SECRET_ROTATED],
+                        }),
+                    );
+                    assert_no_rpc_error(
+                        &redact,
+                        &format!("thread {thread_idx} iteration {iter} redact"),
+                    );
+                    assert_no_raw_needles(
+                        &redact.raw,
+                        &format!("thread {thread_idx} iteration {iter} redact"),
+                    );
+
+                    let write_preview = call_tool(
+                        &mut server,
+                        base_call_id + 1,
+                        "write_rehydrated",
+                        json!({
+                            "path": "config.env.txt",
+                            "content": UPDATED_ANCHORED_CONTENT,
+                            "approved": false,
+                        }),
+                    );
+                    assert_no_rpc_error(
+                        &write_preview,
+                        &format!("thread {thread_idx} iteration {iter} write preview"),
+                    );
+                    assert_no_raw_needles(
+                        &write_preview.raw,
+                        &format!("thread {thread_idx} iteration {iter} write preview"),
+                    );
+                    let write_preview_sc = structured(&write_preview);
+                    assert_eq!(
+                        write_preview_sc["requires_approval"],
+                        json!(true),
+                        "thread {thread_idx} iteration {iter} write preview must require approval"
+                    );
+                    let write_plan_digest = write_preview_sc["plan_digest"]
+                        .as_str()
+                        .expect("write plan_digest")
+                        .to_string();
+
+                    let write_token =
+                        server.issue_ds_host_approval(&write_plan_digest, "test-host");
+                    let write_commit = call_tool(
+                        &mut server,
+                        base_call_id + 2,
+                        "write_rehydrated",
+                        json!({
+                            "path": "config.env.txt",
+                            "content": UPDATED_ANCHORED_CONTENT,
+                            "approved": true,
+                            "host_approval_token": write_token.as_str(),
+                        }),
+                    );
+                    assert_no_rpc_error(
+                        &write_commit,
+                        &format!("thread {thread_idx} iteration {iter} write commit"),
+                    );
+                    assert_no_raw_needles(
+                        &write_commit.raw,
+                        &format!("thread {thread_idx} iteration {iter} write commit"),
+                    );
+                    let write_commit_sc = structured(&write_commit);
+                    assert_eq!(
+                        write_commit_sc["committed"],
+                        json!(true),
+                        "thread {thread_idx} iteration {iter} write must commit"
+                    );
+                    let write_approval_id = write_commit_sc["approval_id"]
+                        .as_str()
+                        .expect("write commit must return approval_id");
+                    assert!(
+                        write_approval_id.starts_with("ds_appr_"),
+                        "write approval_id must use the ds_appr_ prefix: {write_approval_id}"
+                    );
+                    assert!(
+                        write_approval_id.contains(&pid_marker),
+                        "write approval_id must include the process PID: {write_approval_id}"
+                    );
+                    approval_ids.push(write_approval_id.to_string());
+
+                    let receipt_id = write_commit_sc["receipt_id"]
+                        .as_str()
+                        .expect("write commit must return receipt_id");
+                    assert!(
+                        !receipt_id.is_empty(),
+                        "thread {thread_idx} iteration {iter} receipt_id must be non-empty"
+                    );
+                    let hunk_ids = write_commit_sc["hunk_ids"].clone();
+                    assert_eq!(
+                        fs::read(&config_path)
+                            .expect("read config after write")
+                            .as_slice(),
+                        EXPECTED_AFTER_WRITE.as_bytes(),
+                        "thread {thread_idx} iteration {iter} write must produce EXPECTED_AFTER_WRITE"
+                    );
+
+                    let undo_preview = call_tool(
+                        &mut server,
+                        base_call_id + 3,
+                        "undo_rehydrated_hunks",
+                        json!({
+                            "receipt_id": receipt_id,
+                            "hunk_ids": hunk_ids.clone(),
+                            "approved": false,
+                        }),
+                    );
+                    assert_no_rpc_error(
+                        &undo_preview,
+                        &format!("thread {thread_idx} iteration {iter} undo preview"),
+                    );
+                    assert_no_raw_needles(
+                        &undo_preview.raw,
+                        &format!("thread {thread_idx} iteration {iter} undo preview"),
+                    );
+                    let undo_preview_sc = structured(&undo_preview);
+                    assert_eq!(
+                        undo_preview_sc["requires_approval"],
+                        json!(true),
+                        "thread {thread_idx} iteration {iter} undo preview must require approval"
+                    );
+                    let undo_plan_digest = undo_preview_sc["plan_digest"]
+                        .as_str()
+                        .expect("undo plan_digest")
+                        .to_string();
+
+                    let undo_token =
+                        server.issue_ds_host_approval(&undo_plan_digest, "test-host");
+                    let undo_commit = call_tool(
+                        &mut server,
+                        base_call_id + 4,
+                        "undo_rehydrated_hunks",
+                        json!({
+                            "receipt_id": receipt_id,
+                            "hunk_ids": hunk_ids,
+                            "approved": true,
+                            "host_approval_token": undo_token.as_str(),
+                        }),
+                    );
+                    assert_no_rpc_error(
+                        &undo_commit,
+                        &format!("thread {thread_idx} iteration {iter} undo commit"),
+                    );
+                    assert_no_raw_needles(
+                        &undo_commit.raw,
+                        &format!("thread {thread_idx} iteration {iter} undo commit"),
+                    );
+                    let undo_commit_sc = structured(&undo_commit);
+                    assert_eq!(
+                        undo_commit_sc["committed"],
+                        json!(true),
+                        "thread {thread_idx} iteration {iter} undo must commit"
+                    );
+                    let undo_approval_id = undo_commit_sc["approval_id"]
+                        .as_str()
+                        .expect("undo commit must return approval_id");
+                    assert!(
+                        undo_approval_id.starts_with("ds_appr_"),
+                        "undo approval_id must use the ds_appr_ prefix: {undo_approval_id}"
+                    );
+                    assert!(
+                        undo_approval_id.contains(&pid_marker),
+                        "undo approval_id must include the process PID: {undo_approval_id}"
+                    );
+                    approval_ids.push(undo_approval_id.to_string());
+
+                    assert_eq!(
+                        fs::read(&config_path)
+                            .expect("read config after undo")
+                            .as_slice(),
+                        ORIGINAL_CONFIG.as_bytes(),
+                        "thread {thread_idx} iteration {iter} undo must restore ORIGINAL_CONFIG byte-for-byte"
+                    );
+
+                    receipt_ids.push(receipt_id.to_string());
+                }
+
+                (approval_ids, receipt_ids)
+            }));
+        }
+
+        for handle in handles {
+            let (approval_ids, receipt_ids) = handle.join().expect("worker thread panicked");
+            all_approval_ids.extend(approval_ids);
+            all_receipt_ids.extend(receipt_ids);
+        }
+    });
+
+    assert!(
+        !all_approval_ids.is_empty(),
+        "concurrent stress run must collect approval_ids"
+    );
+    assert_eq!(
+        all_approval_ids.len(),
+        THREADS * CYCLES_PER_THREAD * 2,
+        "8 threads x 10 cycles x 2 commits must yield 160 approval_ids"
+    );
+    let pid_marker = format!("_{}_", std::process::id());
+    for id in &all_approval_ids {
+        assert!(
+            id.starts_with("ds_appr_"),
+            "approval_id must use the ds_appr_ prefix: {id}"
+        );
+        assert!(
+            id.contains(&pid_marker),
+            "approval_id must include the process PID: {id}"
+        );
+    }
+    let unique_approval_ids: std::collections::HashSet<String> =
+        all_approval_ids.iter().cloned().collect();
+    assert_eq!(
+        unique_approval_ids.len(),
+        THREADS * CYCLES_PER_THREAD * 2,
+        "all 160 approval_ids must be globally unique across 8 concurrent threads"
+    );
+
+    assert_eq!(
+        all_receipt_ids.len(),
+        THREADS * CYCLES_PER_THREAD,
+        "8 threads x 10 cycles must yield 80 receipt_ids"
+    );
+    for id in &all_receipt_ids {
+        assert!(!id.is_empty(), "receipt_id must be non-empty");
+        assert!(
+            id.starts_with("ds_rcpt_"),
+            "receipt_id must use the ds_rcpt_ prefix: {id}"
+        );
+    }
+    let unique_receipt_ids: std::collections::HashSet<String> =
+        all_receipt_ids.iter().cloned().collect();
+    assert_eq!(
+        unique_receipt_ids.len(),
+        THREADS * CYCLES_PER_THREAD,
+        "all 80 receipt_ids must be globally unique across 8 concurrent threads"
     );
 }

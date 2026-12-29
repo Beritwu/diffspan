@@ -731,6 +731,26 @@ fn r3_security_legacy_tools_and_diff_block_sensitive_files_and_dirs() {
         }
     }
 
+    #[cfg(not(feature = "directory"))]
+    {
+        let reply = call_tool(
+            &mut legacy,
+            5,
+            "compare_directories",
+            json!({"left": "parent_left", "right": "parent_right"}),
+        );
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32603),
+            "compare_directories must report directory support disabled: {reply}"
+        );
+        let message = reply["error"]["message"].as_str().expect("error message");
+        assert!(
+            message.to_ascii_lowercase().contains("directory"),
+            "compare_directories error must mention directory support: {reply}"
+        );
+    }
+
     let mut hl = StdioToolServer::new_high_leverage(root.to_path_buf(), 1_048_576, vec![], None)
         .expect("hl server");
     initialize(&mut hl);

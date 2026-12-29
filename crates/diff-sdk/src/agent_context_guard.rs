@@ -144,15 +144,18 @@ pub fn normalize_expected_revision_key(raw: &str) -> Result<String, AgentGuardEr
     }
 
     let mut unified = trimmed.replace('\\', "/");
-    if unified.starts_with("//?/")
-        && unified
+    if let Some(rest) = unified.strip_prefix("//?/") {
+        if rest
             .as_bytes()
-            .get(4..8)
+            .get(0..4)
             .is_some_and(|b| b.eq_ignore_ascii_case(b"unc/"))
-    {
-        unified = format!("//{}", &unified[8..]);
-    } else if let Some(rest) = unified.strip_prefix("//?/") {
-        unified = rest.to_string();
+        {
+            if let Some(unc_tail) = rest.get(4..) {
+                unified = format!("//{unc_tail}");
+            }
+        } else {
+            unified = rest.to_string();
+        }
     }
 
     let (prefix, rest) = if let Some(rest) = unified.strip_prefix("//") {
@@ -694,21 +697,19 @@ fn path_is_symlink_or_reparse(path: &Path) -> bool {
 
 fn normalize_for_match(path: &str) -> String {
     let mut s = path.to_string();
-    if s.starts_with("\\\\?\\") || s.starts_with("//?/") {
-        let rest = s[4..].to_string();
-        let is_extended_unc = {
-            let bytes = rest.as_bytes();
-            bytes.len() >= 4
-                && bytes[0].eq_ignore_ascii_case(&b'u')
-                && bytes[1].eq_ignore_ascii_case(&b'n')
-                && bytes[2].eq_ignore_ascii_case(&b'c')
-                && (bytes[3] == b'\\' || bytes[3] == b'/')
-        };
+    if let Some(rest_ref) = s.strip_prefix("\\\\?\\").or_else(|| s.strip_prefix("//?/")) {
+        let rest = rest_ref.to_string();
+        let is_extended_unc = rest.as_bytes().get(0..4).is_some_and(|b| {
+            b.get(0..3).is_some_and(|p| p.eq_ignore_ascii_case(b"unc"))
+                && matches!(b.get(3), Some(b'\\' | b'/'))
+        });
         if is_extended_unc {
-            let mut combined = String::with_capacity(rest.len() + 1);
-            combined.push_str("//");
-            combined.push_str(&rest[4..]);
-            s = combined;
+            if let Some(tail) = rest.get(4..) {
+                let mut combined = String::with_capacity(tail.len() + 2);
+                combined.push_str("//");
+                combined.push_str(tail);
+                s = combined;
+            }
         } else {
             s = rest;
         }
@@ -1155,22 +1156,28 @@ fn redact_pem_blocks(text: &str) -> (String, usize, bool) {
             out.push_str(remainder);
             break;
         };
-        let after_begin = &remainder[begin_idx..];
+        let Some(after_begin) = remainder.get(begin_idx..) else {
+            out.push_str(remainder);
+            break;
+        };
         let header_line_end = after_begin.find('\n');
         let header_line = match header_line_end {
-            Some(index) => &after_begin[..index],
+            Some(index) => after_begin.get(..index).unwrap_or(after_begin),
             None => after_begin,
         };
         if !header_line.contains("PRIVATE KEY-----") {
             let copy_len = begin_idx + "-----BEGIN ".len();
-            out.push_str(&remainder[..copy_len]);
-            remainder = &remainder[copy_len..];
+            out.push_str(remainder.get(..copy_len).unwrap_or(remainder));
+            remainder = remainder.get(copy_len..).unwrap_or("");
             continue;
         }
         let search_start = header_line_end
             .map(|index| index + 1)
             .unwrap_or(after_begin.len());
-        let after_header = &after_begin[search_start..];
+        let Some(after_header) = after_begin.get(search_start..) else {
+            out.push_str(remainder);
+            break;
+        };
 
         let end_rel = after_header.find("-----END ");
         let next_begin_rel = after_header.find("-----BEGIN ");
@@ -1178,9 +1185,9 @@ fn redact_pem_blocks(text: &str) -> (String, usize, bool) {
             if next_begin_rel.map(|next| next < end_idx).unwrap_or(false) {
                 return None;
             }
-            let after_end = &after_header[end_idx..];
+            let after_end = after_header.get(end_idx..)?;
             let end_line_end = after_end.find('\n').unwrap_or(after_end.len());
-            let end_line = &after_end[..end_line_end];
+            let end_line = after_end.get(..end_line_end)?;
             if end_line.contains("PRIVATE KEY-----") {
                 Some(end_idx + end_line_end)
             } else {
@@ -1188,12 +1195,12 @@ fn redact_pem_blocks(text: &str) -> (String, usize, bool) {
             }
         });
 
-        out.push_str(&remainder[..begin_idx]);
+        out.push_str(remainder.get(..begin_idx).unwrap_or(""));
         if let Some(block_end_rel) = valid_end {
             out.push_str("[REDACTED:private_key_pem]");
             count += 1;
             let advance = begin_idx + search_start + block_end_rel;
-            remainder = &remainder[advance..];
+            remainder = remainder.get(advance..).unwrap_or("");
         } else {
             out.push_str("[REDACTED:private_key_pem_unterminated]");
             count += 1;
@@ -1202,7 +1209,7 @@ fn redact_pem_blocks(text: &str) -> (String, usize, bool) {
                 Some(next_begin) => begin_idx + search_start + next_begin,
                 None => remainder.len(),
             };
-            remainder = &remainder[advance..];
+            remainder = remainder.get(advance..).unwrap_or("");
         }
     }
     (out, count, unterminated)
@@ -2384,6 +2391,53 @@ mod tests {
         assert!(
             resolved.is_some(),
             "non-ASCII UNC path candidates should resolve uniquely"
+        );
+    }
+
+    #[test]
+    fn redact_pem_blocks_handles_multibyte_cjk_and_emoji_adjacent_to_markers() {
+        let begin = concat!("-----", "BEGIN PRIVATE KEY-----");
+        let end = concat!("-----", "END PRIVATE KEY-----");
+        let cert_begin = concat!("-----", "BEGIN CERTIFICATE-----");
+
+        let terminated = format!("中文前缀🔒{begin}\nsecretbody123\n{end}\n🚀中文后缀");
+        let (out, count, unterminated) = super::redact_pem_blocks(&terminated);
+        assert_eq!(count, 1);
+        assert!(!unterminated);
+        assert!(out.contains("[REDACTED:private_key_pem]"));
+        assert!(!out.contains("secretbody123"));
+        assert!(out.contains("中文前缀🔒"));
+        assert!(out.contains("🚀中文后缀"));
+
+        let unterminated_text = format!("中文前缀🔒{begin}\nsecretbody456\n🚀中文后缀");
+        let (out, count, unterminated) = super::redact_pem_blocks(&unterminated_text);
+        assert_eq!(count, 1);
+        assert!(unterminated);
+        assert!(out.contains("[REDACTED:private_key_pem_unterminated]"));
+        assert!(!out.contains("secretbody456"));
+        assert!(out.contains("中文前缀🔒"));
+
+        let certificate = format!("🚀中文前缀{cert_begin}\nbody\n中文后缀🔒");
+        let (out, count, unterminated) = super::redact_pem_blocks(&certificate);
+        assert_eq!(count, 0);
+        assert!(!unterminated);
+        assert_eq!(out, certificate);
+    }
+
+    #[test]
+    fn normalize_for_match_handles_non_ascii_and_emoji_unc_paths() {
+        assert_eq!(
+            super::normalize_for_match(r"\\?\UNC\服务器🚀\中文目录\文件.txt"),
+            "//服务器🚀/中文目录/文件.txt"
+        );
+        let drive = super::normalize_for_match(r"\\?\D:\测试😀\报告.md");
+        assert!(
+            !drive.starts_with("\\\\?\\"),
+            "extended-length prefix should be stripped: {drive}"
+        );
+        assert!(
+            drive.contains("测试😀/报告.md"),
+            "non-ASCII drive path should retain its unicode components: {drive}"
         );
     }
 }

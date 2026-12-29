@@ -321,7 +321,55 @@ fn format_compare_error(error: &CompareError) -> String {
     text
 }
 
-fn render_change(out: &mut String, change: &Change, redact_paths: bool) {
+fn humanize_document_change_value(value: &str) -> String {
+    match value {
+        "text_differs" => "正文内容存在差异".to_string(),
+        "text_and_structure_differs" => "正文与排版结构均存在差异".to_string(),
+        "structure_or_style_differs" => "排版或样式存在差异".to_string(),
+        "part_scope_differs" => "文档章节范围不同".to_string(),
+        "undecodable" => "部分内容无法解析".to_string(),
+        "identical" => "内容一致".to_string(),
+        "text=true,struct=true" => "正文与排版样式均有变动".to_string(),
+        "text=true,struct=false" => "仅正文内容变动，排版样式一致".to_string(),
+        "text=false,struct=true" => "正文内容一致，仅排版或样式变动".to_string(),
+        "text=false,struct=false" => "正文与排版样式均无变动".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_document_compare_result(result: &CompareResult) -> bool {
+    const DOCUMENT_MARKERS: [&str; 5] = ["docx", "doc", "pdf", "pptx", "pptm"];
+    const DOCUMENT_EXTENSIONS: [&str; 6] = [".docx", ".doc", ".pdf", ".pptx", ".pptm", ".ppt"];
+
+    if let Some(adapter_version) = result.adapter_version.as_deref() {
+        let lower = adapter_version.to_ascii_lowercase();
+        if lower.contains("document")
+            || DOCUMENT_MARKERS
+                .into_iter()
+                .any(|marker| lower.contains(marker))
+        {
+            return true;
+        }
+    }
+
+    let candidates = [
+        result.scope.trim().to_ascii_lowercase(),
+        result.left.locator.trim().to_ascii_lowercase(),
+        result.right.locator.trim().to_ascii_lowercase(),
+    ];
+    candidates.into_iter().any(|candidate| {
+        DOCUMENT_EXTENSIONS
+            .into_iter()
+            .any(|extension| candidate.ends_with(extension))
+    })
+}
+
+fn render_change(
+    out: &mut String,
+    change: &Change,
+    redact_paths: bool,
+    humanize_document_values: bool,
+) {
     let kind = escape_html(change_kind_label(&change.kind));
     let importance = escape_html(importance_label(&change.importance));
     let mut location_parts = Vec::new();
@@ -345,16 +393,20 @@ fn render_change(out: &mut String, change: &Change, redact_paths: bool) {
     } else {
         location_parts.join(" · ")
     };
-    let left = change
-        .left_value
-        .as_deref()
-        .map(escape_html)
-        .unwrap_or_else(|| "—".to_string());
-    let right = change
-        .right_value
-        .as_deref()
-        .map(escape_html)
-        .unwrap_or_else(|| "—".to_string());
+    let format_value = |value: Option<&str>| {
+        value
+            .map(|value| {
+                let rendered = if humanize_document_values {
+                    humanize_document_change_value(value)
+                } else {
+                    value.to_string()
+                };
+                escape_html(&rendered)
+            })
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let left = format_value(change.left_value.as_deref());
+    let right = format_value(change.right_value.as_deref());
     let _ = write!(
         out,
         "<tr><td>{kind}</td><td>{importance}</td><td>{location}</td><td><code>{left}</code></td><td><code>{right}</code></td></tr>"
@@ -367,6 +419,7 @@ fn render_pair(
     status: &ResponseStatus,
     redact_paths: bool,
 ) {
+    let humanize_doc_values = is_document_compare_result(result);
     let _ = write!(
         out,
         "<section class=\"card\"><h2>比对对象</h2><div class=\"pair\"><div class=\"side\"><span class=\"tag\">左侧</span><code>{}</code></div><div class=\"side\"><span class=\"tag\">右侧</span><code>{}</code></div></div>",
@@ -410,7 +463,7 @@ fn render_pair(
     } else {
         out.push_str("<table class=\"changes\"><thead><tr><th>类型</th><th>重要性</th><th>位置</th><th>左侧</th><th>右侧</th></tr></thead><tbody>");
         for change in &result.changes {
-            render_change(out, change, redact_paths);
+            render_change(out, change, redact_paths, humanize_doc_values);
         }
         out.push_str("</tbody></table>");
     }
@@ -1142,5 +1195,137 @@ mod tests {
         assert!(!html.contains("alice"));
         assert!(html.contains("[REDACTED_USER]"));
         assert_no_rust_debug_labels(&html);
+    }
+
+    #[test]
+    fn document_changes_render_human_labels_without_internal_enum_jargon() {
+        let make_change = |left: &str, right: &str| {
+            let mut ch = Change::plain(ChangeKind::Changed, Importance::Major, None, None);
+            ch.left_value = Some(left.to_string());
+            ch.right_value = Some(right.to_string());
+            ch
+        };
+        let mut response = crate::compare(&SdkRequest {
+            format: None,
+            request: CompareRequest::new(
+                "doc-html-test",
+                "contract.docx",
+                CompareMode::Semantic,
+                SourceInput::new("left/contract.docx"),
+                SourceInput::new("right/contract.docx"),
+            ),
+            input: CompareInput::Inline {
+                left: ByteInput::utf8("alpha\n"),
+                right: ByteInput::utf8("beta\n"),
+            },
+        });
+        match &mut response.outcome {
+            CompareOutcome::Pair { result } => {
+                result.changes = vec![
+                    make_change("text_differs", "text=true,struct=false"),
+                    make_change("structure_or_style_differs", "text=false,struct=true"),
+                    make_change("part_scope_differs", "text=true,struct=true"),
+                    make_change("undecodable", "text=false,struct=false"),
+                ];
+            }
+            _ => panic!("expected a pair comparison"),
+        }
+
+        let html = render_compare_response_html("文档比对", &response, true);
+
+        for expected in [
+            "正文内容存在差异",
+            "排版或样式存在差异",
+            "文档章节范围不同",
+            "部分内容无法解析",
+            "仅正文内容变动，排版样式一致",
+        ] {
+            assert!(html.contains(expected), "missing human label: {expected}");
+        }
+        for forbidden in [
+            "text_differs",
+            "structure_or_style_differs",
+            "part_scope_differs",
+            "undecodable",
+            "text=true,struct=",
+            "text=false,struct=",
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "internal enum jargon leaked into HTML: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_literal_values_are_preserved_verbatim_in_html_report() {
+        let left_json = r#"{"state":"identical","note":"text_differs"}"#;
+        let right_json = r#"{"state":"changed","note":"undecodable"}"#;
+        let response = crate::compare(&SdkRequest {
+            format: Some("json".to_string()),
+            request: CompareRequest::new(
+                "json-html-test",
+                "status.json",
+                CompareMode::Semantic,
+                SourceInput::new("left/status.json"),
+                SourceInput::new("right/status.json"),
+            ),
+            input: CompareInput::Inline {
+                left: ByteInput::utf8(left_json),
+                right: ByteInput::utf8(right_json),
+            },
+        });
+        let html = render_compare_response_html("JSON 比对", &response, true);
+        for expected in ["identical", "changed", "text_differs", "undecodable"] {
+            assert!(html.contains(expected), "missing literal: {expected}");
+        }
+        for forbidden in ["内容一致", "正文内容存在差异", "部分内容无法解析"] {
+            assert!(
+                !html.contains(forbidden),
+                "document label leaked into JSON report: {forbidden}"
+            );
+        }
+
+        // Adjust the status.json comparison result so left_value/right_value
+        // hold the exact unquoted literals, not internal enum variant names.
+        let make_change = |left: &str, right: &str| {
+            let mut ch = Change::plain(ChangeKind::Changed, Importance::Major, None, None);
+            ch.left_value = Some(left.to_string());
+            ch.right_value = Some(right.to_string());
+            ch
+        };
+        let mut status_response = response.clone();
+        match &mut status_response.outcome {
+            CompareOutcome::Pair { result } => {
+                result.changes = vec![
+                    make_change("identical", "changed"),
+                    make_change("text_differs", "undecodable"),
+                ];
+            }
+            _ => panic!("expected a pair comparison"),
+        }
+        let status_html = render_compare_response_html("status.json 比对", &status_response, true);
+        assert!(
+            status_html.contains("<code>identical</code>"),
+            "missing verbatim literal: identical"
+        );
+        assert!(
+            status_html.contains("<code>changed</code>"),
+            "missing verbatim literal: changed"
+        );
+        assert!(
+            status_html.contains("<code>text_differs</code>"),
+            "missing verbatim literal: text_differs"
+        );
+        assert!(
+            status_html.contains("<code>undecodable</code>"),
+            "missing verbatim literal: undecodable"
+        );
+        for forbidden in ["内容一致", "正文内容存在差异", "部分内容无法解析"] {
+            assert!(
+                !status_html.contains(forbidden),
+                "document label leaked into JSON literal report: {forbidden}"
+            );
+        }
     }
 }

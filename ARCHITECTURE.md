@@ -13,7 +13,7 @@ only through explicit, journaled operations.
 | `diff-formats` | Structural parsers for JSON, JSONL, XML, XLSX/XLSM, HTML tables, DOCX/PPTX/PDF/legacy DOC, archives, images, media, SQLite, Parquet, source syntax, and optional local OCR (`DIFFSPAN_OCR_MODEL_DIR`). |
 | `diff-local` | Directory enumeration, pairing, snapshots, watch, history, physical-identity/allocated-size probes, exact duplicate detection, cloud-placeholder guards, and space-timeline accounting. Enabled by the `directory` feature. |
 | `diff-plan` | Three-way merge preview, patch preview, approval binding, preflight, single-file commit, reconcile, and undo. |
-| `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools: `legacy` (11 legacy tools), `high-leverage` (`diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup`), `high-leverage-5` (adds both canvas tools), `full` (legacy + high-leverage + canvas), and `ds-gateway` (high-leverage + gateway + canvas). Storage/cleanup tools reuse `diff_sdk::storage_scan` under the `directory` feature and fail closed with a structured error otherwise. |
+| `diff-mcp` | MCP stdio server used by `diffspan mcp`. The compact JSON-RPC dispatcher exposes `capabilities`, `compare`, `next_page`, `cancel`, and `release`. The stdio server adds profile-selected tools across 5 profiles and 26 unique tools: `legacy` (11 legacy tools); `high-leverage` (8 read-only tools: `diffspan_diff`, `diffspan_investigate`, `diffspan_drafts`, `diffspan_storage`, `diffspan_cleanup`, `diffspan_dup`, `diffspan_search`, `diffspan_outbound_check`); `high-leverage-5` (10 tools: the 8 high-leverage read-only tools + 2 canvas tools `diffspan_canvas_render`, `diffspan_canvas_read_annotations`); `full` (23 tools: 11 legacy + 8 high-leverage + 2 canvas + 2 controlled write tools `diffspan_quarantine`, `diffspan_restore`); and `ds-gateway` (15 tools: 8 high-leverage + 3 `@ds` gateway tools `ds_redact_context`, `write_rehydrated`, `undo_rehydrated_hunks` + 2 canvas + 2 controlled write tools `diffspan_quarantine`, `diffspan_restore`). Storage/cleanup tools reuse `diff_sdk::storage_scan` under the `directory` feature and fail closed with a structured error otherwise. |
 
 Safety properties that belong to this layer:
 
@@ -48,7 +48,7 @@ Workflow safety properties:
 `diff-cli` ships two binaries:
 
 - `diff-cli` — JSON/JSONL protocol (`compare`, `batch`, `jsonl`, `session`, `facts`, `vault`, …).
-- `diffspan` — positional compare, `diffspan mcp` (profile names `legacy`, `high-leverage`, `high-leverage-5`, `full`, `ds-gateway`), read-only `diffspan storage`, read-only `diffspan clean --preview`, and vault/open/run.
+- `diffspan` — positional compare (`diffspan <left> <right>`) and `diffspan compare`; the 10 formal CLI subcommands `batch`, `merge`, `drafts`, `dup`, `quarantine`, `search`, `watch`, `backup`, `restore`, `outbound`; `diffspan mcp` (profile names `legacy`, `high-leverage`, `high-leverage-5`, `full`, `ds-gateway`); read-only `diffspan storage`; read-only `diffspan clean --preview`; and vault/open/run.
 
 Agent companion skills, client setup snippets, and the pre-delete guard hook
 template live under `skills/` (`diffspan-storage-cleanup`, `diffspan-verify`,

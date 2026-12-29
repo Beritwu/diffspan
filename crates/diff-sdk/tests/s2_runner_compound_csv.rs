@@ -1,4 +1,7 @@
-//! Adversarial regression test for the `compound_csv` directory routing bug in
+//! Adversarial regression test for `compound_csv` directory routing.
+#![cfg(feature = "directory")]
+
+//! Detailed trace for `runner::directory_pair_fn`.
 //! `runner::directory_pair_fn`.
 //!
 //! Trace under test:
