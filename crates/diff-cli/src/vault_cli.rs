@@ -1,10 +1,13 @@
 //! `diffspan vault`, `diffspan open`, and `diffspan run` subcommands backed by
 //! `diff_sdk::secret_vault` and `diff_sdk::dsvault_container`.
 //!
-//! Vault secrets are decrypted and resolved only in memory. Secret values are
-//! never echoed, written to disk, or included in JSON summaries. Edit-session
-//! plaintext is extracted only into a private temporary directory and is always
-//! wiped before the command returns.
+//! Vault secrets are decrypted and resolved only in memory. diffspan itself
+//! never prints or echoes secret values, writes them to disk, or includes them
+//! in JSON summaries. Note that terminal echo of interactive stdin is controlled
+//! by the terminal/OS, not by diffspan; use piped or redirected stdin for
+//! `--passphrase-stdin`, `--value-stdin`, and `--new-passphrase-stdin`.
+//! Edit-session plaintext is extracted only into a private temporary directory
+//! and is always wiped before the command returns.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -14,15 +17,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
+use diff_sdk::agent_context_guard::redact_host_paths;
 use diff_sdk::dsvault_container::{
     begin_encrypted_edit_session, finalize_encrypted_edit_session, is_office_lock_file_name,
     monitor_edit_session_until_closed, DsvaultCryptoConfig, DsvaultError, EditMonitorSummary,
     EncryptedEditSession,
 };
 use diff_sdk::secret_vault::{
-    resolve_env_ds, run_scrubbed_command, scrub_rules_from_vault, EnvDsResolution, ScrubRule,
-    SecretVault, VaultError, VaultKdfParams, VaultKeyProvider, MASTER_KEY_FILE_NAME,
-    VAULT_FILE_NAME,
+    resolve_env_ds, run_scrubbed_command_with_env_removals, scrub_rules_from_vault,
+    EnvDsResolution, ScrubRule, SecretVault, VaultError, VaultKdfParams, VaultKeyProvider,
+    Zeroizing, MASTER_KEY_FILE_NAME, VAULT_FILE_NAME,
 };
 
 const DEFAULT_VAULT_DIR: &str = ".diffspan/vault";
@@ -32,30 +36,53 @@ const DEFAULT_DSVAULT_LEDGER_DIR: &str = "diffspan-dsvault-ledger";
 const DEFAULT_POLL_MS: u64 = 50;
 const DEFAULT_IDLE_GRACE_MS: u64 = 150;
 const PASSPHRASE_ENV: &str = "DIFFSPAN_VAULT_PASSPHRASE";
+const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
+const MAX_STDIN_TRAILING_WHITESPACE_BYTES: usize = 64 * 1024;
 const OS_KEYRING_SERVICE: &str = "diffspan-vault";
 const OS_KEYRING_ACCOUNT: &str = "default";
 const EXIT_FAILURE: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
 const VAULT_USAGE: &str = "\
-diffspan vault <init|set|list|delete|open> [options]
+diffspan vault <init|set|list|delete|rotate|open> [options]
 
 COMMANDS:
   init                     Create a new encrypted vault
-  set <KEY> <VALUE>        Store a secret (also --value <VALUE> or --value-env <ENV>)
+  set <KEY> <VALUE>        Store a secret (also --value <VALUE>, --value-env <ENV>, or --value-stdin)
   list                     List secret key names (never values)
   delete <KEY>             Delete a secret
+  rotate                   Re-encrypt the vault under a new key source
   open <file.dsvault|.ds>  Open an encrypted .dsvault edit session (see `vault open --help`)
 
 OPTIONS:
   --vault-dir <dir>        Vault directory (default: .diffspan/vault)
   --passphrase <pw>        Derive the vault key from a passphrase
   --passphrase-env <ENV>   Read the passphrase from environment variable ENV
+  --passphrase-stdin       Read the passphrase from the first stdin line;
+                           intended for piped or redirected stdin (keeps secrets
+                           out of process argument lists), not for typing
+                           directly into an echoing interactive terminal/TTY
   --key-file <path>        Use a 64-hex master key file
-  --os-keyring             Use the OS keyring (Windows only)
+  --os-keyring             Use the OS keyring (Windows Credential Manager / macOS Keychain / Linux secret-tool or explicit headless fallback)
+  --value-stdin            With `set`, read the secret value from the first stdin
+                           line; intended for piped or redirected stdin (keeps
+                           values out of process argument lists), not for typing
+                           directly into an echoing interactive terminal/TTY
   --kdf-fast               Use low-cost KDF parameters (tests only)
   --json                   Print a machine-readable JSON summary
   --help, -h               Show this help
+
+ROTATE OPTIONS (exactly one new key source is required):
+  --new-passphrase <pw>      Derive the new vault key from a passphrase
+  --new-passphrase-env <ENV> Read the new passphrase from environment variable ENV
+  --new-passphrase-stdin     Read the new passphrase from the first stdin line;
+                             intended for piped or redirected stdin (keeps secrets
+                             out of process argument lists), not for typing
+                             directly into an echoing interactive terminal/TTY
+  --new-key-file <path>      Use a new 64-hex master key file
+  --new-os-keyring           Use the OS keyring as the new key source
+  --allow-kdf-downgrade      Allow rotating to lower-cost KDF parameters
+                             (rejected by default; tests only)
 
 When no key-source flag is given, DIFFSPAN_VAULT_PASSPHRASE is used if set.
 
@@ -73,14 +100,19 @@ securely wipe every temporary artifact before exiting.
 OPTIONS:
   --passphrase <pw>        Use this .dsvault passphrase directly
   --passphrase-env <ENV>   Read the .dsvault passphrase from environment variable ENV
+  --passphrase-stdin       Read the .dsvault passphrase from the first stdin
+                           line; intended for piped or redirected stdin (keeps
+                           secrets out of process argument lists), not for typing
+                           directly into an echoing interactive terminal/TTY
   --key-file <path>        Read a 64-hex master key file and use its text as the
                            .dsvault passphrase
   --vault-dir <dir>        Use <dir>/master.key as the .dsvault passphrase, or with
                            --os-keyring --secret-key <KEY> read that vault secret
   --secret-key <KEY>       With --os-keyring and --vault-dir, read secret KEY from the
                            secret vault and use its value as the .dsvault passphrase
-  --os-keyring             Use the OS keyring as the secret-vault key source
-                           (requires --vault-dir and --secret-key <KEY>)
+  --os-keyring             Use the OS keyring (Windows Credential Manager / macOS Keychain / Linux secret-tool or explicit headless fallback)
+                           as the secret-vault key source (requires --vault-dir and
+                           --secret-key <KEY>)
   --temp-dir <dir>         Parent directory for private edit sessions
   --ledger-dir <dir>       Directory for the crash-recovery session ledger
   --kdf-fast               Use low-cost KDF parameters when re-sealing (tests only)
@@ -109,13 +141,20 @@ OPTIONS:
   --env-ds <path>          Resolve this .env.ds file (default: .env.ds when present)
   --passphrase <pw>        Derive the vault key from a passphrase
   --passphrase-env <ENV>   Read the passphrase from environment variable ENV
+  --passphrase-stdin       Read the passphrase from the first stdin line;
+                           intended for piped or redirected stdin (keeps secrets
+                           out of process argument lists), not for typing
+                           directly into an echoing interactive terminal/TTY.
+                           Stops after the first newline so the child inherits
+                           the remaining stdin stream
   --key-file <path>        Use a 64-hex master key file
-  --os-keyring             Use the OS keyring (Windows only)
+  --os-keyring             Use the OS keyring (Windows Credential Manager / macOS Keychain / Linux secret-tool or explicit headless fallback)
   --cwd <dir>              Working directory for the child process
   --help, -h               Show this help
 
 Resolved values are injected into the child environment in memory only and are
-scrubbed from its stdout/stderr as [MASKED:<KEY>].";
+scrubbed from its stdout/stderr as [MASKED:<KEY>]. Master passphrase environment
+variables are removed from the child environment.";
 
 type CliResult<T> = Result<T, CliError>;
 
@@ -126,15 +165,18 @@ enum CliError {
 }
 
 fn usage(message: impl Into<String>) -> CliError {
-    CliError::Usage(message.into())
+    let message = message.into();
+    CliError::Usage(redact_host_paths(&message))
 }
 
 fn runtime(message: impl Into<String>) -> CliError {
-    CliError::Runtime(message.into())
+    let message = message.into();
+    CliError::Runtime(redact_host_paths(&message))
 }
 
 fn vault_runtime(error: VaultError) -> CliError {
-    CliError::Runtime(error.to_string())
+    let message = error.to_string();
+    CliError::Runtime(redact_host_paths(&message))
 }
 
 /// Run a `vault`, `open`, or `run` subcommand against the process environment.
@@ -166,6 +208,7 @@ pub fn run_subcommand(subcommand: &str, args: &[String]) -> ExitCode {
 enum KeySource {
     Passphrase,
     PassphraseEnv,
+    PassphraseStdin,
     KeyFile,
     OsKeyring,
 }
@@ -173,8 +216,9 @@ enum KeySource {
 #[derive(Default)]
 struct KeyOptions {
     vault_dir: Option<PathBuf>,
-    passphrase: Option<String>,
+    passphrase: Option<Zeroizing<String>>,
     passphrase_env: Option<String>,
+    passphrase_stdin: bool,
     key_file: Option<PathBuf>,
     os_keyring: bool,
     source: Option<KeySource>,
@@ -193,10 +237,20 @@ impl KeyOptions {
     }
 }
 
+#[derive(Default)]
+struct NewKeyOptions {
+    passphrase: Option<Zeroizing<String>>,
+    passphrase_env: Option<String>,
+    passphrase_stdin: bool,
+    key_file: Option<PathBuf>,
+    os_keyring: bool,
+    source: Option<KeySource>,
+}
+
 fn mark_source(key: &mut KeyOptions, source: KeySource) -> CliResult<()> {
     match key.source {
         Some(existing) if existing != source => Err(usage(
-            "conflicting vault key options: choose one of --passphrase, --passphrase-env, --key-file, --os-keyring",
+            "conflicting vault key options: choose one of --passphrase, --passphrase-env, --passphrase-stdin, --key-file, --os-keyring",
         )),
         _ => {
             key.source = Some(source);
@@ -205,16 +259,161 @@ fn mark_source(key: &mut KeyOptions, source: KeySource) -> CliResult<()> {
     }
 }
 
-fn build_provider(key: &mut KeyOptions) -> CliResult<VaultKeyProvider> {
+fn mark_new_source(key: &mut NewKeyOptions, source: KeySource) -> CliResult<()> {
+    if let Some(existing) = key.source {
+        if existing == source {
+            return Err(usage(
+                "new vault key source flag was specified more than once for `vault rotate`",
+            ));
+        }
+        return Err(usage(
+            "conflicting new vault key options: choose exactly one of --new-passphrase, --new-passphrase-env, --new-passphrase-stdin, --new-key-file, --new-os-keyring",
+        ));
+    }
+    key.source = Some(source);
+    Ok(())
+}
+
+fn register_stdin_flag(flags: &mut Vec<&'static str>, flag: &'static str) -> CliResult<()> {
+    if flags.contains(&flag) {
+        return Err(usage(format!("`{flag}` was specified more than once")));
+    }
+    if let Some(existing) = flags.first() {
+        return Err(usage(format!(
+            "`{flag}` conflicts with `{existing}`: only one stdin secret input is allowed per command"
+        )));
+    }
+    flags.push(flag);
+    Ok(())
+}
+
+fn read_stdin_secret(flag: &str, reject_trailing: bool) -> CliResult<Zeroizing<String>> {
+    use std::io::{ErrorKind, Read};
+
+    // `std::io::Stdin` wraps an internal 8 KiB `BufReader`, so reading through
+    // `stdin.lock()` can pre-read bytes that belong to a child process after
+    // `--`. Cloning the underlying OS handle/fd gives an unbuffered reader
+    // that calls ReadFile/read(2) for exactly one byte at a time.
+    let stdin = std::io::stdin();
+    let mut raw_stdin: Box<dyn Read> = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle;
+            match stdin.as_handle().try_clone_to_owned() {
+                Ok(owned) => Box::new(std::fs::File::from(owned)),
+                Err(error) => {
+                    return Err(runtime(format!("read stdin for `{flag}`: {error}")));
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsFd;
+            match stdin.as_fd().try_clone_to_owned() {
+                Ok(owned) => Box::new(std::fs::File::from(owned)),
+                Err(error) => {
+                    return Err(runtime(format!("read stdin for `{flag}`: {error}")));
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Box::new(stdin.lock())
+        }
+    };
+    let read_limit = MAX_STDIN_SECRET_BYTES + 2;
+    let mut buffer: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(64));
+    let mut saw_newline = false;
+    loop {
+        if buffer.len() >= read_limit {
+            return Err(usage(format!(
+                "stdin input for `{flag}` exceeds {MAX_STDIN_SECRET_BYTES} bytes"
+            )));
+        }
+        let mut byte = [0u8; 1];
+        match raw_stdin.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    saw_newline = true;
+                    break;
+                }
+                buffer.push(byte[0]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            // Windows reports EOF on a closed pipe as `BrokenPipe`.
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => break,
+            Err(error) => {
+                return Err(runtime(format!("read stdin for `{flag}`: {error}")));
+            }
+        }
+    }
+
+    if buffer.last() == Some(&b'\r') {
+        buffer.pop();
+    }
+    if buffer.len() > MAX_STDIN_SECRET_BYTES {
+        return Err(usage(format!(
+            "stdin input for `{flag}` exceeds {MAX_STDIN_SECRET_BYTES} bytes"
+        )));
+    }
+    if buffer.is_empty() {
+        return Err(usage(format!("stdin input for `{flag}` is empty")));
+    }
+    let secret = std::str::from_utf8(buffer.as_slice())
+        .map_err(|_| usage(format!("stdin input for `{flag}` must be valid UTF-8")))?;
+    let secret = Zeroizing::new(secret.to_owned());
+
+    if reject_trailing && saw_newline {
+        let mut scanned = 0usize;
+        loop {
+            if scanned >= MAX_STDIN_TRAILING_WHITESPACE_BYTES {
+                return Err(usage(format!(
+                    "stdin input for `{flag}` must be a single line (unexpected trailing data)"
+                )));
+            }
+            let mut byte = [0u8; 1];
+            match raw_stdin.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !byte[0].is_ascii_whitespace() {
+                        return Err(usage(format!(
+                            "stdin input for `{flag}` must be a single line (unexpected trailing data)"
+                        )));
+                    }
+                    scanned += 1;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // Windows reports EOF on a closed pipe as `BrokenPipe`.
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => break,
+                Err(error) => {
+                    return Err(runtime(format!("read stdin for `{flag}`: {error}")));
+                }
+            }
+        }
+    }
+
+    Ok(secret)
+}
+
+fn build_provider(
+    key: &mut KeyOptions,
+    reject_trailing_stdin: bool,
+) -> CliResult<VaultKeyProvider> {
     if let Some(passphrase) = key.passphrase.take() {
         if passphrase.is_empty() {
             return Err(usage("`--passphrase` must not be empty"));
         }
-        return Ok(VaultKeyProvider::Passphrase(passphrase.into()));
+        return Ok(VaultKeyProvider::Passphrase(passphrase));
+    }
+    if key.passphrase_stdin {
+        key.passphrase_stdin = false;
+        let passphrase = read_stdin_secret("--passphrase-stdin", reject_trailing_stdin)?;
+        return Ok(VaultKeyProvider::Passphrase(passphrase));
     }
     if let Some(env_name) = key.passphrase_env.take() {
         let value = read_env_required(&env_name, "--passphrase-env")?;
-        return Ok(VaultKeyProvider::Passphrase(value.into()));
+        return Ok(VaultKeyProvider::Passphrase(value));
     }
     if let Some(path) = key.key_file.take() {
         return Ok(VaultKeyProvider::FileKey(path));
@@ -226,19 +425,51 @@ fn build_provider(key: &mut KeyOptions) -> CliResult<VaultKeyProvider> {
         });
     }
     match std::env::var(PASSPHRASE_ENV) {
-        Ok(value) if !value.is_empty() => Ok(VaultKeyProvider::Passphrase(value.into())),
+        Ok(value) if !value.is_empty() => {
+            Ok(VaultKeyProvider::Passphrase(Zeroizing::new(value)))
+        }
         Ok(_) => Err(usage(format!(
             "environment variable {PASSPHRASE_ENV} is empty; pass a vault key source flag"
         ))),
         Err(_) => Err(usage(format!(
-            "no vault key source: use --passphrase, --passphrase-env, --key-file, --os-keyring, or {PASSPHRASE_ENV}"
+            "no vault key source: use --passphrase, --passphrase-env, --passphrase-stdin, --key-file, --os-keyring, or {PASSPHRASE_ENV}"
         ))),
     }
 }
 
-fn read_env_required(name: &str, flag: &str) -> CliResult<String> {
+fn build_new_provider(key: &mut NewKeyOptions) -> CliResult<VaultKeyProvider> {
+    if let Some(passphrase) = key.passphrase.take() {
+        if passphrase.is_empty() {
+            return Err(usage("`--new-passphrase` must not be empty"));
+        }
+        return Ok(VaultKeyProvider::Passphrase(passphrase));
+    }
+    if key.passphrase_stdin {
+        key.passphrase_stdin = false;
+        let passphrase = read_stdin_secret("--new-passphrase-stdin", true)?;
+        return Ok(VaultKeyProvider::Passphrase(passphrase));
+    }
+    if let Some(env_name) = key.passphrase_env.take() {
+        let value = read_env_required(&env_name, "--new-passphrase-env")?;
+        return Ok(VaultKeyProvider::Passphrase(value));
+    }
+    if let Some(path) = key.key_file.take() {
+        return Ok(VaultKeyProvider::FileKey(path));
+    }
+    if key.os_keyring {
+        return Ok(VaultKeyProvider::OsKeyring {
+            service: OS_KEYRING_SERVICE.to_owned(),
+            account: OS_KEYRING_ACCOUNT.to_owned(),
+        });
+    }
+    Err(usage(
+        "`vault rotate` requires exactly one new key source: --new-passphrase, --new-passphrase-env, --new-passphrase-stdin, --new-key-file, or --new-os-keyring",
+    ))
+}
+
+fn read_env_required(name: &str, flag: &str) -> CliResult<Zeroizing<String>> {
     match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(value) if !value.is_empty() => Ok(Zeroizing::new(value)),
         Ok(_) => Err(usage(format!(
             "environment variable {name} (from `{flag}`) is empty"
         ))),
@@ -271,6 +502,7 @@ struct VaultOptions {
     key: KeyOptions,
     kdf_fast: bool,
     json: bool,
+    allow_kdf_downgrade: bool,
 }
 
 enum VaultCommand {
@@ -279,37 +511,45 @@ enum VaultCommand {
     Set {
         opts: VaultOptions,
         key: String,
-        value: String,
+        value: Zeroizing<String>,
     },
     List(VaultOptions),
     Delete {
         opts: VaultOptions,
         key: String,
     },
+    Rotate {
+        opts: VaultOptions,
+        new_key: NewKeyOptions,
+    },
 }
 
 fn parse_vault(args: &[String]) -> CliResult<VaultCommand> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "missing vault subcommand (expected init, set, list, or delete)",
+            "missing vault subcommand (expected init, set, list, delete, or rotate)",
         ));
     };
     if matches!(sub, "--help" | "-h") {
         return Ok(VaultCommand::Help);
     }
-    if !matches!(sub, "init" | "set" | "list" | "delete") {
+    if !matches!(sub, "init" | "set" | "list" | "delete" | "rotate") {
         return Err(usage(format!(
-            "unknown vault subcommand `{sub}` (expected init, set, list, or delete)"
+            "unknown vault subcommand `{sub}` (expected init, set, list, delete, or rotate)"
         )));
     }
     let mut opts = VaultOptions {
         key: KeyOptions::default(),
         kdf_fast: false,
         json: false,
+        allow_kdf_downgrade: false,
     };
+    let mut new_key = NewKeyOptions::default();
     let mut positionals: Vec<String> = Vec::new();
-    let mut value_opt: Option<String> = None;
+    let mut value_opt: Option<Zeroizing<String>> = None;
     let mut value_env: Option<String> = None;
+    let mut value_stdin = false;
+    let mut stdin_flags: Vec<&'static str> = Vec::new();
     let mut help = false;
     let mut after_separator = false;
     let mut index = 1;
@@ -336,12 +576,17 @@ fn parse_vault(args: &[String]) -> CliResult<VaultCommand> {
                 if value.is_empty() {
                     return Err(usage("`--passphrase` must not be empty"));
                 }
-                opts.key.passphrase = Some(value);
+                opts.key.passphrase = Some(Zeroizing::new(value));
             }
             "--passphrase-env" => {
                 mark_source(&mut opts.key, KeySource::PassphraseEnv)?;
                 let value = take_value(args, &mut index, arg)?;
                 opts.key.passphrase_env = Some(require_non_empty(&value, arg)?);
+            }
+            "--passphrase-stdin" => {
+                mark_source(&mut opts.key, KeySource::PassphraseStdin)?;
+                register_stdin_flag(&mut stdin_flags, "--passphrase-stdin")?;
+                opts.key.passphrase_stdin = true;
             }
             "--key-file" => {
                 mark_source(&mut opts.key, KeySource::KeyFile)?;
@@ -352,20 +597,67 @@ fn parse_vault(args: &[String]) -> CliResult<VaultCommand> {
                 mark_source(&mut opts.key, KeySource::OsKeyring)?;
                 opts.key.os_keyring = true;
             }
+            "--new-passphrase" if sub == "rotate" => {
+                mark_new_source(&mut new_key, KeySource::Passphrase)?;
+                let value = take_value(args, &mut index, arg)?;
+                if value.is_empty() {
+                    return Err(usage("`--new-passphrase` must not be empty"));
+                }
+                new_key.passphrase = Some(Zeroizing::new(value));
+            }
+            "--new-passphrase-env" if sub == "rotate" => {
+                mark_new_source(&mut new_key, KeySource::PassphraseEnv)?;
+                let value = take_value(args, &mut index, arg)?;
+                new_key.passphrase_env = Some(require_non_empty(&value, arg)?);
+            }
+            "--new-passphrase-stdin" if sub == "rotate" => {
+                mark_new_source(&mut new_key, KeySource::PassphraseStdin)?;
+                register_stdin_flag(&mut stdin_flags, "--new-passphrase-stdin")?;
+                new_key.passphrase_stdin = true;
+            }
+            "--new-key-file" if sub == "rotate" => {
+                mark_new_source(&mut new_key, KeySource::KeyFile)?;
+                let value = take_value(args, &mut index, arg)?;
+                new_key.key_file = Some(PathBuf::from(require_non_empty(&value, arg)?));
+            }
+            "--new-os-keyring" if sub == "rotate" => {
+                mark_new_source(&mut new_key, KeySource::OsKeyring)?;
+                new_key.os_keyring = true;
+            }
             "--kdf-fast" => opts.kdf_fast = true,
+            "--allow-kdf-downgrade" if sub == "rotate" => opts.allow_kdf_downgrade = true,
             "--json" => opts.json = true,
             "--value" if sub == "set" => {
+                if value_stdin {
+                    return Err(usage(
+                        "choose only one of `--value`, `--value-env`, and `--value-stdin`",
+                    ));
+                }
                 if value_opt.is_some() || value_env.is_some() {
                     return Err(usage("choose only one of `--value` and `--value-env`"));
                 }
-                value_opt = Some(take_value(args, &mut index, arg)?);
+                value_opt = Some(Zeroizing::new(take_value(args, &mut index, arg)?));
             }
             "--value-env" if sub == "set" => {
+                if value_stdin {
+                    return Err(usage(
+                        "choose only one of `--value`, `--value-env`, and `--value-stdin`",
+                    ));
+                }
                 if value_opt.is_some() || value_env.is_some() {
                     return Err(usage("choose only one of `--value` and `--value-env`"));
                 }
                 let value = take_value(args, &mut index, arg)?;
                 value_env = Some(require_non_empty(&value, arg)?);
+            }
+            "--value-stdin" if sub == "set" => {
+                if value_opt.is_some() || value_env.is_some() || value_stdin {
+                    return Err(usage(
+                        "choose only one of `--value`, `--value-env`, and `--value-stdin`",
+                    ));
+                }
+                register_stdin_flag(&mut stdin_flags, "--value-stdin")?;
+                value_stdin = true;
             }
             other if other.starts_with('-') => {
                 return Err(usage(format!("unknown option `{other}` for `vault {sub}`")));
@@ -395,33 +687,57 @@ fn parse_vault(args: &[String]) -> CliResult<VaultCommand> {
                 return Err(usage("`vault set` requires a secret key"));
             }
             let key = positionals.remove(0);
-            let value = match (value_opt, value_env) {
-                (Some(_), Some(_)) => {
+            let value = match (value_opt, value_env, value_stdin) {
+                (Some(_), Some(_), _) => {
                     return Err(usage("choose only one of `--value` and `--value-env`"));
                 }
-                (Some(value), None) => {
+                (Some(value), None, false) => {
                     if !positionals.is_empty() {
                         return Err(usage("unexpected positional argument after `--value`"));
                     }
                     value
                 }
-                (None, Some(env_name)) => {
+                (None, Some(env_name), false) => {
                     if !positionals.is_empty() {
                         return Err(usage("unexpected positional argument after `--value-env`"));
                     }
                     read_env_required(&env_name, "--value-env")?
                 }
-                (None, None) => match positionals.len() {
-                    0 => {
+                (None, None, true) => {
+                    if !positionals.is_empty() {
                         return Err(usage(
-                            "`vault set` requires a value (`<VALUE>`, `--value <VALUE>`, or `--value-env <ENV>`)",
+                            "unexpected positional argument after `--value-stdin`",
                         ));
                     }
-                    1 => positionals.remove(0),
+                    read_stdin_secret("--value-stdin", true)?
+                }
+                (None, None, false) => match positionals.len() {
+                    0 => {
+                        return Err(usage(
+                            "`vault set` requires a value (`<VALUE>`, `--value <VALUE>`, `--value-env <ENV>`, or `--value-stdin`)",
+                        ));
+                    }
+                    1 => Zeroizing::new(positionals.remove(0)),
                     _ => return Err(usage("too many positional arguments for `vault set`")),
                 },
+                _ => {
+                    return Err(usage(
+                        "choose only one of `--value`, `--value-env`, and `--value-stdin`",
+                    ));
+                }
             };
             Ok(VaultCommand::Set { opts, key, value })
+        }
+        "rotate" => {
+            if !positionals.is_empty() {
+                return Err(usage("`vault rotate` takes no positional arguments"));
+            }
+            if new_key.source.is_none() {
+                return Err(usage(
+                    "`vault rotate` requires exactly one new key source: --new-passphrase, --new-passphrase-env, --new-passphrase-stdin, --new-key-file, or --new-os-keyring",
+                ));
+            }
+            Ok(VaultCommand::Rotate { opts, new_key })
         }
         "delete" => {
             if positionals.len() != 1 {
@@ -446,7 +762,7 @@ fn run_vault_command(args: &[String]) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         VaultCommand::Init(mut opts) => {
-            let provider = build_provider(&mut opts.key)?;
+            let provider = build_provider(&mut opts.key, true)?;
             let vault_dir = opts.key.vault_dir();
             let kdf = if opts.kdf_fast {
                 VaultKdfParams::fast_for_tests()
@@ -470,7 +786,7 @@ fn run_vault_command(args: &[String]) -> CliResult<ExitCode> {
             key,
             value,
         } => {
-            let provider = build_provider(&mut opts.key)?;
+            let provider = build_provider(&mut opts.key, true)?;
             let vault_dir = opts.key.vault_dir();
             let mut vault = SecretVault::open(&vault_dir, &provider).map_err(vault_runtime)?;
             vault
@@ -488,7 +804,7 @@ fn run_vault_command(args: &[String]) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         VaultCommand::List(mut opts) => {
-            let provider = build_provider(&mut opts.key)?;
+            let provider = build_provider(&mut opts.key, true)?;
             let vault_dir = opts.key.vault_dir();
             let vault = SecretVault::open(&vault_dir, &provider).map_err(vault_runtime)?;
             let keys = vault.list_keys();
@@ -506,7 +822,7 @@ fn run_vault_command(args: &[String]) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         VaultCommand::Delete { mut opts, key } => {
-            let provider = build_provider(&mut opts.key)?;
+            let provider = build_provider(&mut opts.key, true)?;
             let vault_dir = opts.key.vault_dir();
             let mut vault = SecretVault::open(&vault_dir, &provider).map_err(vault_runtime)?;
             let deleted = vault
@@ -526,6 +842,42 @@ fn run_vault_command(args: &[String]) -> CliResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        VaultCommand::Rotate {
+            mut opts,
+            mut new_key,
+        } => {
+            let old_provider = build_provider(&mut opts.key, true)?;
+            let new_provider = build_new_provider(&mut new_key)?;
+            let vault_dir = opts.key.vault_dir();
+            let kdf = if opts.kdf_fast {
+                VaultKdfParams::fast_for_tests()
+            } else {
+                VaultKdfParams::default()
+            };
+            let mut vault = SecretVault::open(&vault_dir, &old_provider).map_err(vault_runtime)?;
+            vault
+                .rotate_key_checked(
+                    Some(&old_provider),
+                    &new_provider,
+                    kdf,
+                    opts.allow_kdf_downgrade,
+                )
+                .map_err(vault_runtime)?;
+            let key_count = vault.list_keys().len();
+            if opts.json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "status": "ok",
+                    "action": "rotate",
+                    "operation": "rotate",
+                    "key_count": key_count,
+                    "vault_dir": redact_host_paths(&vault_dir.display().to_string()),
+                }));
+            } else {
+                println!("rotated vault key ({key_count} secrets)");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -541,6 +893,7 @@ fn parse_run(args: &[String]) -> CliResult<Option<RunOptions>> {
     let mut key = KeyOptions::default();
     let mut env_ds: Option<PathBuf> = None;
     let mut cwd: Option<PathBuf> = None;
+    let mut stdin_flags: Vec<&'static str> = Vec::new();
     let mut index = 0;
     let mut saw_separator = false;
     while index < args.len() {
@@ -569,12 +922,17 @@ fn parse_run(args: &[String]) -> CliResult<Option<RunOptions>> {
                 if value.is_empty() {
                     return Err(usage("`--passphrase` must not be empty"));
                 }
-                key.passphrase = Some(value);
+                key.passphrase = Some(Zeroizing::new(value));
             }
             "--passphrase-env" => {
                 mark_source(&mut key, KeySource::PassphraseEnv)?;
                 let value = take_value(args, &mut index, arg)?;
                 key.passphrase_env = Some(require_non_empty(&value, arg)?);
+            }
+            "--passphrase-stdin" => {
+                mark_source(&mut key, KeySource::PassphraseStdin)?;
+                register_stdin_flag(&mut stdin_flags, "--passphrase-stdin")?;
+                key.passphrase_stdin = true;
             }
             "--key-file" => {
                 mark_source(&mut key, KeySource::KeyFile)?;
@@ -624,6 +982,12 @@ fn run_run_command(args: &[String]) -> CliResult<ExitCode> {
     let Some(mut options) = parse_run(args)? else {
         return Ok(ExitCode::SUCCESS);
     };
+    let mut env_removals: Vec<String> = vec![PASSPHRASE_ENV.to_owned()];
+    if let Some(env_name) = options.key.passphrase_env.as_ref() {
+        if env_name != PASSPHRASE_ENV {
+            env_removals.push(env_name.clone());
+        }
+    }
     let env_ds_path = match options.env_ds.take() {
         Some(path) => {
             if !path.is_file() {
@@ -647,7 +1011,7 @@ fn run_run_command(args: &[String]) -> CliResult<ExitCode> {
     let vault_file = vault_dir.join(VAULT_FILE_NAME);
     let vault_exists = fs::symlink_metadata(&vault_file).is_ok();
     let fallback_env_set = std::env::var(PASSPHRASE_ENV)
-        .map(|value| !value.is_empty())
+        .map(|value| !Zeroizing::new(value).is_empty())
         .unwrap_or(false);
     let need_vault = env_ds_path.is_some()
         || options.key.has_explicit_source()
@@ -656,7 +1020,7 @@ fn run_run_command(args: &[String]) -> CliResult<ExitCode> {
     let mut resolution: Option<EnvDsResolution> = None;
     let mut vault_rules: Vec<ScrubRule> = Vec::new();
     if need_vault {
-        let provider = build_provider(&mut options.key)?;
+        let provider = build_provider(&mut options.key, false)?;
         let vault = SecretVault::open(&vault_dir, &provider).map_err(vault_runtime)?;
         if let Some(path) = &env_ds_path {
             let content = fs::read_to_string(path)
@@ -679,11 +1043,12 @@ fn run_run_command(args: &[String]) -> CliResult<ExitCode> {
 
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    let code = run_scrubbed_command(
+    let code = run_scrubbed_command_with_env_removals(
         &options.program,
         &options.child_args,
         options.cwd.as_deref(),
         env_vars,
+        &env_removals,
         scrub_rules,
         &mut stdout,
         &mut stderr,
@@ -697,7 +1062,8 @@ fn run_run_command(args: &[String]) -> CliResult<ExitCode> {
 }
 
 fn dsvault_runtime(error: DsvaultError) -> CliError {
-    CliError::Runtime(error.to_string())
+    let message = error.to_string();
+    CliError::Runtime(redact_host_paths(&message))
 }
 
 fn set_option<T>(slot: &mut Option<T>, value: T, flag: &str) -> CliResult<()> {
@@ -717,8 +1083,9 @@ fn parse_u64_flag(raw: &str, flag: &str) -> CliResult<u64> {
 }
 
 struct OpenKeyOptions {
-    passphrase: Option<String>,
+    passphrase: Option<Zeroizing<String>>,
     passphrase_env: Option<String>,
+    passphrase_stdin: bool,
     key_file: Option<PathBuf>,
     os_keyring: bool,
     vault_dir: Option<PathBuf>,
@@ -744,6 +1111,7 @@ fn parse_open(args: &[String]) -> CliResult<Option<OpenOptions>> {
     let mut key = OpenKeyOptions {
         passphrase: None,
         passphrase_env: None,
+        passphrase_stdin: false,
         key_file: None,
         os_keyring: false,
         vault_dir: None,
@@ -763,6 +1131,7 @@ fn parse_open(args: &[String]) -> CliResult<Option<OpenOptions>> {
     let mut json = false;
     let mut saw_poll = false;
     let mut saw_idle_grace = false;
+    let mut stdin_flags: Vec<&'static str> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -776,12 +1145,16 @@ fn parse_open(args: &[String]) -> CliResult<Option<OpenOptions>> {
                 if value.is_empty() {
                     return Err(usage("`--passphrase` must not be empty"));
                 }
-                set_option(&mut key.passphrase, value, arg)?;
+                set_option(&mut key.passphrase, Zeroizing::new(value), arg)?;
             }
             "--passphrase-env" => {
                 let value = take_value(args, &mut index, arg)?;
                 let value = require_non_empty(&value, arg)?;
                 set_option(&mut key.passphrase_env, value, arg)?;
+            }
+            "--passphrase-stdin" => {
+                register_stdin_flag(&mut stdin_flags, "--passphrase-stdin")?;
+                key.passphrase_stdin = true;
             }
             "--key-file" => {
                 let value = take_value(args, &mut index, arg)?;
@@ -908,9 +1281,11 @@ fn parse_open(args: &[String]) -> CliResult<Option<OpenOptions>> {
     }))
 }
 
-fn read_master_key_text(path: &Path, flag: &str) -> CliResult<String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|error| runtime(format!("read {flag} {}: {error}", path.display())))?;
+fn read_master_key_text(path: &Path, flag: &str) -> CliResult<Zeroizing<String>> {
+    let raw = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|error| runtime(format!("read {flag} {}: {error}", path.display())))?,
+    );
     let trimmed = raw.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(runtime(format!(
@@ -918,19 +1293,23 @@ fn read_master_key_text(path: &Path, flag: &str) -> CliResult<String> {
             path.display()
         )));
     }
-    Ok(trimmed.to_owned())
+    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
-fn resolve_open_passphrase(key: &OpenKeyOptions) -> CliResult<String> {
+fn resolve_open_passphrase(key: &OpenKeyOptions) -> CliResult<Zeroizing<String>> {
     if key.secret_key.is_some() {
         if !key.os_keyring {
             return Err(usage(
                 "`--secret-key` for `open` requires `--os-keyring` and `--vault-dir`",
             ));
         }
-        if key.passphrase.is_some() || key.passphrase_env.is_some() || key.key_file.is_some() {
+        if key.passphrase.is_some()
+            || key.passphrase_env.is_some()
+            || key.passphrase_stdin
+            || key.key_file.is_some()
+        {
             return Err(usage(
-                "conflicting vault key options for `open`: choose one of --os-keyring, --passphrase, --passphrase-env, --key-file, or --vault-dir",
+                "conflicting vault key options for `open`: choose one of --os-keyring, --passphrase, --passphrase-env, --passphrase-stdin, --key-file, or --vault-dir",
             ));
         }
         let Some(vault_dir) = &key.vault_dir else {
@@ -948,16 +1327,17 @@ fn resolve_open_passphrase(key: &OpenKeyOptions) -> CliResult<String> {
                 vault_dir.display()
             ))
         })?;
-        return Ok(secret.as_str().to_owned());
+        return Ok(Zeroizing::new(secret.as_str().to_owned()));
     }
     if key.os_keyring {
         return Err(usage(
-            "`--os-keyring` for `open` requires `--secret-key <KEY>` with `--vault-dir`; otherwise use --passphrase, --passphrase-env, --key-file, --vault-dir, or DIFFSPAN_VAULT_PASSPHRASE",
+            "`--os-keyring` for `open` requires `--secret-key <KEY>` with `--vault-dir`; otherwise use --passphrase, --passphrase-env, --passphrase-stdin, --key-file, --vault-dir, or DIFFSPAN_VAULT_PASSPHRASE",
         ));
     }
     let direct_sources = [
         key.passphrase.is_some(),
         key.passphrase_env.is_some(),
+        key.passphrase_stdin,
         key.key_file.is_some(),
         key.vault_dir.is_some(),
     ]
@@ -966,14 +1346,17 @@ fn resolve_open_passphrase(key: &OpenKeyOptions) -> CliResult<String> {
     .count();
     if direct_sources > 1 {
         return Err(usage(
-            "conflicting vault key options for `open`: choose one of --passphrase, --passphrase-env, --key-file, --vault-dir, or --os-keyring --secret-key",
+            "conflicting vault key options for `open`: choose one of --passphrase, --passphrase-env, --passphrase-stdin, --key-file, --vault-dir, or --os-keyring --secret-key",
         ));
     }
     if let Some(passphrase) = &key.passphrase {
         if passphrase.is_empty() {
             return Err(usage("`--passphrase` must not be empty"));
         }
-        return Ok(passphrase.clone());
+        return Ok(Zeroizing::new(passphrase.as_str().to_owned()));
+    }
+    if key.passphrase_stdin {
+        return read_stdin_secret("--passphrase-stdin", true);
     }
     if let Some(env_name) = &key.passphrase_env {
         return read_env_required(env_name, "--passphrase-env");
@@ -986,12 +1369,12 @@ fn resolve_open_passphrase(key: &OpenKeyOptions) -> CliResult<String> {
         return read_master_key_text(&path, "--vault-dir master key");
     }
     match std::env::var(PASSPHRASE_ENV) {
-        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(value) if !value.is_empty() => Ok(Zeroizing::new(value)),
         Ok(_) => Err(usage(format!(
             "environment variable {PASSPHRASE_ENV} is empty; pass a vault key source flag"
         ))),
         Err(_) => Err(usage(format!(
-            "no vault key source: use --passphrase, --passphrase-env, --key-file, --vault-dir, --os-keyring --secret-key, or {PASSPHRASE_ENV}"
+            "no vault key source: use --passphrase, --passphrase-env, --passphrase-stdin, --key-file, --vault-dir, --os-keyring --secret-key, or {PASSPHRASE_ENV}"
         ))),
     }
 }

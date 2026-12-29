@@ -265,6 +265,11 @@ struct StoredContextPack {
     cursor: ContinuationCursor,
     revoked: bool,
     expired: bool,
+    file_revisions: Vec<(PathBuf, ContentRevision)>,
+    file_critical: BTreeMap<PathBuf, bool>,
+    coverage_incomplete: bool,
+    sanitized_before_redaction: bool,
+    sanitize_not_applicable: usize,
 }
 
 /// Stateful stdio MCP JSON-RPC 2.0 server backed by an isolated [`McpSession`].
@@ -1517,56 +1522,299 @@ impl StdioToolServer {
                 .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         );
 
+        let stale_policy = match params.get("stale_policy") {
+            None | Some(Value::Null) => diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject,
+            Some(Value::String(s)) if s.as_str() == "reject" => {
+                diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject
+            }
+            Some(Value::String(s)) if s.as_str() == "refresh" => {
+                diff_sdk::agent_context_guard::StaleRevisionPolicy::Refresh
+            }
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "invalid stale_policy; expected \"reject\" or \"refresh\"".to_string(),
+                    None,
+                ));
+            }
+        };
+
+        let mut raw_expected: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(value) = params.get("expected_revisions") {
+            if !value.is_null() {
+                let object = value.as_object().ok_or_else(|| {
+                    (
+                        -32602,
+                        "expected_revisions must be an object".to_string(),
+                        None,
+                    )
+                })?;
+                for (rel_key, raw) in object {
+                    let raw_str = raw.as_str().ok_or_else(|| {
+                        (
+                            -32602,
+                            diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                                "expected revision for {rel_key} must be a string"
+                            )),
+                            None,
+                        )
+                    })?;
+                    raw_expected.insert(rel_key.clone(), raw_str.to_string());
+                }
+            }
+        }
+        let expected_revisions =
+            diff_sdk::agent_context_guard::NormalizedExpectedRevisions::from_raw_map(&raw_expected)
+                .map_err(|e| {
+                    (
+                        -32602,
+                        diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                        None,
+                    )
+                })?;
+
+        let mut skipped_files: usize = 0usize;
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut seed_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         for raw in &seed_path_strs {
             let resolved = self.resolve_within_root(&scope_root, raw)?;
             refuse_if_sensitive_path(&scope_root, &resolved)?;
-            collect_files_from_entry(&resolved, &scope_root, &mut seen_paths, &mut seed_files);
+            collect_files_from_entry_counting(
+                &resolved,
+                &scope_root,
+                &mut seen_paths,
+                &mut seed_files,
+                &mut skipped_files,
+            );
         }
 
         let mut candidate_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         if candidate_root_strs.is_empty() && seed_path_strs.is_empty() {
-            collect_files_from_entry(
+            collect_files_from_entry_counting(
                 &scope_root,
                 &scope_root,
                 &mut seen_paths,
                 &mut candidate_files,
+                &mut skipped_files,
             );
         } else {
             for raw in &candidate_root_strs {
                 let resolved = self.resolve_within_root(&scope_root, raw)?;
                 refuse_if_sensitive_path(&scope_root, &resolved)?;
-                collect_files_from_entry(
+                collect_files_from_entry_counting(
                     &resolved,
                     &scope_root,
                     &mut seen_paths,
                     &mut candidate_files,
+                    &mut skipped_files,
                 );
             }
         }
 
-        if !query.is_empty() && candidate_files.len() > 1 {
+        let mut all_files: Vec<(PathBuf, bool)> = Vec::new();
+        for (path, _bytes) in seed_files {
+            all_files.push((path, true));
+        }
+        for (path, _bytes) in candidate_files {
+            all_files.push((path, false));
+        }
+
+        let mut matched_expected_keys: BTreeSet<String> = BTreeSet::new();
+        let mut resolved_expected: BTreeMap<String, ContentRevision> = BTreeMap::new();
+        for (path, _) in &all_files {
+            let rel = strict_relative_path(&scope_root, path)?;
+            if let Some((matched_key, revision)) = expected_revisions
+                .resolve_unique(&[rel.as_str()])
+                .map_err(|e| {
+                    (
+                        -32602,
+                        diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                        None,
+                    )
+                })?
+            {
+                matched_expected_keys.insert(matched_key);
+                resolved_expected.insert(rel, revision);
+            }
+        }
+        expected_revisions
+            .ensure_all_matched(&matched_expected_keys)
+            .map_err(|e| {
+                (
+                    -32602,
+                    diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                    None,
+                )
+            })?;
+
+        let mut verified_seed_items: Vec<(PathBuf, ContextCandidate)> = Vec::new();
+        let mut verified_candidate_items: Vec<(PathBuf, ContextCandidate)> = Vec::new();
+        let mut file_revisions: Vec<(PathBuf, ContentRevision)> = Vec::new();
+        let mut file_critical: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut file_revisions_json: serde_json::Map<String, Value> = serde_json::Map::new();
+        let mut coverage_incomplete = false;
+        let mut refreshed_from_stale = false;
+        let mut skipped_no_scan = false;
+        let mut verified_count: usize = 0;
+        let mut all_auth_checked = true;
+        let mut compared_count: usize = 0;
+        let mut all_files_compared = true;
+        let mut ooxml_count: usize = 0;
+        let mut ooxml_sanitized_count: usize = 0;
+        let mut sanitize_not_applicable: usize = 0;
+
+        for (path, is_seed) in all_files {
+            let rel = strict_relative_path(&scope_root, &path)?;
+            let expected_revision = resolved_expected.get(&rel).cloned();
+            let options = diff_sdk::agent_context_guard::LiveFileGuardOptions {
+                state_dir: self.state_dir.as_deref(),
+                expected_revision: expected_revision.as_ref(),
+                stale_policy,
+                require_registered: false,
+                max_bytes: MAX_TOOL_READ_BYTES,
+            };
+            let verified = match diff_sdk::agent_context_guard::verify_live_file_authorization_and_freshness_under_root(
+                &path,
+                Some(&scope_root),
+                &options,
+            ) {
+                Ok(verified) => verified,
+                Err(e) => match &e.code {
+                    diff_sdk::agent_context_guard::AgentGuardErrorCode::StaleContentRevision => {
+                        return Err((
+                            -32603,
+                            "stale content revision".to_string(),
+                            Some(json!({
+                                "abort_reason": "stale_content_revision",
+                                "stale_path": rel,
+                                "expected_revision": e.expected_revision,
+                                "actual_revision": e.actual_revision,
+                            })),
+                        ));
+                    }
+                    diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectRemoved
+                    | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectPaused
+                    | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectArchived => {
+                        return Err((
+                            -32603,
+                            "project access revoked".to_string(),
+                            Some(json!({
+                                "abort_reason": "revoked",
+                                "error_code": e.code.as_str(),
+                            })),
+                        ));
+                    }
+                    diff_sdk::agent_context_guard::AgentGuardErrorCode::AuthorizationDenied
+                    | diff_sdk::agent_context_guard::AgentGuardErrorCode::FeatureUnavailable => {
+                        return Err((
+                            -32603,
+                            "scope denied".to_string(),
+                            Some(json!({
+                                "abort_reason": "scope_denied",
+                                "error_code": e.code.as_str(),
+                            })),
+                        ));
+                    }
+                    diff_sdk::agent_context_guard::AgentGuardErrorCode::ExcludedByNoScan => {
+                        if is_seed {
+                            return Err((
+                                -32603,
+                                "scope denied".to_string(),
+                                Some(json!({
+                                    "abort_reason": "scope_denied",
+                                    "error_code": e.code.as_str(),
+                                })),
+                            ));
+                        }
+                        skipped_files += 1;
+                        skipped_no_scan = true;
+                        continue;
+                    }
+                    _ => {
+                        return Err((
+                            -32603,
+                            "scope denied".to_string(),
+                            Some(json!({
+                                "abort_reason": "scope_denied",
+                                "error_code": e.code.as_str(),
+                            })),
+                        ));
+                    }
+                },
+            };
+
+            verified_count += 1;
+            all_auth_checked &= verified.authorization_checked;
+            let file_compared = expected_revision.is_some();
+            if file_compared {
+                compared_count += 1;
+            }
+            all_files_compared &= file_compared;
+            let redacted = diff_sdk::agent_context_guard::extract_redacted_agent_text(
+                &rel,
+                &verified.bytes,
+                &diff_sdk::agent_context_guard::AgentRedactionOptions::default(),
+            );
+            coverage_incomplete |= redacted.coverage_incomplete;
+            refreshed_from_stale |= verified.refreshed_from_stale;
+            if is_ooxml_extension(&rel) || redacted.sanitized_before_redaction {
+                ooxml_count += 1;
+                if redacted.sanitized_before_redaction {
+                    ooxml_sanitized_count += 1;
+                }
+            } else {
+                sanitize_not_applicable += 1;
+            }
+            file_revisions.push((verified.canonical_path.clone(), verified.revision.clone()));
+            file_critical.insert(verified.canonical_path.clone(), is_seed);
+            file_revisions_json.insert(rel.clone(), json!(verified.revision.as_str()));
+            let candidate =
+                make_context_candidate_with_rel(rel, redacted.text, verified.revision, is_seed);
+            if is_seed {
+                verified_seed_items.push((path, candidate));
+            } else {
+                verified_candidate_items.push((path, candidate));
+            }
+        }
+
+        if verified_seed_items.is_empty() && verified_candidate_items.is_empty() && skipped_no_scan
+        {
+            return Err((
+                -32603,
+                "scope denied: excluded by NoScan rule".to_string(),
+                Some(json!({
+                    "abort_reason": "scope_denied",
+                    "error_code": diff_sdk::agent_context_guard::AgentGuardErrorCode::ExcludedByNoScan.as_str(),
+                })),
+            ));
+        }
+
+        let authorization_checked = verified_count > 0 && all_auth_checked;
+        let revisions_compared = compared_count > 0;
+        let freshness_verified = verified_count > 0 && all_files_compared;
+        let sanitized_before_redaction = ooxml_count > 0 && ooxml_sanitized_count == ooxml_count;
+
+        if !query.is_empty() && verified_candidate_items.len() > 1 {
             let root_prefix = normalized_root_prefix(&scope_root);
-            let pool: Vec<CandidateCorpusFile> = candidate_files
+            let pool: Vec<CandidateCorpusFile> = verified_candidate_items
                 .iter()
-                .map(|(path, bytes)| CandidateCorpusFile {
+                .map(|(path, candidate)| CandidateCorpusFile {
                     path: path.to_string_lossy().into_owned(),
-                    bytes: bytes.clone(),
-                    revision: Some(ContentRevision::of_bytes(bytes)),
+                    bytes: candidate.body.as_bytes().to_vec(),
+                    revision: Some(candidate.revision.clone()),
                 })
                 .collect();
             let search = search_candidates(&CandidateSearchQuery {
                 entries: vec![CandidateSearchEntry::Question(query.clone())],
                 authorized_roots: vec![root_prefix],
                 candidate_pool: pool,
-                top_k: candidate_files.len(),
+                top_k: verified_candidate_items.len(),
             });
             let mut rank_map: BTreeMap<String, f64> = BTreeMap::new();
             for m in search.matches {
                 rank_map.insert(m.path, m.score);
             }
-            candidate_files.sort_by(|(pa, _), (pb, _)| {
+            verified_candidate_items.sort_by(|(pa, _), (pb, _)| {
                 let sa = rank_map
                     .get(&pa.to_string_lossy().into_owned())
                     .copied()
@@ -1581,12 +1829,13 @@ impl StdioToolServer {
             });
         }
 
-        let mut candidates = Vec::new();
-        for (path, bytes) in seed_files {
-            candidates.push(make_context_candidate(&scope_root, &path, &bytes, true));
+        let mut candidates: Vec<ContextCandidate> =
+            Vec::with_capacity(verified_seed_items.len() + verified_candidate_items.len());
+        for (_, candidate) in verified_seed_items {
+            candidates.push(candidate);
         }
-        for (path, bytes) in candidate_files {
-            candidates.push(make_context_candidate(&scope_root, &path, &bytes, false));
+        for (_, candidate) in verified_candidate_items {
+            candidates.push(candidate);
         }
 
         let seed_id = format!("pack-{}", self.next_pack_seq);
@@ -1613,8 +1862,11 @@ impl StdioToolServer {
         self.last_metrics.dedup_saved_bytes = 0;
         self.last_metrics.returned_fragments = result.fragments.len();
         self.last_metrics.scanned_files = candidates.len();
-        self.last_metrics.skipped_files = 0;
-        self.last_metrics.coverage_partial = candidates.len() >= MAX_SAMPLE_FILES;
+        self.last_metrics.skipped_files = skipped_files;
+        let effective_coverage_incomplete = coverage_incomplete || skipped_files > 0;
+        let coverage_partial =
+            effective_coverage_incomplete || candidates.len() >= MAX_SAMPLE_FILES;
+        self.last_metrics.coverage_partial = coverage_partial;
         if let Some(cont) = result.continuation.as_ref() {
             if self.pack_sessions.len() >= 128 {
                 if let Some(oldest_key) = self.pack_sessions.keys().next().cloned() {
@@ -1632,11 +1884,47 @@ impl StdioToolServer {
                     cursor: cont.clone(),
                     revoked: false,
                     expired: false,
+                    file_revisions,
+                    file_critical,
+                    coverage_incomplete: effective_coverage_incomplete,
+                    sanitized_before_redaction,
+                    sanitize_not_applicable,
                 },
             );
         }
 
-        context_pack_result_to_value(&result)
+        let mut value = context_pack_result_to_value(&result)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("freshness_verified".to_string(), json!(freshness_verified));
+            object.insert("revisions_compared".to_string(), json!(revisions_compared));
+            object.insert(
+                "authorization_checked".to_string(),
+                json!(authorization_checked),
+            );
+            object.insert(
+                "sanitized_before_redaction".to_string(),
+                json!(sanitized_before_redaction),
+            );
+            object.insert(
+                "sanitize_not_applicable".to_string(),
+                json!(sanitize_not_applicable),
+            );
+            object.insert(
+                "coverage_incomplete".to_string(),
+                json!(effective_coverage_incomplete),
+            );
+            object.insert("coverage_partial".to_string(), json!(coverage_partial));
+            object.insert("skipped_files".to_string(), json!(skipped_files));
+            object.insert(
+                "refreshed_from_stale".to_string(),
+                json!(refreshed_from_stale),
+            );
+            object.insert(
+                "file_revisions".to_string(),
+                Value::Object(file_revisions_json),
+            );
+        }
+        Ok(value)
     }
 
     fn run_context_pack_continue(
@@ -1709,6 +1997,235 @@ impl StdioToolServer {
             disconnected: false,
         };
 
+        // Parse the optional stale-revision policy. Omitted/null defaults to Reject.
+        let stale_policy = match params.get("stale_policy") {
+            None | Some(Value::Null) => diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject,
+            Some(Value::String(s)) if s == "reject" => {
+                diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject
+            }
+            Some(Value::String(s)) if s == "refresh" => {
+                diff_sdk::agent_context_guard::StaleRevisionPolicy::Refresh
+            }
+            Some(other) => {
+                return Err((
+                    -32602,
+                    diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                        "Invalid stale_policy: {other}"
+                    )),
+                    None,
+                ));
+            }
+        };
+
+        // Preserve the original session/scope/revocation/expiration handling verbatim.
+        if !same_session || !root_authorized || revoked || expired {
+            let result = continue_context_pack(
+                budget,
+                &stored.seed,
+                &stored.candidates,
+                &stored.cursor,
+                &scope,
+            );
+
+            if let Some(reason) = result.abort_reason {
+                if !same_session {
+                    // Keep original session's cursor intact when a foreign session probes it.
+                    self.pack_sessions.insert(cursor_token.to_string(), stored);
+                }
+                let data = context_pack_result_to_value(&result).ok();
+                return Err((-32603, format!("Continuation rejected: {reason:?}"), data));
+            }
+
+            if let Some(next_cursor) = result.continuation.as_ref() {
+                stored.budget = budget;
+                stored.cursor = next_cursor.clone();
+                stored.revoked = revoked;
+                stored.expired = expired;
+                self.pack_sessions.insert(next_cursor.token.clone(), stored);
+            }
+
+            self.last_metrics.returned_fragments = result.fragments.len();
+            return context_pack_result_to_value(&result);
+        }
+
+        // Live authorization + freshness check for every tracked file before serving.
+        let tracked_revisions = stored.file_revisions.clone();
+        let mut verified_files = Vec::with_capacity(tracked_revisions.len());
+        let mut any_refreshed = false;
+
+        for (canon_path, expected_rev) in &tracked_revisions {
+            match diff_sdk::agent_context_guard::verify_live_file_authorization_and_freshness_under_root(
+                canon_path,
+                Some(&stored.scope_root),
+                &diff_sdk::agent_context_guard::LiveFileGuardOptions {
+                    state_dir: self.state_dir.as_deref(),
+                    expected_revision: Some(expected_rev),
+                    stale_policy,
+                    require_registered: false,
+                    max_bytes: MAX_TOOL_READ_BYTES,
+                },
+            ) {
+                Err(e) => {
+                    // Do NOT re-insert the stored cursor: fail the continuation outright.
+                    return match e.code {
+                        diff_sdk::agent_context_guard::AgentGuardErrorCode::StaleContentRevision => {
+                            let stale_path = strict_relative_path(&stored.scope_root, canon_path)
+                                .unwrap_or_else(|_| ".".to_string());
+                            Err((
+                                -32603,
+                                diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                                Some(json!({
+                                    "abort_reason": "stale_content_revision",
+                                    "stale_path": stale_path,
+                                    "expected_revision": e.expected_revision,
+                                    "actual_revision": e.actual_revision,
+                                })),
+                            ))
+                        }
+                        diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectRemoved
+                        | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectPaused
+                        | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectArchived => {
+                            Err((
+                                -32603,
+                                diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                                Some(json!({
+                                    "abort_reason": "revoked",
+                                    "error_code": e.code.as_str(),
+                                })),
+                            ))
+                        }
+                        _ => Err((
+                            -32603,
+                            diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                            Some(json!({
+                                "abort_reason": "scope_denied",
+                                "error_code": e.code.as_str(),
+                            })),
+                        )),
+                    };
+                }
+                Ok(verified) => {
+                    any_refreshed |= verified.refreshed_from_stale;
+                    verified_files.push(verified);
+                }
+            }
+        }
+
+        let all_files_revision_compared = !verified_files.is_empty();
+        let revisions_compared = all_files_revision_compared;
+        let freshness_verified = all_files_revision_compared;
+        let authorization_checked =
+            !verified_files.is_empty() && verified_files.iter().all(|v| v.authorization_checked);
+
+        let mut file_revisions_json = serde_json::Map::new();
+        for verified in &verified_files {
+            let rev_val = serde_json::to_value(&verified.revision).map_err(|e| {
+                (
+                    -32603,
+                    diff_sdk::agent_context_guard::redact_host_paths(&format!(
+                        "failed to serialize file revision: {e}"
+                    )),
+                    None,
+                )
+            })?;
+            file_revisions_json.insert(
+                strict_relative_path(&stored.scope_root, &verified.canonical_path)?,
+                rev_val,
+            );
+        }
+
+        if any_refreshed {
+            // Re-extract every tracked file so no stale cached body is ever served.
+            let mut fresh_candidates = Vec::with_capacity(verified_files.len());
+            let mut fresh_revisions = Vec::with_capacity(verified_files.len());
+            let mut fresh_coverage_incomplete = false;
+            let mut fresh_ooxml_count = 0usize;
+            let mut fresh_ooxml_sanitized_count = 0usize;
+            let mut fresh_sanitize_not_applicable = 0usize;
+
+            for verified in &verified_files {
+                let rel = strict_relative_path(&stored.scope_root, &verified.canonical_path)?;
+                let redacted = diff_sdk::agent_context_guard::extract_redacted_agent_text(
+                    &rel,
+                    &verified.bytes,
+                    &diff_sdk::agent_context_guard::AgentRedactionOptions::default(),
+                );
+                fresh_coverage_incomplete |= redacted.coverage_incomplete;
+                if is_ooxml_extension(&rel) || redacted.sanitized_before_redaction {
+                    fresh_ooxml_count += 1;
+                    if redacted.sanitized_before_redaction {
+                        fresh_ooxml_sanitized_count += 1;
+                    }
+                } else {
+                    fresh_sanitize_not_applicable += 1;
+                }
+                let critical = stored
+                    .file_critical
+                    .get(&verified.canonical_path)
+                    .copied()
+                    .unwrap_or(false);
+                fresh_candidates.push(make_context_candidate_with_rel(
+                    rel,
+                    redacted.text,
+                    verified.revision.clone(),
+                    critical,
+                ));
+                fresh_revisions.push((verified.canonical_path.clone(), verified.revision.clone()));
+            }
+
+            let fresh_sanitized_before_redaction =
+                fresh_ooxml_count > 0 && fresh_ooxml_sanitized_count == fresh_ooxml_count;
+            stored.candidates = fresh_candidates;
+            stored.file_revisions = fresh_revisions;
+            stored.coverage_incomplete = fresh_coverage_incomplete;
+            stored.sanitized_before_redaction = fresh_sanitized_before_redaction;
+            stored.sanitize_not_applicable = fresh_sanitize_not_applicable;
+
+            let result = build_task_context_pack(budget, &stored.seed, &stored.candidates);
+
+            if let Some(next_cursor) = result.continuation.as_ref() {
+                stored.budget = budget;
+                stored.cursor = next_cursor.clone();
+                self.pack_sessions.insert(next_cursor.token.clone(), stored);
+            }
+
+            self.last_metrics.returned_fragments = result.fragments.len();
+            let mut value = context_pack_result_to_value(&result)?;
+            if let Some(map) = value.as_object_mut() {
+                map.insert(
+                    "freshness_verified".to_string(),
+                    Value::Bool(freshness_verified),
+                );
+                map.insert(
+                    "revisions_compared".to_string(),
+                    Value::Bool(revisions_compared),
+                );
+                map.insert(
+                    "authorization_checked".to_string(),
+                    Value::Bool(authorization_checked),
+                );
+                map.insert(
+                    "sanitized_before_redaction".to_string(),
+                    Value::Bool(fresh_sanitized_before_redaction),
+                );
+                map.insert(
+                    "sanitize_not_applicable".to_string(),
+                    json!(fresh_sanitize_not_applicable),
+                );
+                map.insert(
+                    "coverage_incomplete".to_string(),
+                    Value::Bool(fresh_coverage_incomplete),
+                );
+                map.insert("refreshed_from_stale".to_string(), Value::Bool(true));
+                map.insert("page_reset".to_string(), Value::Bool(true));
+                map.insert(
+                    "file_revisions".to_string(),
+                    Value::Object(file_revisions_json),
+                );
+            }
+            return Ok(value);
+        }
+
         let result = continue_context_pack(
             budget,
             &stored.seed,
@@ -1718,13 +2235,13 @@ impl StdioToolServer {
         );
 
         if let Some(reason) = result.abort_reason {
-            if !same_session {
-                // Keep original session's cursor intact when a foreign session probes it.
-                self.pack_sessions.insert(cursor_token.to_string(), stored);
-            }
             let data = context_pack_result_to_value(&result).ok();
             return Err((-32603, format!("Continuation rejected: {reason:?}"), data));
         }
+
+        let coverage_incomplete = stored.coverage_incomplete;
+        let sanitized_before_redaction = stored.sanitized_before_redaction;
+        let sanitize_not_applicable = stored.sanitize_not_applicable;
 
         if let Some(next_cursor) = result.continuation.as_ref() {
             stored.budget = budget;
@@ -1735,7 +2252,40 @@ impl StdioToolServer {
         }
 
         self.last_metrics.returned_fragments = result.fragments.len();
-        context_pack_result_to_value(&result)
+        let mut value = context_pack_result_to_value(&result)?;
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "freshness_verified".to_string(),
+                Value::Bool(freshness_verified),
+            );
+            map.insert(
+                "revisions_compared".to_string(),
+                Value::Bool(revisions_compared),
+            );
+            map.insert(
+                "authorization_checked".to_string(),
+                Value::Bool(authorization_checked),
+            );
+            map.insert(
+                "sanitized_before_redaction".to_string(),
+                Value::Bool(sanitized_before_redaction),
+            );
+            map.insert(
+                "sanitize_not_applicable".to_string(),
+                json!(sanitize_not_applicable),
+            );
+            map.insert(
+                "coverage_incomplete".to_string(),
+                Value::Bool(coverage_incomplete),
+            );
+            map.insert("refreshed_from_stale".to_string(), Value::Bool(false));
+            map.insert("page_reset".to_string(), Value::Bool(false));
+            map.insert(
+                "file_revisions".to_string(),
+                Value::Object(file_revisions_json),
+            );
+        }
+        Ok(value)
     }
 
     fn run_search_candidates(&self, params: &Value) -> Result<Value, (i64, String, Option<Value>)> {
@@ -2988,11 +3538,40 @@ impl StdioToolServer {
                 coverage_partial = true;
                 continue;
             }
-            let Ok(bytes) = read_file_bounded(&path, MAX_SAMPLE_FILE_BYTES as u64) else {
-                skipped += 1;
-                coverage_partial = true;
-                continue;
-            };
+            let verified =
+                match diff_sdk::agent_context_guard::verify_live_file_authorization_and_freshness_under_root(
+                    &path,
+                    Some(&self.canon_allowed_root),
+                    &diff_sdk::agent_context_guard::LiveFileGuardOptions {
+                        state_dir: self.state_dir.as_deref(),
+                        expected_revision: None,
+                        stale_policy: diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject,
+                        require_registered: false,
+                        max_bytes: MAX_SAMPLE_FILE_BYTES as u64,
+                    },
+                ) {
+                    Ok(verified) => verified,
+                    Err(e) => {
+                        if matches!(
+                        e.code,
+                        diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectRemoved
+                            | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectPaused
+                            | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectArchived
+                            | diff_sdk::agent_context_guard::AgentGuardErrorCode::AuthorizationDenied
+                            | diff_sdk::agent_context_guard::AgentGuardErrorCode::FeatureUnavailable
+                    ) {
+                        return Err((
+                            -32603,
+                            e.message,
+                            Some(json!({"error_code": e.code.as_str()})),
+                        ));
+                    }
+                        skipped += 1;
+                        coverage_partial = true;
+                        continue;
+                    }
+                };
+            let bytes = verified.bytes;
             searched += 1;
             pre_candidates += 1;
             pre_total += bytes.len();
@@ -3009,6 +3588,7 @@ impl StdioToolServer {
             unique_entries.push((path, bytes, 1));
         }
         let mut parsed_files = 0usize;
+        let mut partially_covered_files = 0usize;
         let mut unsupported_files = 0usize;
         let mut format_coverage: BTreeMap<String, Value> = BTreeMap::new();
         let mut hits: Vec<InvestigationHit> = Vec::new();
@@ -3020,26 +3600,30 @@ impl StdioToolServer {
                     .or_insert_with(|| format_coverage_value(kind));
                 coverage_partial = true;
             }
-            let extracted_office =
-                diff_sdk::fts5_extract::extract_office_or_pdf_text_from_bytes(path, bytes);
-            if extracted_office.is_none()
-                && (bytes.contains(&0) || is_archive_extension(path) || fmt_kind.is_some())
-            {
-                unsupported_files = unsupported_files.saturating_add(*copy_count);
+            let rel = strict_relative_path(&self.canon_allowed_root, path)?;
+            let redacted = diff_sdk::agent_context_guard::extract_redacted_agent_text(
+                &rel,
+                bytes,
+                &diff_sdk::agent_context_guard::AgentRedactionOptions::default(),
+            );
+            if redacted.coverage_incomplete {
                 coverage_partial = true;
+            }
+            if redacted.coverage_incomplete && redacted.text.is_empty() {
+                unsupported_files = unsupported_files.saturating_add(*copy_count);
                 continue;
             }
-            parsed_files = parsed_files.saturating_add(*copy_count);
-            let rel = normalize_relative_path(&self.canon_allowed_root, path);
-            let is_csv = extracted_office.is_none()
+            if redacted.coverage_incomplete {
+                partially_covered_files = partially_covered_files.saturating_add(*copy_count);
+            } else {
+                parsed_files = parsed_files.saturating_add(*copy_count);
+            }
+            let is_csv = !redacted.sanitized_before_redaction
                 && path
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
-            let raw_text = match extracted_office {
-                Some(ref office_text) => std::borrow::Cow::Borrowed(office_text.as_str()),
-                None => String::from_utf8_lossy(bytes),
-            };
+            let raw_text = redacted.text;
             let mut push_hit = |line_number: usize, line_ref: &str| {
                 let lower = line_ref.to_lowercase();
                 let full_match = lower.contains(&query_lower);
@@ -3120,6 +3704,11 @@ impl StdioToolServer {
                 "! coverage partial: {unsupported_files} unsupported/binary files were not parsed as text\n"
             ));
         }
+        if partially_covered_files > 0 {
+            markdown.push_str(&format!(
+                "! coverage partial: {partially_covered_files} files had incomplete sanitization coverage\n"
+            ));
+        }
         if !format_coverage.is_empty() {
             markdown.push_str(&format_coverage_notes_lines(&format_coverage));
         }
@@ -3159,6 +3748,7 @@ impl StdioToolServer {
             "returned_hits": returned.len(),
             "skipped_files": skipped,
             "unsupported_files": unsupported_files,
+            "partially_covered_files": partially_covered_files,
             "partial_coverage": coverage_partial,
             "verified_missed_edits": verified_missed_edits,
             "missed_edits": verified_missed_edits,
@@ -3223,6 +3813,7 @@ impl StdioToolServer {
                 normalize_relative_path,
             )?;
             let owning_root = self.owning_canon_root(&resolved).to_path_buf();
+            let is_explicit_file = !resolved.is_dir();
             let expanded: Vec<PathBuf> = if resolved.is_dir() {
                 let remaining_slots = MAX_SAMPLE_FILES.saturating_sub(scanned_files);
                 let expansion = crate::path_hints::collect_draft_files_bounded(
@@ -3254,7 +3845,7 @@ impl StdioToolServer {
                 if !seen_paths.insert(resolved.clone()) {
                     continue;
                 }
-                let rel = normalize_relative_path(&owning_root, &resolved);
+                let rel = strict_relative_path(&owning_root, &resolved)?;
                 if is_sensitive_secret_path(Path::new(rel.as_str())) {
                     skipped_files += 1;
                     coverage_partial = true;
@@ -3273,27 +3864,95 @@ impl StdioToolServer {
                     )
                 })?;
                 if meta.file_type().is_symlink() || crate::path_hints::is_cloud_placeholder(&meta) {
+                    if is_explicit_file {
+                        return Err(add_hint(
+                            (
+                                -32603,
+                                format!(
+                                    "scope denied: draft `{rel}` is a symlink or cloud placeholder"
+                                ),
+                                Some(json!({
+                                    "error_code": diff_sdk::agent_context_guard::AgentGuardErrorCode::SymlinkOrNonRegular.as_str()
+                                })),
+                            ),
+                            actionable_hint_for_error(
+                                diff_sdk::agent_context_guard::AgentGuardErrorCode::SymlinkOrNonRegular.as_str(),
+                            ),
+                        ));
+                    }
                     skipped_files += 1;
                     coverage_partial = true;
                     continue;
                 }
                 if meta.len() > MAX_SAMPLE_FILE_BYTES as u64 {
+                    if is_explicit_file {
+                        return Err(add_hint(
+                            (
+                                -32603,
+                                format!(
+                                    "invalid params: draft `{rel}` exceeds the {} KiB file limit",
+                                    MAX_SAMPLE_FILE_BYTES / 1024
+                                ),
+                                Some(json!({
+                                    "error_code": diff_sdk::agent_context_guard::AgentGuardErrorCode::IoError.as_str()
+                                })),
+                            ),
+                            actionable_hint_for_error(
+                                diff_sdk::agent_context_guard::AgentGuardErrorCode::IoError
+                                    .as_str(),
+                            ),
+                        ));
+                    }
                     skipped_files += 1;
                     coverage_partial = true;
                     continue;
                 }
-                let bytes = read_file_bounded(&resolved, MAX_SAMPLE_FILE_BYTES as u64).map_err(
-                    |error| {
-                        add_hint(
-                            (
-                                -32603,
-                                format!("Failed to read draft `{raw}`: {error}"),
-                                None,
-                            ),
-                            "check the draft file exists and is readable",
-                        )
+                let verified = match diff_sdk::agent_context_guard::verify_live_file_authorization_and_freshness_under_root(
+                    &resolved,
+                    Some(&owning_root),
+                    &diff_sdk::agent_context_guard::LiveFileGuardOptions {
+                        state_dir: self.state_dir.as_deref(),
+                        expected_revision: None,
+                        stale_policy: diff_sdk::agent_context_guard::StaleRevisionPolicy::Reject,
+                        require_registered: false,
+                        max_bytes: MAX_SAMPLE_FILE_BYTES as u64,
                     },
-                )?;
+                ) {
+                    Ok(verified) => verified,
+                    Err(e) => {
+                        if is_explicit_file {
+                            return Err(add_hint(
+                                (
+                                    -32603,
+                                    diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                                    Some(json!({"error_code": e.code.as_str()})),
+                                ),
+                                actionable_hint_for_error(e.code.as_str()),
+                            ));
+                        }
+                        if matches!(
+                            e.code,
+                            diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectRemoved
+                                | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectPaused
+                                | diff_sdk::agent_context_guard::AgentGuardErrorCode::ProjectArchived
+                                | diff_sdk::agent_context_guard::AgentGuardErrorCode::AuthorizationDenied
+                                | diff_sdk::agent_context_guard::AgentGuardErrorCode::FeatureUnavailable
+                        ) {
+                            return Err(add_hint(
+                                (
+                                    -32603,
+                                    diff_sdk::agent_context_guard::redact_host_paths(&e.message),
+                                    Some(json!({"error_code": e.code.as_str()})),
+                                ),
+                                actionable_hint_for_error(e.code.as_str()),
+                            ));
+                        }
+                        skipped_files += 1;
+                        coverage_partial = true;
+                        continue;
+                    }
+                };
+                let bytes = verified.bytes;
                 let raw_key = diff_sdk::ai_draft_groups::content_key(&bytes);
                 let structural_flags =
                     diff_sdk::ai_draft_groups::inspect_office_structural_coverage(
@@ -3312,35 +3971,37 @@ impl StdioToolServer {
                         .or_insert_with(|| format_coverage_value(kind));
                     coverage_partial = true;
                 }
-                let extracted_office =
-                    diff_sdk::fts5_extract::extract_office_or_pdf_text_from_bytes(
-                        &resolved, &bytes,
-                    );
-                let (draft_bytes, dialect) = if let Some(office_text) = extracted_office {
-                    scanned_files += 1;
-                    pre_total_bytes += bytes.len();
-                    (office_text.into_bytes(), ContentDialect::Text)
-                } else if fmt_kind.is_some()
-                    || is_archive_extension(&resolved)
-                    || bytes.contains(&0)
-                {
-                    unsupported_files += 1;
-                    skipped_files += 1;
+                let redacted = diff_sdk::agent_context_guard::extract_redacted_agent_text(
+                    &rel,
+                    &bytes,
+                    &diff_sdk::agent_context_guard::AgentRedactionOptions::default(),
+                );
+                if redacted.coverage_incomplete {
                     coverage_partial = true;
-                    continue;
-                } else if resolved
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
-                {
-                    scanned_files += 1;
-                    pre_total_bytes += bytes.len();
-                    (bytes, ContentDialect::Csv)
-                } else {
-                    scanned_files += 1;
-                    pre_total_bytes += bytes.len();
-                    (bytes, ContentDialect::Text)
-                };
+                }
+                let (draft_bytes, dialect) =
+                    if redacted.coverage_incomplete && redacted.text.is_empty() {
+                        unsupported_files += 1;
+                        skipped_files += 1;
+                        coverage_partial = true;
+                        continue;
+                    } else {
+                        scanned_files += 1;
+                        pre_total_bytes += bytes.len();
+                        let is_csv = !redacted.sanitized_before_redaction
+                            && resolved
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
+                        (
+                            redacted.text.into_bytes(),
+                            if is_csv {
+                                ContentDialect::Csv
+                            } else {
+                                ContentDialect::Text
+                            },
+                        )
+                    };
                 members.push(GroupMember::new(
                     DraftVariant::new(rel, draft_bytes),
                     dialect,
@@ -5050,6 +5711,97 @@ fn normalize_relative_path(root: &Path, path: &Path) -> String {
     }
 }
 
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
+fn normalize_scope_path_string(path: &Path) -> String {
+    let stripped = strip_windows_verbatim_prefix(&path.to_string_lossy());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn scope_case_fold(value: &str) -> String {
+    #[cfg(windows)]
+    {
+        value.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        value.to_string()
+    }
+}
+
+fn scope_denied_error() -> (i64, String, Option<Value>) {
+    (
+        -32603,
+        "scope denied: path escapes allowed root".to_string(),
+        Some(json!({
+            "abort_reason": "scope_denied",
+            "error_code": "authorization_denied",
+        })),
+    )
+}
+
+fn strict_relative_path(root: &Path, path: &Path) -> Result<String, (i64, String, Option<Value>)> {
+    let root_render = normalize_scope_path_string(root);
+    let path_render = normalize_scope_path_string(path);
+    if root_render.is_empty() {
+        return Err(scope_denied_error());
+    }
+    let root_folded = scope_case_fold(&root_render);
+    let path_folded = scope_case_fold(&path_render);
+    let root_bytes = root_folded.as_bytes();
+    let path_bytes = path_folded.as_bytes();
+    let under_root = if root_bytes == b"/" {
+        path_bytes.first() == Some(&b'/')
+    } else if path_bytes == root_bytes {
+        true
+    } else {
+        path_bytes.len() > root_bytes.len()
+            && path_bytes.starts_with(root_bytes)
+            && path_bytes.get(root_bytes.len()) == Some(&b'/')
+    };
+    if !under_root {
+        return Err(scope_denied_error());
+    }
+    if path_bytes == root_bytes {
+        return Ok(".".to_string());
+    }
+    let rel_start = if root_bytes == b"/" {
+        1usize
+    } else {
+        root_bytes.len() + 1
+    };
+    let Some(rel) = path_render.get(rel_start..) else {
+        return Err(scope_denied_error());
+    };
+    if rel.is_empty() {
+        Ok(".".to_string())
+    } else {
+        Ok(rel.to_string())
+    }
+}
+
+fn is_ooxml_extension(rel: &str) -> bool {
+    let Some((_, ext)) = rel.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "docx" | "xlsx" | "xlsm" | "pptx" | "pptm"
+    )
+}
+
 fn normalized_root_prefix(root: &Path) -> String {
     let raw = root.to_string_lossy().into_owned();
     let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -5066,10 +5818,22 @@ fn collect_files_from_entry(
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<(PathBuf, Vec<u8>)>,
 ) {
+    let mut skipped = 0usize;
+    collect_files_from_entry_counting(entry, scope_root, seen, out, &mut skipped);
+}
+
+fn collect_files_from_entry_counting(
+    entry: &Path,
+    scope_root: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(PathBuf, Vec<u8>)>,
+    skipped: &mut usize,
+) {
     const MAX_FILES: usize = 256;
     const MAX_FILE_BYTES: u64 = 256 * 1024;
 
     if out.len() >= MAX_FILES {
+        *skipped = (*skipped).saturating_add(1);
         return;
     }
 
@@ -5078,33 +5842,43 @@ fn collect_files_from_entry(
 
     while let Some(current) = queue.pop_front() {
         if out.len() >= MAX_FILES {
+            *skipped = (*skipped).saturating_add(1);
             break;
         }
         let rel = current.strip_prefix(scope_root).unwrap_or(&current);
         if is_sensitive_secret_path(rel) {
+            *skipped = (*skipped).saturating_add(1);
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&current) else {
+            *skipped = (*skipped).saturating_add(1);
             continue;
         };
         if meta.file_type().is_symlink() || crate::path_hints::is_cloud_placeholder(&meta) {
+            *skipped = (*skipped).saturating_add(1);
             continue;
         }
         if meta.is_file() {
             if meta.len() > MAX_FILE_BYTES {
+                *skipped = (*skipped).saturating_add(1);
                 continue;
             }
             let Ok(canon) = current.canonicalize() else {
+                *skipped = (*skipped).saturating_add(1);
                 continue;
             };
             if !canon.starts_with(scope_root) || !seen.insert(canon.clone()) {
+                *skipped = (*skipped).saturating_add(1);
                 continue;
             }
             if let Ok(bytes) = read_file_bounded(&canon, MAX_FILE_BYTES) {
                 out.push((canon, bytes));
+            } else {
+                *skipped = (*skipped).saturating_add(1);
             }
         } else if meta.is_dir() {
             let Ok(read_dir) = fs::read_dir(&current) else {
+                *skipped = (*skipped).saturating_add(1);
                 continue;
             };
             let mut children: Vec<PathBuf> = read_dir
@@ -5123,20 +5897,19 @@ fn collect_files_from_entry(
     }
 }
 
-fn make_context_candidate(
-    scope_root: &Path,
-    path: &Path,
-    bytes: &[u8],
+fn make_context_candidate_with_rel(
+    rel: String,
+    body: String,
+    revision: ContentRevision,
     critical: bool,
 ) -> ContextCandidate {
-    let rel = normalize_relative_path(scope_root, path);
     ContextCandidate {
         ref_id: rel.clone(),
         locator: format!("{rel}#L1"),
         source_location: rel,
         critical,
-        body: String::from_utf8_lossy(bytes).into_owned(),
-        revision: ContentRevision::of_bytes(bytes),
+        body,
+        revision,
         origin: if critical {
             "seed".to_string()
         } else {
@@ -5338,14 +6111,6 @@ fn profile_denied_error(profile: ToolProfile, name: &str) -> (i64, String, Optio
             "tool": name,
         })),
     )
-}
-
-/// Whether `path` carries a generic archive extension whose contents are not
-/// extracted as text for `diffspan_investigate` or `diffspan_drafts`.
-fn is_archive_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "zip" | "tar" | "tgz"))
 }
 
 /// Classify a file into one of the seven documented Office/document/archive

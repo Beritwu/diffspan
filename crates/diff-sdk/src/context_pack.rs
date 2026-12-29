@@ -209,6 +209,8 @@ pub enum ContextAbortReason {
     Expired,
     /// The delivering port disconnected.
     Disconnected,
+    /// The seed's content revision changed after the continuation was authorized.
+    StaleContentRevision,
 }
 
 /// Result of building or continuing one context pack page.
@@ -410,6 +412,7 @@ fn abort_slug(reason: ContextAbortReason) -> &'static str {
         ContextAbortReason::Revoked => "revoked",
         ContextAbortReason::Expired => "expired",
         ContextAbortReason::Disconnected => "disconnected",
+        ContextAbortReason::StaleContentRevision => "stale_content_revision",
     }
 }
 

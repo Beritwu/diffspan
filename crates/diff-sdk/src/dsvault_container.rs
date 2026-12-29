@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use crate::agent_context_guard::redact_host_paths;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, Generate, Payload},
@@ -54,7 +55,7 @@ const TAG_LEN: usize = 16;
 const MAX_META_CT: usize = 1_048_576;
 const NONCE_DOMAIN: &[u8] = b"dsvault-nonce-v1";
 const WIPE_CHUNK_LEN: usize = 4096;
-static LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DSVAULT_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 static EDIT_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by `.dsvault` sealing, opening, and session-ledger operations.
@@ -80,16 +81,17 @@ pub enum DsvaultError {
 
 impl fmt::Display for DsvaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidFormat(m) => write!(f, "invalid dsvault format: {m}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported dsvault version: {v}"),
-            Self::AuthenticationFailed => write!(f, "dsvault authentication failed"),
-            Self::IntegrityMismatch => write!(f, "dsvault integrity mismatch"),
-            Self::InvalidConfig(m) => write!(f, "invalid dsvault configuration: {m}"),
-            Self::SessionNotFound(id) => write!(f, "temporary session not found: {id}"),
-            Self::SymlinkRefused(p) => write!(f, "refused symbolic link: {}", p.display()),
-            Self::IoError(m) => write!(f, "dsvault I/O error: {m}"),
-        }
+        let message = match self {
+            Self::InvalidFormat(m) => format!("invalid dsvault format: {m}"),
+            Self::UnsupportedVersion(v) => format!("unsupported version: {v}"),
+            Self::AuthenticationFailed => "dsvault authentication failed".to_owned(),
+            Self::IntegrityMismatch => "dsvault integrity mismatch".to_owned(),
+            Self::InvalidConfig(m) => format!("invalid dsvault configuration: {m}"),
+            Self::SessionNotFound(id) => format!("temporary session not found: {id}"),
+            Self::SymlinkRefused(p) => format!("refused symbolic link: {}", p.display()),
+            Self::IoError(m) => format!("dsvault I/O error: {m}"),
+        };
+        f.write_str(&redact_host_paths(&message))
     }
 }
 impl std::error::Error for DsvaultError {}
@@ -248,7 +250,7 @@ struct SessionLedger {
 }
 
 fn io_error(context: &str, error: std::io::Error) -> DsvaultError {
-    DsvaultError::IoError(format!("{context}: {error}"))
+    DsvaultError::IoError(redact_host_paths(&format!("{context}: {error}")))
 }
 fn symlink_meta(path: &Path) -> Result<Option<fs::Metadata>, DsvaultError> {
     match fs::symlink_metadata(path) {
@@ -261,60 +263,69 @@ fn symlink_meta(path: &Path) -> Result<Option<fs::Metadata>, DsvaultError> {
     }
 }
 fn ensure_regular_file(path: &Path) -> Result<(), DsvaultError> {
-    let meta = symlink_meta(path)?
-        .ok_or_else(|| DsvaultError::IoError(format!("missing file: {}", path.display())))?;
+    let meta = symlink_meta(path)?.ok_or_else(|| {
+        DsvaultError::IoError(redact_host_paths(&format!(
+            "missing file: {}",
+            path.display()
+        )))
+    })?;
     if meta.is_file() {
         Ok(())
     } else {
-        Err(DsvaultError::IoError(format!(
+        Err(DsvaultError::IoError(redact_host_paths(&format!(
             "not a regular file: {}",
             path.display()
-        )))
+        ))))
     }
 }
 fn ensure_dir(dir: &Path) -> Result<(), DsvaultError> {
     match symlink_meta(dir)? {
         Some(meta) if meta.is_dir() => Ok(()),
-        Some(_) => Err(DsvaultError::IoError(format!(
+        Some(_) => Err(DsvaultError::IoError(redact_host_paths(&format!(
             "not a directory: {}",
             dir.display()
-        ))),
+        )))),
         None => fs::create_dir_all(dir).map_err(|e| io_error("create directory", e)),
     }
 }
 fn ensure_destination_safe(path: &Path) -> Result<(), DsvaultError> {
     match symlink_meta(path)? {
-        Some(meta) if meta.is_dir() => Err(DsvaultError::IoError(format!(
+        Some(meta) if meta.is_dir() => Err(DsvaultError::IoError(redact_host_paths(&format!(
             "destination is a directory: {}",
             path.display()
-        ))),
+        )))),
         _ => Ok(()),
     }
 }
-fn sibling_stage(dst_path: &Path, suffix: &str) -> Result<PathBuf, DsvaultError> {
+fn unique_sibling_stage(dst_path: &Path, suffix: &str) -> Result<PathBuf, DsvaultError> {
     let name = dst_path
         .file_name()
         .ok_or_else(|| DsvaultError::InvalidConfig("destination path has no file name".into()))?;
-    let mut staged = name.to_os_string();
-    staged.push(suffix);
+    let seq = DSVAULT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut staged = std::ffi::OsString::from(".");
+    staged.push(name);
+    staged.push(format!(".{}.{}.{}", std::process::id(), seq, suffix));
     Ok(dst_path.with_file_name(staged))
 }
-/// Create (or truncate) a staged file and lock its permissions to the owner
-/// before any sensitive bytes are written. The file is closed while the
-/// platform permission API runs so Windows `icacls` cannot contend with an
-/// open handle, then reopened for writing. On failure the path is removed.
+/// Create a new staged file without truncating any existing path and lock its
+/// permissions to the owner before any sensitive bytes are written. The file is
+/// closed while the platform permission API runs so Windows `icacls` cannot
+/// contend with an open handle, then reopened for writing. On failure the path
+/// is removed.
 fn create_restricted_staged_file(
     path: &Path,
     create_context: &str,
     restrict_context: &str,
 ) -> Result<File, DsvaultError> {
     {
-        let _created = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|e| io_error(create_context, e))?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let _created = opts.open(path).map_err(|e| io_error(create_context, e))?;
     }
     if let Err(e) = restrict_owner_only_permissions(path) {
         let _ = fs::remove_file(path);
@@ -327,6 +338,394 @@ fn create_restricted_staged_file(
             Err(io_error(create_context, e))
         }
     }
+}
+
+fn validate_chain_no_symlink(path: &Path) -> Result<(), DsvaultError> {
+    match crate::agent_context_guard::validate_no_symlink_or_reparse_in_chain(path, None) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if err.code == crate::agent_context_guard::AgentGuardErrorCode::SymlinkOrNonRegular {
+                Err(DsvaultError::SymlinkRefused(path.to_path_buf()))
+            } else {
+                Err(DsvaultError::IoError(err.message))
+            }
+        }
+    }
+}
+
+/// Copy `src_path` into a brand-new, owner-only backup file at `backup_path`.
+///
+/// Refuses symlinks or Windows reparse points anywhere in the ancestor chain
+/// of `backup_path`, and refuses a `src_path` that is a symlink, reparse
+/// point, or non-regular file. The backup file is created with
+/// `create_new(true)`, so an existing path (including a pre-planted hard link)
+/// is rejected without being opened, written to, or removed. On any failure
+/// after creation, the newly created backup file is removed.
+pub fn copy_file_to_new_restricted_backup(
+    src_path: &Path,
+    backup_path: &Path,
+) -> Result<(), DsvaultError> {
+    validate_chain_no_symlink(backup_path)?;
+    let Some(src_meta) = symlink_meta(src_path)? else {
+        return Err(DsvaultError::IoError(redact_host_paths(&format!(
+            "backup source does not exist: {}",
+            src_path.display()
+        ))));
+    };
+    if src_meta.file_type().is_symlink() || is_reparse_point_meta(&src_meta) {
+        return Err(DsvaultError::SymlinkRefused(src_path.to_path_buf()));
+    }
+    if !src_meta.is_file() {
+        return Err(DsvaultError::IoError(redact_host_paths(&format!(
+            "backup source is not a regular file: {}",
+            src_path.display()
+        ))));
+    }
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let _created = opts
+            .open(backup_path)
+            .map_err(|e| io_error("create backup file", e))?;
+    }
+    if let Err(e) = restrict_owner_only_permissions(backup_path) {
+        let _ = fs::remove_file(backup_path);
+        return Err(io_error("restrict backup permissions", e));
+    }
+    let mut src = match File::open(src_path) {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = fs::remove_file(backup_path);
+            return Err(io_error("open backup source", e));
+        }
+    };
+    let mut dst = match OpenOptions::new().write(true).open(backup_path) {
+        Ok(file) => file,
+        Err(e) => {
+            drop(src);
+            let _ = fs::remove_file(backup_path);
+            return Err(io_error("reopen backup file", e));
+        }
+    };
+    if let Err(e) = std::io::copy(&mut src, &mut dst) {
+        drop(src);
+        drop(dst);
+        let _ = fs::remove_file(backup_path);
+        return Err(io_error("copy backup contents", e));
+    }
+    if let Err(e) = dst.sync_all() {
+        drop(src);
+        drop(dst);
+        let _ = fs::remove_file(backup_path);
+        return Err(io_error("sync backup file", e));
+    }
+    Ok(())
+}
+
+fn replace_staged_file_with_backup(
+    staged_path: &Path,
+    dst_path: &Path,
+    rename_context: &str,
+) -> Result<Option<PathBuf>, DsvaultError> {
+    validate_chain_no_symlink(staged_path)?;
+    validate_chain_no_symlink(dst_path)?;
+    ensure_destination_safe(dst_path)?;
+    let existing = symlink_meta(dst_path)?;
+    if existing.is_some_and(|meta| meta.is_file()) {
+        let bak_path = unique_sibling_stage(dst_path, "bak")?;
+        if let Err(e) = copy_file_to_new_restricted_backup(dst_path, &bak_path) {
+            let _ = fs::remove_file(staged_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(staged_path, dst_path) {
+            let _ = fs::remove_file(staged_path);
+            let _ = fs::remove_file(&bak_path);
+            return Err(io_error(rename_context, e));
+        }
+        Ok(Some(bak_path))
+    } else {
+        match fs::rename(staged_path, dst_path) {
+            Ok(()) => Ok(None),
+            Err(e) => {
+                let _ = fs::remove_file(staged_path);
+                Err(io_error(rename_context, e))
+            }
+        }
+    }
+}
+fn finalize_or_rollback_backup(
+    dst_path: &Path,
+    bak_path: Option<PathBuf>,
+    post_check: Result<(), DsvaultError>,
+) -> Result<(), DsvaultError> {
+    match post_check {
+        Ok(()) => {
+            if let Some(bak) = bak_path {
+                fs::remove_file(&bak).map_err(|e| io_error("remove backup after commit", e))?;
+            }
+            Ok(())
+        }
+        Err(check_err) => {
+            if let Some(bak) = bak_path {
+                match fs::rename(&bak, dst_path) {
+                    Ok(()) => Err(check_err),
+                    Err(rb_err) => Err(DsvaultError::IoError(redact_host_paths(&format!(
+                        "{check_err}; backup rollback failed: {rb_err}"
+                    )))),
+                }
+            } else {
+                match fs::remove_file(dst_path) {
+                    Ok(()) => Err(check_err),
+                    Err(rm_err) => Err(DsvaultError::IoError(redact_host_paths(&format!(
+                        "{check_err}; failed to remove uncommitted destination: {rm_err}"
+                    )))),
+                }
+            }
+        }
+    }
+}
+fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+fn parse_dsvault_stage_name(name: &str) -> Option<(u32, bool)> {
+    if !name.starts_with('.') {
+        return None;
+    }
+    let (prefix, is_plaintext_open_tmp) = if let Some(prefix) = name.strip_suffix(".open.tmp") {
+        (prefix, true)
+    } else if let Some(prefix) = name.strip_suffix(".dsvault.tmp") {
+        (prefix, false)
+    } else {
+        let prefix = name.strip_suffix(".bak")?;
+        (prefix, false)
+    };
+    let (prefix, seq) = prefix.rsplit_once('.')?;
+    if seq.parse::<u64>().is_err() {
+        return None;
+    }
+    let (base, pid) = prefix.rsplit_once('.')?;
+    let pid = pid.parse::<u32>().ok()?;
+    if base.len() <= 1 {
+        return None;
+    }
+    Some((pid, is_plaintext_open_tmp))
+}
+
+/// Return whether `pid` refers to a live process.
+///
+/// PID `0` is never considered live. The current process is always reported
+/// live. On any platform where liveness cannot be determined, this errs on
+/// the side of returning `true` so that a possibly-live process's staged
+/// artifacts are never deleted.
+pub fn is_process_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains(&format!(",\"{pid}\","))
+            }
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct DsvaultOrphanSweepOutcome {
+    cleaned: usize,
+    plaintext_errors: Vec<String>,
+    non_plaintext_warnings: Vec<String>,
+}
+
+fn sweep_orphaned_dsvault_stages_classified(
+    dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> Result<DsvaultOrphanSweepOutcome, DsvaultError> {
+    match symlink_meta(dir)? {
+        None => return Ok(DsvaultOrphanSweepOutcome::default()),
+        Some(meta) if !meta.is_dir() => {
+            return Err(DsvaultError::IoError(redact_host_paths(&format!(
+                "stage sweep target is not a directory: {}",
+                dir.display()
+            ))))
+        }
+        Some(_) => {}
+    }
+    let mut entries = Vec::new();
+    let mut outcome = DsvaultOrphanSweepOutcome::default();
+    let read_dir = fs::read_dir(dir).map_err(|e| io_error("read stage directory", e))?;
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(e) => outcome
+                .non_plaintext_warnings
+                .push(redact_host_paths(&format!(
+                    "read stage directory entry: {e}"
+                ))),
+        }
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((pid, is_plaintext_open_tmp)) = parse_dsvault_stage_name(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let message = redact_host_paths(&format!("{}: {e}", path.display()));
+                if is_plaintext_open_tmp {
+                    outcome.plaintext_errors.push(message);
+                } else {
+                    outcome.non_plaintext_warnings.push(message);
+                }
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) || !meta.is_file() {
+            continue;
+        }
+        if is_pid_alive(pid) {
+            continue;
+        }
+        if is_plaintext_open_tmp {
+            match secure_wipe_regular_file(&path) {
+                Ok(true) => outcome.cleaned += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    outcome
+                        .plaintext_errors
+                        .push(redact_host_paths(&format!("{}: {e}", path.display())));
+                    continue;
+                }
+            }
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => outcome.cleaned += 1,
+                Err(e) => {
+                    outcome
+                        .non_plaintext_warnings
+                        .push(redact_host_paths(&format!("{}: {e}", path.display())));
+                    continue;
+                }
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Remove staged `.dsvault` sibling artifacts in `dir` whose owning PID is
+/// reported dead by `is_pid_alive`, returning the cleaned count and any
+/// per-entry error messages.
+///
+/// Entries are processed in deterministic file-name order. Plaintext
+/// `.open.tmp` stages are securely wiped before removal; sealed temp and
+/// backup stages are unlinked. Non-stage names, symlinks, reparse points,
+/// directories, and files owned by live PIDs are left untouched. A single
+/// entry failure is recorded in the returned error list and never aborts the
+/// sweep. A missing `dir` returns `Ok((0, Vec::new()))`.
+pub fn sweep_orphaned_dsvault_stages_detailed(
+    dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> Result<(usize, Vec<String>), DsvaultError> {
+    let outcome = sweep_orphaned_dsvault_stages_classified(dir, is_pid_alive)?;
+    let mut all_errors = outcome.plaintext_errors;
+    all_errors.extend(outcome.non_plaintext_warnings);
+    Ok((outcome.cleaned, all_errors))
+}
+
+/// Remove staged `.dsvault` sibling artifacts in `dir` whose owning PID is
+/// reported dead by `is_pid_alive`.
+///
+/// Plaintext `.open.tmp` stages are securely wiped before removal; sealed
+/// temp and backup stages are unlinked. Non-stage names, symlinks, reparse
+/// points, directories, and files owned by live PIDs are left untouched.
+/// Returns the number of artifacts cleaned, or an error describing any
+/// per-entry failures after continuing to clean the remaining artifacts. A
+/// missing `dir` returns `Ok(0)`.
+pub fn sweep_orphaned_dsvault_stages_with(
+    dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> Result<usize, DsvaultError> {
+    let (cleaned, errors) = sweep_orphaned_dsvault_stages_detailed(dir, is_pid_alive)?;
+    if errors.is_empty() {
+        Ok(cleaned)
+    } else {
+        Err(DsvaultError::IoError(redact_host_paths(&format!(
+            "cleaned {cleaned} orphaned stage(s) with {} error(s): {}",
+            errors.len(),
+            errors.join("; ")
+        ))))
+    }
+}
+
+/// Sweep orphaned staged `.dsvault` artifacts in `dir` using OS process
+/// liveness detection.
+pub fn sweep_orphaned_dsvault_stages(dir: &Path) -> Result<usize, DsvaultError> {
+    sweep_orphaned_dsvault_stages_with(dir, is_process_pid_alive)
+}
+
+fn sweep_orphaned_dsvault_stages_for_entry(dir: &Path) -> Result<(), DsvaultError> {
+    let outcome = sweep_orphaned_dsvault_stages_classified(dir, is_process_pid_alive)?;
+    if !outcome.plaintext_errors.is_empty() {
+        return Err(DsvaultError::IoError(redact_host_paths(&format!(
+            "failed to wipe {} orphaned plaintext stage(s): {}",
+            outcome.plaintext_errors.len(),
+            outcome.plaintext_errors.join("; ")
+        ))));
+    }
+    Ok(())
 }
 fn sanitize_component(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
@@ -384,7 +783,7 @@ pub fn restrict_owner_only_permissions(path: &Path) -> std::io::Result<()> {
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
-            format!("refusing symlink path: {}", path.display()),
+            redact_host_paths(&format!("refusing symlink path: {}", path.display())),
         ));
     }
     #[cfg(unix)]
@@ -405,12 +804,12 @@ pub fn restrict_owner_only_permissions(path: &Path) -> std::io::Result<()> {
             .creation_flags(CREATE_NO_WINDOW)
             .output()?;
         if !output.status.success() {
-            return Err(std::io::Error::other(format!(
+            return Err(std::io::Error::other(redact_host_paths(&format!(
                 "icacls failed for {} with status {}: {}",
                 path.display(),
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            ))));
         }
         Ok(())
     }
@@ -845,18 +1244,16 @@ pub fn seal_file(
     passphrase: &str,
     config: impl Into<DsvaultCryptoConfig>,
 ) -> Result<DsvaultHeaderInfo, DsvaultError> {
+    if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sweep_orphaned_dsvault_stages_for_entry(parent)?;
+    }
     ensure_regular_file(src_path)?;
     ensure_destination_safe(dst_path)?;
     let original_name = src_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unnamed".into());
-    let staged_path = sibling_stage(dst_path, ".dsvault.tmp")?;
-    if symlink_meta(&staged_path)?.is_some_and(|m| !m.is_file()) {
-        return Err(DsvaultError::IoError(
-            "staged container is not a regular file".into(),
-        ));
-    }
+    let staged_path = unique_sibling_stage(dst_path, "dsvault.tmp")?;
     let mut src = File::open(src_path).map_err(|e| io_error("open source", e))?;
     let mut staged = create_restricted_staged_file(
         &staged_path,
@@ -879,10 +1276,13 @@ pub fn seal_file(
             return Err(err);
         }
     };
-    if let Err(e) = fs::rename(&staged_path, dst_path) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(io_error("rename container", e));
-    }
+    let bak_path = replace_staged_file_with_backup(&staged_path, dst_path, "rename container")?;
+    finalize_or_rollback_backup(
+        dst_path,
+        bak_path,
+        restrict_owner_only_permissions(dst_path)
+            .map_err(|e| io_error("restrict sealed container permissions", e)),
+    )?;
     Ok(info)
 }
 
@@ -953,14 +1353,12 @@ pub fn open_file(
     dst_path: &Path,
     passphrase: &str,
 ) -> Result<DsvaultHeaderInfo, DsvaultError> {
+    if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sweep_orphaned_dsvault_stages_for_entry(parent)?;
+    }
     ensure_regular_file(src_dsvault)?;
     ensure_destination_safe(dst_path)?;
-    let staged_path = sibling_stage(dst_path, ".dsvault.open.tmp")?;
-    if symlink_meta(&staged_path)?.is_some_and(|m| !m.is_file()) {
-        return Err(DsvaultError::IoError(
-            "staged plaintext is not a regular file".into(),
-        ));
-    }
+    let staged_path = unique_sibling_stage(dst_path, "open.tmp")?;
     let mut src = File::open(src_dsvault).map_err(|e| io_error("open container", e))?;
     let staged = create_restricted_staged_file(
         &staged_path,
@@ -972,24 +1370,27 @@ pub fn open_file(
         Ok(info) => info,
         Err(err) => {
             drop(writer);
-            let _ = fs::remove_file(&staged_path);
+            if secure_wipe_regular_file(&staged_path).is_err() {
+                let _ = fs::remove_file(&staged_path);
+            }
             return Err(err);
         }
     };
     let finalized = writer.flush().and_then(|()| writer.get_ref().sync_all());
     drop(writer);
     if let Err(e) = finalized {
-        let _ = fs::remove_file(&staged_path);
+        if secure_wipe_regular_file(&staged_path).is_err() {
+            let _ = fs::remove_file(&staged_path);
+        }
         return Err(io_error("sync staged plaintext", e));
     }
-    if let Err(e) = fs::rename(&staged_path, dst_path) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(io_error("rename plaintext", e));
-    }
-    if let Err(e) = restrict_owner_only_permissions(dst_path) {
-        let _ = fs::remove_file(dst_path);
-        return Err(io_error("restrict opened plaintext permissions", e));
-    }
+    let bak_path = replace_staged_file_with_backup(&staged_path, dst_path, "rename plaintext")?;
+    finalize_or_rollback_backup(
+        dst_path,
+        bak_path,
+        restrict_owner_only_permissions(dst_path)
+            .map_err(|e| io_error("restrict opened plaintext permissions", e)),
+    )?;
     Ok(info)
 }
 
@@ -997,10 +1398,10 @@ fn load_ledger(ledger_dir: &Path) -> Result<Option<SessionLedger>, DsvaultError>
     match symlink_meta(ledger_dir)? {
         None => return Ok(None),
         Some(meta) if !meta.is_dir() => {
-            return Err(DsvaultError::IoError(format!(
+            return Err(DsvaultError::IoError(redact_host_paths(&format!(
                 "not a directory: {}",
                 ledger_dir.display()
-            )))
+            ))))
         }
         Some(_) => {}
     }
@@ -1008,10 +1409,10 @@ fn load_ledger(ledger_dir: &Path) -> Result<Option<SessionLedger>, DsvaultError>
     match symlink_meta(&path)? {
         None => return Ok(None),
         Some(meta) if !meta.is_file() => {
-            return Err(DsvaultError::IoError(format!(
+            return Err(DsvaultError::IoError(redact_host_paths(&format!(
                 "ledger is not a regular file: {}",
                 path.display()
-            )))
+            ))))
         }
         Some(_) => {}
     }
@@ -1023,13 +1424,8 @@ fn load_ledger(ledger_dir: &Path) -> Result<Option<SessionLedger>, DsvaultError>
 fn persist_ledger(ledger_dir: &Path, ledger: &SessionLedger) -> Result<(), DsvaultError> {
     ensure_dir(ledger_dir)?;
     let target = ledger_dir.join(LEDGER_FILE_NAME);
-    symlink_meta(&target)?;
-    let seq = LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = ledger_dir.join(format!(
-        "{LEDGER_FILE_NAME}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    symlink_meta(&tmp)?;
+    ensure_destination_safe(&target)?;
+    let tmp = unique_sibling_stage(&target, "tmp")?;
     let data = serde_json::to_vec_pretty(ledger)
         .map_err(|e| DsvaultError::InvalidFormat(format!("serialize ledger: {e}")))?;
     let mut file = create_restricted_staged_file(
@@ -1043,21 +1439,32 @@ fn persist_ledger(ledger_dir: &Path, ledger: &SessionLedger) -> Result<(), Dsvau
         let _ = fs::remove_file(&tmp);
         return Err(io_error("write ledger temp", e));
     }
-    if let Err(e) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(io_error("rename ledger", e));
-    }
+    let bak_path = replace_staged_file_with_backup(&tmp, &target, "rename ledger")?;
+    finalize_or_rollback_backup(
+        &target,
+        bak_path,
+        restrict_owner_only_permissions(&target)
+            .map_err(|e| io_error("restrict ledger permissions", e)),
+    )?;
     Ok(())
 }
-fn secure_wipe_regular_file(path: &Path) -> Result<bool, DsvaultError> {
+/// Overwrite a regular file with zeroes, sync it, and remove it.
+///
+/// Returns `Ok(false)` if `path` does not exist. Refuses symlinks and Windows
+/// reparse points with [`DsvaultError::SymlinkRefused`]. Returns `Ok(true)`
+/// once the file has been overwritten and removed.
+pub fn secure_wipe_regular_file(path: &Path) -> Result<bool, DsvaultError> {
     let Some(meta) = symlink_meta(path)? else {
         return Ok(false);
     };
+    if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) {
+        return Err(DsvaultError::SymlinkRefused(path.to_path_buf()));
+    }
     if !meta.is_file() {
-        return Err(DsvaultError::IoError(format!(
+        return Err(DsvaultError::IoError(redact_host_paths(&format!(
             "not a regular file: {}",
             path.display()
-        )));
+        ))));
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -1202,16 +1609,19 @@ pub fn recover_orphaned_temp_sessions_with<F: FnMut(u32) -> bool>(
             Ok(true) => {
                 report.wiped_paths.push(entry.temp_plaintext_path.clone());
                 entry.status = TempSessionStatus::RecoveredWiped;
+                remove_empty_edit_session_parent(&entry.temp_plaintext_path);
             }
             Ok(false) => {
                 report
                     .already_missing_paths
                     .push(entry.temp_plaintext_path.clone());
                 entry.status = TempSessionStatus::RecoveredWiped;
+                remove_empty_edit_session_parent(&entry.temp_plaintext_path);
             }
-            Err(err) => report
-                .errors
-                .push(format!("{}: {err}", entry.temp_plaintext_path.display())),
+            Err(err) => report.errors.push(redact_host_paths(&format!(
+                "{}: {err}",
+                entry.temp_plaintext_path.display()
+            ))),
         }
     }
     persist_ledger(ledger_dir, &ledger)?;
@@ -1224,6 +1634,24 @@ pub fn recover_orphaned_temp_sessions(
     ledger_dir: &Path,
 ) -> Result<RecoverySweepReport, DsvaultError> {
     recover_orphaned_temp_sessions_with(ledger_dir, |pid| pid == std::process::id())
+}
+
+fn remove_empty_edit_session_parent(plaintext_path: &Path) {
+    let Some(parent) = plaintext_path.parent() else {
+        return;
+    };
+    let is_edit_session_parent = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ds_edit_"));
+    if !is_edit_session_parent {
+        return;
+    }
+    let is_real_dir = matches!(symlink_meta(parent), Ok(Some(meta)) if !is_reparse_point_meta(&meta) && meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    let _ = fs::remove_dir(parent);
 }
 
 /// Returns `true` when `file_name` is an Office or LibreOffice owner lock file.
@@ -1344,10 +1772,10 @@ fn file_sha256_hex(
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(DsvaultError::IoError(format!(
+        return Err(DsvaultError::IoError(redact_host_paths(&format!(
             "not a regular file: {}",
             path.display()
-        )));
+        ))));
     }
     let modified = meta.modified().ok();
     let mut file = match File::open(path) {
@@ -1382,10 +1810,10 @@ fn session_has_office_lock(
     match symlink_meta(session_dir)? {
         None => return Ok(false),
         Some(meta) if !meta.is_dir() => {
-            return Err(DsvaultError::IoError(format!(
+            return Err(DsvaultError::IoError(redact_host_paths(&format!(
                 "not a directory: {}",
                 session_dir.display()
-            )))
+            ))))
         }
         Some(_) => {}
     }
@@ -1407,10 +1835,10 @@ fn wipe_session_directory(session_dir: &Path) -> Result<(), DsvaultError> {
     match symlink_meta(session_dir)? {
         None => return Ok(()),
         Some(meta) if !meta.is_dir() => {
-            return Err(DsvaultError::IoError(format!(
+            return Err(DsvaultError::IoError(redact_host_paths(&format!(
                 "not a directory: {}",
                 session_dir.display()
-            )))
+            ))))
         }
         Some(_) => {}
     }
@@ -1424,7 +1852,10 @@ fn wipe_session_directory(session_dir: &Path) -> Result<(), DsvaultError> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                errors.push(format!("{}: {e}", session_dir.display()));
+                errors.push(redact_host_paths(&format!(
+                    "{}: {e}",
+                    session_dir.display()
+                )));
                 continue;
             }
         };
@@ -1433,36 +1864,39 @@ fn wipe_session_directory(session_dir: &Path) -> Result<(), DsvaultError> {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
-                errors.push(format!("{}: {e}", path.display()));
+                errors.push(redact_host_paths(&format!("{}: {e}", path.display())));
                 continue;
             }
         };
         if meta.file_type().is_symlink() {
-            errors.push(format!(
+            errors.push(redact_host_paths(&format!(
                 "{}: refusing symbolic link in session directory",
                 path.display()
-            ));
+            )));
         } else if meta.is_dir() {
             if let Err(e) = wipe_session_directory(&path) {
-                errors.push(e.to_string());
+                errors.push(redact_host_paths(&e.to_string()));
             }
         } else if meta.is_file() {
             if let Err(e) = secure_wipe_regular_file(&path) {
-                errors.push(e.to_string());
+                errors.push(redact_host_paths(&e.to_string()));
             }
         } else if let Err(e) = fs::remove_file(&path) {
-            errors.push(format!("remove special entry {}: {e}", path.display()));
+            errors.push(redact_host_paths(&format!(
+                "remove special entry {}: {e}",
+                path.display()
+            )));
         }
     }
     if errors.is_empty() {
         fs::remove_dir(session_dir).map_err(|e| io_error("remove session directory", e))?;
         Ok(())
     } else {
-        Err(DsvaultError::IoError(format!(
+        Err(DsvaultError::IoError(redact_host_paths(&format!(
             "failed to wipe edit session directory {}: {}",
             session_dir.display(),
             errors.join("; ")
-        )))
+        ))))
     }
 }
 
@@ -1486,6 +1920,7 @@ pub fn begin_encrypted_edit_session(
     ensure_regular_file(src_dsvault)?;
     ensure_dir(temp_root)?;
     ensure_dir(ledger_dir)?;
+    let _ = recover_orphaned_temp_sessions_with(ledger_dir, is_process_pid_alive)?;
     let mut ledger = load_ledger(ledger_dir)?.unwrap_or_default();
     let header = inspect_header_authenticated(src_dsvault, passphrase)?;
     let plaintext_name = sanitize_session_file_name(&header.original_name);
@@ -2262,6 +2697,451 @@ mod tests {
         let info = open_file(&vault, &out, "pw").expect("reopen untouched vault");
         assert_eq!(info, sealed);
         assert_eq!(fs::read(&out).unwrap(), b"unchanged body");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_no_stage_leftovers(dir: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp") || name.ends_with(".bak"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected staged leftovers in {}: {leftovers:?}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn unique_stage_files_support_concurrent_seal_and_open() {
+        let root = temp_root("concurrent-stage");
+        let config = DsvaultCryptoConfig::fast_for_tests();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let payloads: Vec<Vec<u8>> = (0..4u8)
+            .map(|i| {
+                (0..5000usize)
+                    .map(|j| (usize::from(i) + j % 251) as u8)
+                    .collect()
+            })
+            .collect();
+        for (index, payload) in payloads.iter().enumerate() {
+            fs::write(root.join(format!("src-{index}.bin")), payload).unwrap();
+        }
+        let handles: Vec<_> = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, expected)| {
+                let root = root.clone();
+                let expected = expected.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let src = root.join(format!("src-{index}.bin"));
+                    let vault = root.join(format!("vault-{index}.dsvault"));
+                    let out = root.join(format!("out-{index}.bin"));
+                    barrier.wait();
+                    let sealed =
+                        seal_file(&src, &vault, "pw", config).expect("concurrent seal succeeds");
+                    assert_eq!(sealed.plaintext_len, expected.len() as u64);
+                    let opened = open_file(&vault, &out, "pw").expect("concurrent open succeeds");
+                    assert_eq!(opened.plaintext_len, expected.len() as u64);
+                    let decrypted = fs::read(&out).expect("read decrypted output");
+                    assert_eq!(decrypted, expected);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("concurrent worker join");
+        }
+        assert_no_stage_leftovers(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_failure_preserves_existing_dsvault_and_leaves_no_tmp() {
+        let root = temp_root("overwrite-failure");
+        let src = root.join("source.bin");
+        let vault = root.join("source.bin.dsvault");
+        let config = DsvaultCryptoConfig::fast_for_tests();
+        fs::write(&src, b"original payload").unwrap();
+        seal_file(&src, &vault, "pw", config).expect("initial seal succeeds");
+        let original_vault = fs::read(&vault).unwrap();
+
+        let invalid = DsvaultCryptoConfig {
+            chunk_size: 512,
+            ..config
+        };
+        let err = seal_file(&src, &vault, "pw", invalid).unwrap_err();
+        assert!(matches!(err, DsvaultError::InvalidConfig(_)));
+        assert_eq!(fs::read(&vault).unwrap(), original_vault);
+        assert_no_stage_leftovers(&root);
+
+        let existing_out = root.join("existing.out");
+        let existing_bytes = b"precious existing plaintext".to_vec();
+        fs::write(&existing_out, &existing_bytes).unwrap();
+
+        let tampered = root.join("tampered.dsvault");
+        let mut tampered_bytes = original_vault.clone();
+        let last_index = tampered_bytes.len() - 1;
+        tampered_bytes[last_index] ^= 1;
+        fs::write(&tampered, &tampered_bytes).unwrap();
+        let err = open_file(&tampered, &existing_out, "pw").unwrap_err();
+        assert!(matches!(err, DsvaultError::AuthenticationFailed));
+        assert_eq!(fs::read(&existing_out).unwrap(), existing_bytes);
+
+        let truncated = root.join("truncated.dsvault");
+        let truncated_bytes = &original_vault[..original_vault.len() - 2];
+        fs::write(&truncated, truncated_bytes).unwrap();
+        let err = open_file(&truncated, &existing_out, "pw").unwrap_err();
+        assert!(matches!(err, DsvaultError::InvalidFormat(_)));
+        assert_eq!(fs::read(&existing_out).unwrap(), existing_bytes);
+        assert_no_stage_leftovers(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dsvault_error_display_redacts_host_home_path() {
+        let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+        let home_text = home.to_string_lossy().into_owned();
+        if home_text.is_empty() {
+            return;
+        }
+        let root = temp_root("redaction");
+        let tag = std::process::id();
+
+        let link_path = home
+            .join(format!("dsvault-redaction-{tag}-link"))
+            .join("secret.dsvault");
+        let rendered = DsvaultError::SymlinkRefused(link_path).to_string();
+        assert!(
+            !rendered.contains(&home_text),
+            "SymlinkRefused display leaked home path: {rendered}"
+        );
+
+        let missing = home
+            .join(format!("dsvault-redaction-{tag}-missing"))
+            .join("missing.dsvault");
+        let dst = root.join("opened.out");
+        let err = open_file(&missing, &dst, "pw").unwrap_err();
+        assert!(matches!(err, DsvaultError::IoError(_)));
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains(&home_text),
+            "open_file display leaked home path: {rendered}"
+        );
+        if let DsvaultError::IoError(message) = &err {
+            assert!(
+                !message.contains(&home_text),
+                "IoError payload leaked home path: {message}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_orphaned_dsvault_stages_wipes_dead_open_tmp_and_keeps_live_pid() {
+        let root = temp_root("sweep-stages");
+        fs::create_dir_all(&root).unwrap();
+        let dead_open = root.join(".doc.txt.999999.0.open.tmp");
+        let dead_sealed = root.join(".doc.dsvault.999999.1.dsvault.tmp");
+        let dead_bak = root.join(".doc.dsvault.999999.2.bak");
+        let live_open = root.join(".doc.txt.4242.3.open.tmp");
+        let live_bak = root.join(".doc.dsvault.4242.4.bak");
+        let keep = root.join("keep.txt");
+        fs::write(&dead_open, b"dead plaintext secret").unwrap();
+        fs::write(&dead_sealed, b"dead sealed bytes").unwrap();
+        fs::write(&dead_bak, b"dead backup bytes").unwrap();
+        fs::write(&live_open, b"live plaintext").unwrap();
+        fs::write(&live_bak, b"live backup").unwrap();
+        fs::write(&keep, b"keep me").unwrap();
+
+        let cleaned = sweep_orphaned_dsvault_stages_with(&root, |pid| pid == 4242).unwrap();
+        assert_eq!(cleaned, 3);
+        assert!(!dead_open.exists());
+        assert!(!dead_sealed.exists());
+        assert!(!dead_bak.exists());
+        assert_eq!(fs::read(&live_open).unwrap(), b"live plaintext");
+        assert_eq!(fs::read(&live_bak).unwrap(), b"live backup");
+        assert_eq!(fs::read(&keep).unwrap(), b"keep me");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_or_rollback_backup_restores_original_on_post_check_failure() {
+        let root = temp_root("rollback-backup");
+        fs::create_dir_all(&root).unwrap();
+
+        // (a) post-check failure with a backup restores the original bytes.
+        let dst = root.join("a.dsvault");
+        let bak = root.join(".a.dsvault.4242.0.bak");
+        fs::write(&dst, b"new bytes").unwrap();
+        fs::write(&bak, b"original bytes").unwrap();
+        let err = finalize_or_rollback_backup(
+            &dst,
+            Some(bak.clone()),
+            Err(DsvaultError::IoError("post-check failed".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DsvaultError::IoError(_)));
+        assert_eq!(fs::read(&dst).unwrap(), b"original bytes");
+        assert!(!bak.exists());
+
+        // (b) post-check success keeps the new bytes and removes the backup.
+        let dst_ok = root.join("b.dsvault");
+        let bak_ok = root.join(".b.dsvault.4242.1.bak");
+        fs::write(&dst_ok, b"new bytes").unwrap();
+        fs::write(&bak_ok, b"previous bytes").unwrap();
+        finalize_or_rollback_backup(&dst_ok, Some(bak_ok.clone()), Ok(())).unwrap();
+        assert_eq!(fs::read(&dst_ok).unwrap(), b"new bytes");
+        assert!(!bak_ok.exists());
+
+        // (c) post-check failure without a backup removes the uncommitted destination.
+        let dst_none = root.join("c.dsvault");
+        fs::write(&dst_none, b"uncommitted").unwrap();
+        let err = finalize_or_rollback_backup(
+            &dst_none,
+            None,
+            Err(DsvaultError::IoError("post-check failed".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DsvaultError::IoError(_)));
+        assert!(!dst_none.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_process_pid_alive_reports_self_and_rejects_zero() {
+        assert!(is_process_pid_alive(std::process::id()));
+        assert!(!is_process_pid_alive(0));
+    }
+
+    #[test]
+    fn copy_file_to_new_restricted_backup_rejects_preplanted_hardlink_without_clobbering_victim() {
+        let root = temp_root("backup-hardlink");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src.bin");
+        let victim = root.join("victim.bin");
+        let bak = root.join("backup.bin");
+        let victim_bytes = b"victim original contents must survive";
+        fs::write(&src, b"fresh backup source bytes").unwrap();
+        fs::write(&victim, victim_bytes).unwrap();
+        fs::hard_link(&victim, &bak).unwrap();
+
+        let err = copy_file_to_new_restricted_backup(&src, &bak).unwrap_err();
+        assert!(matches!(err, DsvaultError::IoError(_)));
+        assert_eq!(fs::read(&victim).unwrap(), victim_bytes);
+        assert_eq!(fs::read(&bak).unwrap(), victim_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_orphaned_dsvault_stages_continues_past_unremovable_entry() {
+        let root = temp_root("sweep-unremovable");
+        fs::create_dir_all(&root).unwrap();
+        let earlier = root.join(".aaa.txt.999999.0.open.tmp");
+        let later = root.join(".zzz.txt.999999.1.open.tmp");
+        fs::write(&earlier, b"stuck plaintext").unwrap();
+        fs::write(&later, b"later plaintext").unwrap();
+        let mut perms = fs::metadata(&earlier).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&earlier, perms).unwrap();
+
+        let (cleaned, errors) = sweep_orphaned_dsvault_stages_detailed(&root, |_| false).unwrap();
+        assert_eq!(cleaned, 1);
+        assert_eq!(errors.len(), 1);
+        assert!(!later.exists());
+        assert!(earlier.exists());
+
+        let second = root.join(".yyy.txt.999999.2.open.tmp");
+        fs::write(&second, b"second plaintext").unwrap();
+        let err = sweep_orphaned_dsvault_stages_with(&root, |_| false).unwrap_err();
+        assert!(matches!(err, DsvaultError::IoError(_)));
+        assert!(!second.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&earlier, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                let mut perms = fs::metadata(&earlier).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&earlier, perms).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn begin_encrypted_edit_session_wipes_dead_pid_orphan_and_marks_recovered_wiped() {
+        let root = temp_root("begin-edit-recover");
+        let temp_dir = root.join("temp");
+        let ledger_dir = root.join("ledger");
+        let src = root.join("secret.txt");
+        let vault = root.join("secret.txt.dsvault");
+        fs::write(&src, b"top secret plaintext").unwrap();
+        let config = DsvaultCryptoConfig::fast_for_tests();
+        let _sealed = seal_file(&src, &vault, "pw", config).unwrap();
+
+        let dead_pid = [999_999u32, 999_998, 999_997, 999_996]
+            .into_iter()
+            .find(|&pid| !is_process_pid_alive(pid))
+            .expect("find non-running dead pid");
+        assert!(!is_process_pid_alive(dead_pid));
+
+        let orphan_dir = temp_dir.join(format!("ds_edit_{dead_pid}_0"));
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_plaintext = orphan_dir.join("secret.txt");
+        fs::write(&orphan_plaintext, b"orphan secret bytes").unwrap();
+
+        let mut ledger = SessionLedger::default();
+        ledger.sessions.push(TempSessionEntry {
+            session_id: format!("ds_edit_{dead_pid}_0"),
+            pid: dead_pid,
+            created_epoch_secs: 1_700_000_000,
+            vault_path: vault.clone(),
+            temp_plaintext_path: orphan_plaintext.clone(),
+            status: TempSessionStatus::Active,
+        });
+        persist_ledger(&ledger_dir, &ledger).unwrap();
+
+        let session = begin_encrypted_edit_session(&vault, &temp_dir, &ledger_dir, "pw", config)
+            .expect("begin edit session");
+
+        assert!(!orphan_plaintext.exists());
+        assert!(!orphan_dir.exists());
+
+        let stored = load_ledger(&ledger_dir).unwrap().unwrap();
+        let dead_entry = stored
+            .sessions
+            .iter()
+            .find(|entry| entry.session_id == format!("ds_edit_{dead_pid}_0"))
+            .expect("dead pid entry present");
+        assert_eq!(dead_entry.status, TempSessionStatus::RecoveredWiped);
+        let new_entry = stored
+            .sessions
+            .iter()
+            .find(|entry| entry.session_id == session.session_id)
+            .expect("new session entry present");
+        assert_eq!(new_entry.status, TempSessionStatus::Active);
+
+        assert_no_stage_leftovers(&ledger_dir);
+
+        finalize_encrypted_edit_session(session, false).expect("finalize session");
+        assert_no_stage_leftovers(&ledger_dir);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seal_and_open_tolerate_locked_non_plaintext_orphan_but_reject_locked_open_tmp() {
+        let root = temp_root("seal-open-orphan-classification");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("doc.txt");
+        let vault = root.join("doc.txt.dsvault");
+        let opened = root.join("opened.txt");
+        fs::write(&src, b"classified orphan test plaintext").unwrap();
+        let config = DsvaultCryptoConfig::fast_for_tests();
+
+        let dead_pid = [999_999u32, 999_998, 999_997, 999_996]
+            .into_iter()
+            .find(|&pid| !is_process_pid_alive(pid))
+            .expect("find non-running dead pid");
+        assert!(!is_process_pid_alive(dead_pid));
+
+        let orphan_tmp = root.join(format!(".doc.txt.{dead_pid}.8.dsvault.tmp"));
+        let orphan_bak = root.join(format!(".doc.txt.{dead_pid}.8.bak"));
+        fs::write(&orphan_tmp, b"sealed temp bytes").unwrap();
+        fs::write(&orphan_bak, b"backup bytes").unwrap();
+        for path in [&orphan_tmp, &orphan_bak] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+
+        #[cfg(windows)]
+        let (orphan_tmp_handle, orphan_bak_handle) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let tmp_h = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&orphan_tmp)
+                .expect("lock temp orphan with share_mode(0)");
+            let bak_h = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&orphan_bak)
+                .expect("lock bak orphan with share_mode(0)");
+            (tmp_h, bak_h)
+        };
+
+        let outcome = sweep_orphaned_dsvault_stages_classified(&root, is_process_pid_alive)
+            .expect("classified sweep should not error");
+        assert!(
+            outcome.plaintext_errors.is_empty(),
+            "non-plaintext orphan failures must not be classified as plaintext errors: {:?}",
+            outcome.plaintext_errors
+        );
+        #[cfg(windows)]
+        assert!(
+            !outcome.non_plaintext_warnings.is_empty(),
+            "locked non-plaintext orphans should produce warnings on Windows"
+        );
+        assert_eq!(outcome.cleaned + outcome.non_plaintext_warnings.len(), 2);
+
+        seal_file(&src, &vault, "pw", config).expect("seal should tolerate non-plaintext warnings");
+        open_file(&vault, &opened, "pw").expect("open should tolerate non-plaintext warnings");
+        assert_eq!(fs::read(&opened).unwrap(), fs::read(&src).unwrap());
+
+        let plaintext_orphan = root.join(format!(".doc.txt.{dead_pid}.9.open.tmp"));
+        fs::write(&plaintext_orphan, b"orphaned plaintext").unwrap();
+        let mut perms = fs::metadata(&plaintext_orphan).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&plaintext_orphan, perms).unwrap();
+
+        let seal_err = seal_file(&src, &vault, "pw", config)
+            .expect_err("seal must fail closed when a plaintext orphan cannot be wiped");
+        assert!(matches!(seal_err, DsvaultError::IoError(_)));
+        let open_err = open_file(&vault, &opened, "pw")
+            .expect_err("open must fail closed when a plaintext orphan cannot be wiped");
+        assert!(matches!(open_err, DsvaultError::IoError(_)));
+
+        #[cfg(windows)]
+        {
+            drop(orphan_tmp_handle);
+            drop(orphan_bak_handle);
+        }
+
+        for path in [&orphan_tmp, &orphan_bak, &plaintext_orphan] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if path.exists() {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(meta) = fs::metadata(path) {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(path, perms);
+                    }
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -18,7 +18,9 @@ use crate::proof_bundle::{
 use diff_core::ContentRevision;
 use diff_formats::archive::{scan_archive_members, ArchiveLimits, ScannedArchiveMember};
 use diff_formats::document::{
-    extract_docx_parts, extract_pdf_pages, DocumentExtractError, DocumentExtractLimits,
+    extract_doc_parts, extract_docx_parts, extract_pptx_parts, is_legacy_doc_package,
+    try_extract_pdf_pages_with_hybrid_ocr, DocumentCoverage, DocumentExtractError,
+    DocumentExtractLimits,
 };
 use diff_formats::xlsx::{read_workbook, Cell, CellValue, Workbook, XlsxLimits, XlsxSide};
 use quick_xml::events::{BytesStart, Event};
@@ -311,6 +313,7 @@ impl<'a> Scanner<'a> {
         location: String,
         masked_excerpt: String,
     ) {
+        let location = crate::agent_context_guard::redact_host_paths(&location);
         let rule_id = rule_id(&category).to_string();
         self.findings.push(OutboundLeakFinding {
             category,
@@ -347,19 +350,66 @@ impl<'a> Scanner<'a> {
         let lower = logical.to_ascii_lowercase();
         if lower.ends_with(".docx") {
             self.scan_docx(logical, bytes);
-        } else if lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
+            return;
+        }
+        if lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
             self.scan_xlsx(logical, bytes);
-        } else if lower.ends_with(".pdf") {
+            return;
+        }
+        if lower.ends_with(".pptx") || lower.ends_with(".pptm") {
+            self.scan_pptx(logical, bytes);
+            return;
+        }
+        if lower.ends_with(".pdf") {
             self.scan_pdf(logical, bytes);
-        } else if lower.ends_with(".zip")
+            return;
+        }
+        if lower.ends_with(".doc") || is_legacy_doc_package(bytes) {
+            self.scan_doc(logical, bytes);
+            return;
+        }
+        if lower.ends_with(".zip")
             || lower.ends_with(".tar")
             || lower.ends_with(".tar.gz")
             || lower.ends_with(".tgz")
         {
             self.scan_archive(logical, bytes, depth);
-        } else {
-            let text = String::from_utf8_lossy(bytes);
-            self.scan_text(logical, &text);
+            return;
+        }
+        if is_known_unsupported_binary_ext(&lower)
+            || looks_like_binary_magic(bytes)
+            || bytes.contains(&0)
+        {
+            self.scanned_items += 1;
+            self.coverage_incomplete = true;
+            self.emit(
+                LeakCategory::UnsupportedOrUnverifiedFormat,
+                LeakSeverity::High,
+                logical.to_string(),
+                "unsupported or unverified binary format".to_string(),
+            );
+            self.error(format!(
+                "unsupported or unverified format: {}",
+                redact_host_paths_in_note(logical)
+            ));
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => self.scan_text(logical, text),
+            Err(_) => {
+                self.scanned_items += 1;
+                self.coverage_incomplete = true;
+                self.emit(
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
+                    LeakSeverity::High,
+                    logical.to_string(),
+                    "unsupported or unverified non-UTF-8 binary format".to_string(),
+                );
+                self.error(format!(
+                    "unsupported or unverified binary format: {}",
+                    redact_host_paths_in_note(logical)
+                ));
+            }
         }
     }
     fn scan_archive(&mut self, logical: &str, bytes: &[u8], depth: usize) {
@@ -389,9 +439,21 @@ impl<'a> Scanner<'a> {
             self.collect_markers(&member.path);
             let path = member.path.as_str();
             let location = format!("{logical}!{path}");
-            if path == "word/comments.xml" {
+            if path.eq_ignore_ascii_case("word/comments.xml") {
                 comments_handled = true;
                 self.scan_docx_comments(&location, payload);
+            } else if path.eq_ignore_ascii_case("word/commentsExtended.xml")
+                || path.eq_ignore_ascii_case("word/commentsExtensible.xml")
+                || path.eq_ignore_ascii_case("word/commentsIds.xml")
+                || path.eq_ignore_ascii_case("word/people.xml")
+            {
+                self.emit(
+                    LeakCategory::DocxUncleanedComment,
+                    LeakSeverity::High,
+                    location.clone(),
+                    "uncleaned extended docx comment part".to_string(),
+                );
+                self.scan_xml_strings(&location, payload);
             } else if path == "word/document.xml" {
                 self.scan_docx_document(&location, payload);
             } else if (path.starts_with("docProps/") && path.ends_with(".xml"))
@@ -404,7 +466,8 @@ impl<'a> Scanner<'a> {
         match extract_docx_parts(bytes, &DocumentExtractLimits::default()) {
             Ok(extraction) => {
                 for part in extraction.parts {
-                    if comments_handled && part.part_name == "word/comments.xml" {
+                    if comments_handled && part.part_name.eq_ignore_ascii_case("word/comments.xml")
+                    {
                         continue;
                     }
                     self.collect_markers(&part.part_name);
@@ -494,6 +557,7 @@ impl<'a> Scanner<'a> {
         let members = self.container_members(logical, bytes);
         let mut workbook_xml: Option<&[u8]> = None;
         let mut rels_xml: Option<&[u8]> = None;
+        let mut has_macro_part = false;
         for member in &members {
             let Some(payload) = member.bytes.as_deref() else {
                 self.coverage_incomplete = true;
@@ -508,9 +572,10 @@ impl<'a> Scanner<'a> {
             } else if path == "xl/_rels/workbook.xml.rels" {
                 rels_xml = Some(payload);
             } else if is_xlsx_macro_part(path) {
+                has_macro_part = true;
                 self.coverage_incomplete = true;
                 self.emit(
-                    LeakCategory::UncoveredArchiveBudget,
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
                     LeakSeverity::High,
                     location,
                     format!(
@@ -527,11 +592,24 @@ impl<'a> Scanner<'a> {
                     "external workbook reference part present".to_string(),
                 );
                 self.scan_xml_strings(&location, payload);
-            } else if (path.starts_with("xl/comments")
-                || path.starts_with("xl/threadedComments/")
-                || path.starts_with("docProps/"))
+            } else if (lower.starts_with("xl/comments")
+                || lower.starts_with("xl/threadedcomments/"))
                 && lower.ends_with(".xml")
             {
+                let excerpt = extract_xml_text_nodes(payload)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| mask_secret_excerpt(&s))
+                    .unwrap_or_else(|| "uncleaned xlsx comment part".to_string());
+                self.emit(
+                    LeakCategory::XlsxUncleanedComment,
+                    LeakSeverity::High,
+                    location.clone(),
+                    excerpt,
+                );
+                self.scan_xml_strings(&location, payload);
+            } else if lower.starts_with("docprops/") && lower.ends_with(".xml") {
                 self.scan_xml_strings(&location, payload);
             } else if (path.starts_with("xl/pivotCache/")
                 || path.starts_with("xl/charts/")
@@ -542,6 +620,15 @@ impl<'a> Scanner<'a> {
             {
                 self.scan_xml_text_nodes(&location, payload);
             }
+        }
+        if logical.to_ascii_lowercase().ends_with(".xlsm") && !has_macro_part {
+            self.coverage_incomplete = true;
+            self.emit(
+                LeakCategory::UnsupportedOrUnverifiedFormat,
+                LeakSeverity::High,
+                logical.to_string(),
+                "macro-enabled .xlsm workbook is unverified".to_string(),
+            );
         }
         if let Some(xml) = workbook_xml {
             self.scan_xlsx_sheets(logical, xml);
@@ -718,18 +805,234 @@ impl<'a> Scanner<'a> {
     }
     fn scan_pdf(&mut self, logical: &str, bytes: &[u8]) {
         self.scanned_items += 1;
-        let pages = extract_pdf_pages(bytes, &DocumentExtractLimits::default());
-        if pages.is_empty() {
-            self.error("pdf extraction produced no pages".to_string());
-            return;
+        let ocr_cfg = self.opts.to_ocr_config();
+        match try_extract_pdf_pages_with_hybrid_ocr(
+            bytes,
+            &DocumentExtractLimits::default(),
+            &ocr_cfg,
+        ) {
+            Err(error) => {
+                let safe = redact_host_paths_in_note(&error.to_string());
+                self.coverage_incomplete = true;
+                self.emit(
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
+                    LeakSeverity::High,
+                    logical.to_string(),
+                    format!("pdf extraction failed: {safe}"),
+                );
+                self.error(format!("pdf extraction failed: {safe}"));
+            }
+            Ok(pages) => {
+                if pages.is_empty() {
+                    self.coverage_incomplete = true;
+                    self.emit(
+                        LeakCategory::UnsupportedOrUnverifiedFormat,
+                        LeakSeverity::High,
+                        logical.to_string(),
+                        "pdf extraction produced no pages".to_string(),
+                    );
+                    self.error(format!(
+                        "{}: pdf extraction produced no pages",
+                        redact_host_paths_in_note(logical)
+                    ));
+                    return;
+                }
+                for page in pages {
+                    let location = format!("{logical}!{}", page.scope);
+                    if !page.text.trim().is_empty() {
+                        self.scan_text(&location, &page.text);
+                    }
+                    if page.undecodable {
+                        self.scanned_items += 1;
+                        self.coverage_incomplete = true;
+                        let msg = match page
+                            .diagnostic
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(d) => format!(
+                                "pdf page undecodable: {} ({})",
+                                page.scope,
+                                redact_host_paths_in_note(d)
+                            ),
+                            None => format!("pdf page undecodable: {}", page.scope),
+                        };
+                        self.emit(
+                            LeakCategory::UnsupportedOrUnverifiedFormat,
+                            LeakSeverity::High,
+                            location,
+                            msg.clone(),
+                        );
+                        self.error(msg);
+                    }
+                }
+            }
         }
-        for page in pages {
-            if page.undecodable {
-                self.error(format!("pdf page undecodable: {}", page.scope));
-                self.scanned_items += 1;
-            } else {
-                let location = format!("{logical}!{}", page.scope);
-                self.scan_text(&location, &page.text);
+    }
+    fn scan_doc(&mut self, logical: &str, bytes: &[u8]) {
+        self.scanned_items += 1;
+        match extract_doc_parts(bytes, &DocumentExtractLimits::default()) {
+            Ok(extraction) => {
+                if extraction.truncated
+                    || !matches!(extraction.coverage, DocumentCoverage::Complete)
+                {
+                    self.coverage_incomplete = true;
+                    self.emit(
+                        LeakCategory::UnsupportedOrUnverifiedFormat,
+                        LeakSeverity::High,
+                        logical.to_string(),
+                        "legacy .doc extraction coverage incomplete".to_string(),
+                    );
+                    self.error("legacy .doc extraction coverage incomplete".to_string());
+                }
+                for part in extraction.parts {
+                    self.collect_markers(&part.part_name);
+                    let location = format!("{logical}!{}", part.part_name);
+                    self.scan_text(&location, &part.visible_text);
+                }
+            }
+            Err(error) => {
+                let safe = redact_host_paths_in_note(&error.to_string());
+                self.coverage_incomplete = true;
+                self.emit(
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
+                    LeakSeverity::High,
+                    logical.to_string(),
+                    format!("legacy .doc unreadable: {safe}"),
+                );
+                self.error(format!("legacy .doc extraction failed: {safe}"));
+            }
+        }
+    }
+    fn scan_pptx(&mut self, logical: &str, bytes: &[u8]) {
+        let members = self.container_members(logical, bytes);
+        let mut has_macro_part = false;
+        for member in &members {
+            let Some(payload) = member.bytes.as_deref() else {
+                self.coverage_incomplete = true;
+                continue;
+            };
+            self.collect_markers(&member.path);
+            let path = member.path.as_str();
+            let lower = path.to_ascii_lowercase();
+            let location = format!("{logical}!{path}");
+            if is_pptx_macro_part(path) {
+                has_macro_part = true;
+                self.coverage_incomplete = true;
+                self.emit(
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
+                    LeakSeverity::High,
+                    location,
+                    format!(
+                        "macro project part present ({path}); executable VBA/macro code is unverified"
+                    ),
+                );
+            } else if (lower.starts_with("docprops/") && lower.ends_with(".xml"))
+                || ((lower.starts_with("_rels/") || lower.contains("/_rels/"))
+                    && lower.ends_with(".rels"))
+                || lower == "ppt/commentauthors.xml"
+                || lower == "ppt/authors.xml"
+            {
+                self.scan_xml_strings(&location, payload);
+            }
+        }
+        if logical.to_ascii_lowercase().ends_with(".pptm") && !has_macro_part {
+            self.coverage_incomplete = true;
+            self.emit(
+                LeakCategory::UnsupportedOrUnverifiedFormat,
+                LeakSeverity::High,
+                logical.to_string(),
+                "macro-enabled .pptm presentation is unverified".to_string(),
+            );
+        }
+        match extract_pptx_parts(bytes, &DocumentExtractLimits::default()) {
+            Ok(extraction) => {
+                if extraction.truncated
+                    || !matches!(extraction.coverage, DocumentCoverage::Complete)
+                {
+                    self.coverage_incomplete = true;
+                    self.error("pptx extraction coverage incomplete".to_string());
+                }
+                let mut handled_parts: HashSet<String> = HashSet::new();
+                for part in extraction.parts {
+                    self.collect_markers(&part.part_name);
+                    handled_parts.insert(part.part_name.to_ascii_lowercase());
+                    let location = format!("{logical}!{}", part.part_name);
+                    if is_pptx_notes_part(&part.part_name) {
+                        if !part.visible_text.trim().is_empty() {
+                            self.emit(
+                                LeakCategory::PptxSpeakerNotes,
+                                LeakSeverity::High,
+                                location.clone(),
+                                mask_secret_excerpt(part.visible_text.trim()),
+                            );
+                            self.scan_text(&location, &part.visible_text);
+                        }
+                    } else if is_pptx_comment_xml_part(&part.part_name) {
+                        let trimmed = part.visible_text.trim();
+                        let excerpt = if trimmed.is_empty() {
+                            "uncleaned pptx comment part".to_string()
+                        } else {
+                            mask_secret_excerpt(trimmed)
+                        };
+                        self.emit(
+                            LeakCategory::PptxUncleanedComment,
+                            LeakSeverity::High,
+                            location.clone(),
+                            excerpt,
+                        );
+                        self.scan_text(&location, &part.visible_text);
+                    } else {
+                        self.scan_text(&location, &part.visible_text);
+                    }
+                }
+                for member in &members {
+                    if handled_parts.contains(&member.path.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let is_comment = is_pptx_comment_xml_part(&member.path);
+                    let is_notes = is_pptx_notes_part(&member.path);
+                    if !is_comment && !is_notes {
+                        continue;
+                    }
+                    if let Some(payload) = member.bytes.as_deref() {
+                        let location = format!("{logical}!{}", member.path);
+                        if is_comment {
+                            self.emit(
+                                LeakCategory::PptxUncleanedComment,
+                                LeakSeverity::High,
+                                location.clone(),
+                                "uncleaned pptx comment part".to_string(),
+                            );
+                        } else {
+                            let excerpt = extract_xml_text_nodes(payload)
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| mask_secret_excerpt(&s))
+                                .unwrap_or_else(|| "uncleaned pptx speaker notes part".to_string());
+                            self.emit(
+                                LeakCategory::PptxSpeakerNotes,
+                                LeakSeverity::High,
+                                location.clone(),
+                                excerpt,
+                            );
+                        }
+                        self.scan_xml_strings(&location, payload);
+                    }
+                }
+            }
+            Err(error) => {
+                let safe = redact_host_paths_in_note(&error.to_string());
+                self.coverage_incomplete = true;
+                self.emit(
+                    LeakCategory::UnsupportedOrUnverifiedFormat,
+                    LeakSeverity::High,
+                    logical.to_string(),
+                    format!("pptx extraction failed: {safe}"),
+                );
+                self.error(format!("pptx extraction failed: {safe}"));
             }
         }
     }
@@ -820,6 +1123,10 @@ fn rule_id(category: &LeakCategory) -> &'static str {
     match category {
         LeakCategory::DocxUncleanedComment => "leak.docx.uncleaned_comment",
         LeakCategory::DocxTrackedRevision => "leak.docx.tracked_revision",
+        LeakCategory::XlsxUncleanedComment => "leak.xlsx.uncleaned_comment",
+        LeakCategory::PptxSpeakerNotes => "leak.pptx.speaker_notes",
+        LeakCategory::PptxUncleanedComment => "leak.pptx.uncleaned_comment",
+        LeakCategory::UnsupportedOrUnverifiedFormat => "leak.format.unsupported_or_unverified",
         LeakCategory::XlsxHiddenSheet => "leak.xlsx.hidden_sheet",
         LeakCategory::XlsxExternalWorkbookRef => "leak.xlsx.external_workbook_ref",
         LeakCategory::XlsxFormulaOverwritten => "leak.xlsx.formula_overwritten",
@@ -1005,27 +1312,77 @@ fn normalized_sheet_name(name: &str) -> String {
 // Sanitized clean-package OOXML exporter
 // ---------------------------------------------------------------------------
 
+/// Returns `true` for serde default fields that default to enabled.
+fn default_true() -> bool {
+    true
+}
+
+/// Disposition of the original source file when handling outbound risk items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OriginalDisposition {
+    /// Keep the original source file untouched on disk. Retaining the original
+    /// NEVER implies allowing hidden content into outbound exports.
+    #[default]
+    RetainOriginal,
+    /// Allow modifying the original source file through a dedicated writeback flow.
+    ModifyOriginal,
+}
+
+/// Outbound policy governing hidden content (comments, revisions, hidden sheets, speaker notes).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HiddenContentOutboundPolicy {
+    /// Strip all hidden content unconditionally (default, Dead Law 5).
+    #[default]
+    StripAll,
+    /// Allow retaining specific hidden-content categories ONLY when high-risk
+    /// confirmation is explicitly set to `true` with a non-empty reason.
+    AllowWithExplicitConfirmation {
+        /// Must be `true` to activate the high-risk override.
+        confirmed_high_risk: bool,
+        /// Non-empty human-readable justification for retaining hidden content.
+        reason: String,
+        /// Specific leak categories exempted from stripping.
+        allowed_categories: Vec<LeakCategory>,
+    },
+}
+
 /// Options controlling clean-package OOXML sanitization for `.docx`, `.xlsx`,
-/// and `.xlsm` containers.
+/// `.xlsm`, and `.pptx`/`.pptm` containers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OoxmlSanitizeOptions {
     /// Remove Word comments (comment parts, relationships, content-type
     /// overrides and inline comment markers) and Excel comments/threaded
     /// comments.
+    #[serde(default = "default_true")]
     pub strip_comments: bool,
     /// Accept tracked revisions in WordprocessingML story parts: drop deleted
     /// and moved-from content and unwrap inserted/moved-to content.
+    #[serde(default = "default_true")]
     pub accept_tracked_revisions: bool,
     /// Remove hidden and very-hidden worksheets from Excel workbooks.
+    #[serde(default = "default_true")]
     pub strip_hidden_sheets: bool,
     /// Remove Excel external workbook links and external relationships.
+    #[serde(default = "default_true")]
     pub strip_external_links: bool,
     /// Remove core, extended and custom document property parts.
+    #[serde(default = "default_true")]
     pub strip_document_properties: bool,
+    /// Remove PowerPoint speaker notes parts and relationships.
+    #[serde(default = "default_true")]
+    pub strip_speaker_notes: bool,
     /// Deflate rebuilt ZIP members; when `false`, members are stored.
+    #[serde(default = "default_true")]
     pub deflate_output: bool,
     /// Bounds enforced while reading the source archive and its members.
+    #[serde(default)]
     pub archive_limits: ArchiveLimits,
+    /// Disposition of the original source file.
+    #[serde(default)]
+    pub original_disposition: OriginalDisposition,
+    /// Policy governing hidden-content retention outbound.
+    #[serde(default)]
+    pub hidden_content_policy: HiddenContentOutboundPolicy,
 }
 
 impl Default for OoxmlSanitizeOptions {
@@ -1036,8 +1393,11 @@ impl Default for OoxmlSanitizeOptions {
             strip_hidden_sheets: true,
             strip_external_links: true,
             strip_document_properties: true,
+            strip_speaker_notes: true,
             deflate_output: true,
             archive_limits: ArchiveLimits::default(),
+            original_disposition: OriginalDisposition::default(),
+            hidden_content_policy: HiddenContentOutboundPolicy::default(),
         }
     }
 }
@@ -1046,7 +1406,7 @@ impl Default for OoxmlSanitizeOptions {
 /// the outbound leak-gate verification result for the rebuilt bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedOoxmlReceipt {
-    /// Detected source container format: `"docx"`, `"xlsx"`, or `"xlsm"`.
+    /// Detected source container format: `"docx"`, `"xlsx"`, `"xlsm"`, `"pptx"`, or `"pptm"`.
     pub source_format: String,
     /// Content digest of the original input bytes.
     pub source_digest: String,
@@ -1082,6 +1442,12 @@ pub struct SanitizedOoxmlReceipt {
     pub warnings: Vec<String>,
     /// Document property parts removed from the package.
     pub stripped_metadata_parts: Vec<String>,
+    /// Number of PowerPoint speaker notes parts/relationships stripped.
+    #[serde(default)]
+    pub stripped_speaker_notes: usize,
+    /// Whether an explicit high-risk hidden-content override was active for this sanitization.
+    #[serde(default)]
+    pub hidden_content_override_active: bool,
     /// Outbound leak-gate report produced by scanning the sanitized bytes.
     pub verification_report: OutboundGateReport,
     /// True only when verification passed with complete coverage, zero scan errors, zero macros, and zero unreferenced shared strings.
@@ -1102,6 +1468,7 @@ impl SanitizedOoxmlReceipt {
             && self.unreferenced_shared_strings == 0
             && self.uncached_baked_cells.is_empty()
             && self.error_baked_cells.is_empty()
+            && !self.hidden_content_override_active
     }
 
     /// Returns `Ok(())` only when [`Self::is_clean_export`] is `true`;
@@ -1119,6 +1486,146 @@ impl SanitizedOoxmlReceipt {
             Err(self.warnings.join("; "))
         } else {
             Err("outbound verification did not pass cleanly".to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveSanitizePolicy {
+    strip_docx_comments: bool,
+    accept_docx_revisions: bool,
+    strip_xlsx_hidden_sheets: bool,
+    strip_xlsx_comments: bool,
+    strip_xlsx_external_links: bool,
+    strip_pptx_speaker_notes: bool,
+    strip_pptx_comments: bool,
+    strip_document_properties: bool,
+    override_active: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SanitizeFilterFlags {
+    strip_comments: bool,
+    strip_speaker_notes: bool,
+    strip_hidden_sheets: bool,
+    strip_external_links: bool,
+    strip_document_properties: bool,
+}
+
+fn resolve_effective_sanitize_policy(
+    opts: &OoxmlSanitizeOptions,
+) -> Result<EffectiveSanitizePolicy, String> {
+    match &opts.hidden_content_policy {
+        HiddenContentOutboundPolicy::StripAll => {
+            if !opts.strip_comments
+                || !opts.accept_tracked_revisions
+                || !opts.strip_hidden_sheets
+                || !opts.strip_external_links
+                || !opts.strip_speaker_notes
+                || !opts.strip_document_properties
+            {
+                return Err(
+                    "cannot disable hidden-content stripping under StripAll policy without explicit high-risk confirmation"
+                        .to_string(),
+                );
+            }
+            Ok(EffectiveSanitizePolicy {
+                strip_docx_comments: true,
+                accept_docx_revisions: true,
+                strip_xlsx_hidden_sheets: true,
+                strip_xlsx_comments: true,
+                strip_xlsx_external_links: true,
+                strip_pptx_speaker_notes: true,
+                strip_pptx_comments: true,
+                strip_document_properties: opts.strip_document_properties,
+                override_active: false,
+            })
+        }
+        HiddenContentOutboundPolicy::AllowWithExplicitConfirmation {
+            confirmed_high_risk,
+            reason,
+            allowed_categories,
+        } => {
+            if !*confirmed_high_risk || reason.trim().is_empty() {
+                return Err(
+                    "explicit high-risk confirmation with non-empty reason is required to retain hidden content outbound"
+                        .to_string(),
+                );
+            }
+            if !opts.strip_comments
+                && !allowed_categories.iter().any(|cat| {
+                    matches!(
+                        cat,
+                        LeakCategory::DocxUncleanedComment
+                            | LeakCategory::XlsxUncleanedComment
+                            | LeakCategory::PptxUncleanedComment
+                    )
+                })
+            {
+                return Err(
+                    "allowed_categories must include a comment category when strip_comments is disabled"
+                        .to_string(),
+                );
+            }
+            if !opts.accept_tracked_revisions
+                && !allowed_categories.contains(&LeakCategory::DocxTrackedRevision)
+            {
+                return Err(
+                    "allowed_categories must include DocxTrackedRevision when accept_tracked_revisions is disabled"
+                        .to_string(),
+                );
+            }
+            if !opts.strip_hidden_sheets
+                && !allowed_categories.contains(&LeakCategory::XlsxHiddenSheet)
+            {
+                return Err(
+                    "allowed_categories must include XlsxHiddenSheet when strip_hidden_sheets is disabled"
+                        .to_string(),
+                );
+            }
+            if !opts.strip_external_links
+                && !allowed_categories.contains(&LeakCategory::XlsxExternalWorkbookRef)
+            {
+                return Err(
+                    "allowed_categories must include XlsxExternalWorkbookRef when strip_external_links is disabled"
+                        .to_string(),
+                );
+            }
+            if !opts.strip_speaker_notes
+                && !allowed_categories.contains(&LeakCategory::PptxSpeakerNotes)
+            {
+                return Err(
+                    "allowed_categories must include PptxSpeakerNotes when strip_speaker_notes is disabled"
+                        .to_string(),
+                );
+            }
+            if let Some(disallowed) = allowed_categories
+                .iter()
+                .find(|cat| !cat.is_hidden_content_category())
+            {
+                return Err(format!(
+                    "high-risk hidden-content override cannot exempt credentials, PII, paths, or unverified formats: {}",
+                    disallowed.name()
+                ));
+            }
+            Ok(EffectiveSanitizePolicy {
+                strip_docx_comments: opts.strip_comments
+                    && !allowed_categories.contains(&LeakCategory::DocxUncleanedComment),
+                accept_docx_revisions: opts.accept_tracked_revisions
+                    && !allowed_categories.contains(&LeakCategory::DocxTrackedRevision),
+                strip_xlsx_hidden_sheets: opts.strip_hidden_sheets
+                    && !allowed_categories.contains(&LeakCategory::XlsxHiddenSheet),
+                strip_xlsx_comments: opts.strip_comments
+                    && !allowed_categories.contains(&LeakCategory::XlsxUncleanedComment),
+                strip_xlsx_external_links: opts.strip_external_links
+                    && !allowed_categories.contains(&LeakCategory::XlsxExternalWorkbookRef),
+                strip_pptx_speaker_notes: opts.strip_speaker_notes
+                    && !allowed_categories.contains(&LeakCategory::PptxSpeakerNotes),
+                strip_pptx_comments: opts.strip_comments
+                    && !allowed_categories.contains(&LeakCategory::PptxUncleanedComment),
+                strip_document_properties: opts.strip_document_properties,
+                override_active: true,
+            })
         }
     }
 }
@@ -1141,16 +1648,19 @@ pub fn sanitize_ooxml_bytes(
     bytes: &[u8],
     opts: &OoxmlSanitizeOptions,
 ) -> Result<(Vec<u8>, SanitizedOoxmlReceipt), String> {
+    let effective = resolve_effective_sanitize_policy(opts)?;
     let mut members = read_ooxml_members(bytes, &opts.archive_limits)?;
     let format = detect_ooxml_format(logical_name, &members)?;
-    let macro_parts = if matches!(format, OoxmlFormat::Xlsx) {
-        detect_xlsx_macro_parts(&members)
-    } else {
-        Vec::new()
+    let macro_parts = match format {
+        OoxmlFormat::Xlsx => detect_xlsx_macro_parts(&members),
+        OoxmlFormat::Pptx => detect_pptx_macro_parts(&members),
+        OoxmlFormat::Docx => Vec::new(),
     };
     let contains_macros = !macro_parts.is_empty();
     let is_xlsm = matches!(format, OoxmlFormat::Xlsx)
         && (logical_name.to_ascii_lowercase().ends_with(".xlsm") || contains_macros);
+    let is_pptm = matches!(format, OoxmlFormat::Pptx)
+        && (logical_name.to_ascii_lowercase().ends_with(".pptm") || contains_macros);
 
     let mut to_remove: BTreeSet<String> = BTreeSet::new();
     let mut stripped_metadata_parts: Vec<String> = Vec::new();
@@ -1163,10 +1673,11 @@ pub fn sanitize_ooxml_bytes(
     let mut uncached_baked_cells: Vec<String> = Vec::new();
     let mut error_baked_cells: Vec<String> = Vec::new();
     let mut stripped_comment_elements: usize = 0;
+    let mut stripped_speaker_notes: usize = 0;
     let mut stripped_tracked_revisions: usize = 0;
     let mut warnings: Vec<String> = Vec::new();
 
-    if opts.strip_document_properties {
+    if effective.strip_document_properties {
         for part in [
             "docProps/core.xml",
             "docProps/app.xml",
@@ -1181,7 +1692,7 @@ pub fn sanitize_ooxml_bytes(
 
     match format {
         OoxmlFormat::Docx => {
-            if opts.strip_comments {
+            if effective.strip_docx_comments {
                 let comment_parts: Vec<String> = members
                     .keys()
                     .filter(|path| is_docx_comment_part(path))
@@ -1194,13 +1705,13 @@ pub fn sanitize_ooxml_bytes(
             if let Some(raw) = members
                 .get("word/settings.xml")
                 .cloned()
-                .filter(|_| opts.accept_tracked_revisions)
+                .filter(|_| effective.accept_docx_revisions)
             {
                 let (rewritten, count) = strip_settings_track_revisions(&raw)?;
                 stripped_tracked_revisions += count;
                 members.insert("word/settings.xml".to_string(), rewritten);
             }
-            if opts.strip_comments || opts.accept_tracked_revisions {
+            if effective.strip_docx_comments || effective.accept_docx_revisions {
                 let story_parts: Vec<String> = members
                     .keys()
                     .filter(|path| is_docx_story_part(path))
@@ -1210,12 +1721,12 @@ pub fn sanitize_ooxml_bytes(
                     let Some(mut current) = members.get(&part).cloned() else {
                         continue;
                     };
-                    if opts.strip_comments {
+                    if effective.strip_docx_comments {
                         let (rewritten, count) = strip_docx_comment_markers(&current)?;
                         stripped_comment_elements += count;
                         current = rewritten;
                     }
-                    if opts.accept_tracked_revisions {
+                    if effective.accept_docx_revisions {
                         let (rewritten, count) = accept_docx_tracked_revisions(&current)?;
                         stripped_tracked_revisions += count;
                         current = rewritten;
@@ -1225,7 +1736,7 @@ pub fn sanitize_ooxml_bytes(
             }
         }
         OoxmlFormat::Xlsx => {
-            if opts.strip_comments {
+            if effective.strip_xlsx_comments {
                 let parts: Vec<String> = members
                     .keys()
                     .filter(|path| is_xlsx_comment_part(path) || is_xlsx_comment_rels_part(path))
@@ -1235,7 +1746,7 @@ pub fn sanitize_ooxml_bytes(
                     mark_removed(&mut to_remove, &members, &part);
                 }
             }
-            if opts.strip_external_links {
+            if effective.strip_xlsx_external_links {
                 let parts: Vec<String> = members
                     .keys()
                     .filter(|path| path.starts_with("xl/externalLinks/"))
@@ -1270,7 +1781,7 @@ pub fn sanitize_ooxml_bytes(
                             }
                         }
                     }
-                    if opts.strip_hidden_sheets && sheet.hidden {
+                    if effective.strip_xlsx_hidden_sheets && sheet.hidden {
                         hidden_sheet_indices.insert(old_idx);
                         hidden_sheet_names_lower.insert(sheet.name.to_lowercase());
                     } else {
@@ -1278,7 +1789,7 @@ pub fn sanitize_ooxml_bytes(
                         next_visible_idx += 1;
                     }
                 }
-                if opts.strip_hidden_sheets && !hidden_sheet_indices.is_empty() {
+                if effective.strip_xlsx_hidden_sheets && !hidden_sheet_indices.is_empty() {
                     if next_visible_idx == 0 {
                         return Err("cannot sanitize xlsx: all worksheets are hidden".to_string());
                     }
@@ -1314,11 +1825,11 @@ pub fn sanitize_ooxml_bytes(
                         mark_removed(&mut to_remove, &members, &resolved);
                     }
                 }
-            } else if opts.strip_hidden_sheets {
+            } else if effective.strip_xlsx_hidden_sheets {
                 return Err("cannot sanitize xlsx: missing xl/workbook.xml".to_string());
             }
 
-            if !stripped_hidden_sheets.is_empty() || opts.strip_external_links {
+            if !stripped_hidden_sheets.is_empty() || effective.strip_xlsx_external_links {
                 let (removed_external_rids, non_external_rids) =
                     if let Some(rels_raw) = members.get("xl/_rels/workbook.xml.rels") {
                         classify_workbook_rids(rels_raw, &to_remove)?
@@ -1329,7 +1840,7 @@ pub fn sanitize_ooxml_bytes(
                     sheet_name_to_idx,
                     hidden_sheet_indices: hidden_sheet_indices.clone(),
                     hidden_sheet_names_lower,
-                    strip_external_links: opts.strip_external_links,
+                    strip_external_links: effective.strip_xlsx_external_links,
                     all_local_names: HashSet::new(),
                     dropped_local_names: HashSet::new(),
                     dropped_global_names: HashSet::new(),
@@ -1379,15 +1890,16 @@ pub fn sanitize_ooxml_bytes(
                             break;
                         }
                     }
-                    let (surviving_ext_refs, dropped_ext_refs) = if opts.strip_external_links {
-                        count_workbook_external_refs(
-                            &workbook_raw,
-                            &removed_external_rids,
-                            &non_external_rids,
-                        )?
-                    } else {
-                        (0, 0)
-                    };
+                    let (surviving_ext_refs, dropped_ext_refs) =
+                        if effective.strip_xlsx_external_links {
+                            count_workbook_external_refs(
+                                &workbook_raw,
+                                &removed_external_rids,
+                                &non_external_rids,
+                            )?
+                        } else {
+                            (0, 0)
+                        };
                     let needs_local_reindex = !stripped_hidden_sheets.is_empty()
                         && defined_entries.iter().enumerate().any(|(idx, entry)| {
                             !drop_defined.contains(&idx)
@@ -1401,7 +1913,7 @@ pub fn sanitize_ooxml_bytes(
                         || !drop_defined.is_empty()
                         || needs_local_reindex
                         || dropped_ext_refs > 0
-                        || (opts.strip_external_links
+                        || (effective.strip_xlsx_external_links
                             && workbook_has_external_references_wrapper(&workbook_raw)?)
                     {
                         let (rewritten, reindexed, stripped_refs) = rewrite_workbook_xml(
@@ -1411,7 +1923,7 @@ pub fn sanitize_ooxml_bytes(
                             &local_sheet_remap,
                             &removed_external_rids,
                             &non_external_rids,
-                            opts.strip_external_links,
+                            effective.strip_xlsx_external_links,
                             surviving_ext_refs > 0,
                         )?;
                         reindexed_defined_names = reindexed;
@@ -1461,7 +1973,7 @@ pub fn sanitize_ooxml_bytes(
                 }
             }
 
-            if opts.strip_hidden_sheets
+            if effective.strip_xlsx_hidden_sheets
                 && members
                     .keys()
                     .any(|path| path.eq_ignore_ascii_case("xl/sharedStrings.xml"))
@@ -1470,7 +1982,83 @@ pub fn sanitize_ooxml_bytes(
                 stripped_shared_strings = rebuild.removed_entries;
             }
         }
+        OoxmlFormat::Pptx => {
+            if effective.strip_pptx_speaker_notes {
+                let parts: Vec<String> = members
+                    .keys()
+                    .filter(|path| is_pptx_notes_part(path) || is_pptx_notes_rels_part(path))
+                    .cloned()
+                    .collect();
+                for part in parts {
+                    if is_pptx_notes_part(&part) {
+                        stripped_speaker_notes += 1;
+                    }
+                    mark_removed(&mut to_remove, &members, &part);
+                }
+                let presentation_parts: Vec<String> = members
+                    .keys()
+                    .filter(|path| {
+                        path.eq_ignore_ascii_case("ppt/presentation.xml")
+                            && !to_remove.contains(path.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                for part in presentation_parts {
+                    if let Some(raw) = members.get(&part).cloned() {
+                        let (rewritten, count) = strip_pptx_notes_master_id_lst(&raw)?;
+                        if count > 0 {
+                            members.insert(part, rewritten);
+                        }
+                    }
+                }
+            }
+            if effective.strip_pptx_comments {
+                let parts: Vec<String> = members
+                    .keys()
+                    .filter(|path| is_pptx_comment_part(path) || is_pptx_comment_rels_part(path))
+                    .cloned()
+                    .collect();
+                for part in parts {
+                    if is_pptx_comment_part(&part) {
+                        stripped_comment_elements += 1;
+                    }
+                    mark_removed(&mut to_remove, &members, &part);
+                }
+                let xml_parts: Vec<String> = members
+                    .keys()
+                    .filter(|path| {
+                        !to_remove.contains(path.as_str()) && {
+                            let l = path.to_ascii_lowercase();
+                            l == "ppt/presentation.xml"
+                                || (l.starts_with("ppt/slides/slide") && l.ends_with(".xml"))
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                for part in xml_parts {
+                    if let Some(raw) = members.get(&part).cloned() {
+                        let (rewritten, count) = strip_pptx_comment_extensions(&raw)?;
+                        if count > 0 {
+                            stripped_comment_elements += count;
+                            members.insert(part, rewritten);
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    let filter_flags = SanitizeFilterFlags {
+        strip_comments: match format {
+            OoxmlFormat::Docx => effective.strip_docx_comments,
+            OoxmlFormat::Xlsx => effective.strip_xlsx_comments,
+            OoxmlFormat::Pptx => effective.strip_pptx_comments,
+        },
+        strip_speaker_notes: effective.strip_pptx_speaker_notes,
+        strip_hidden_sheets: effective.strip_xlsx_hidden_sheets,
+        strip_external_links: effective.strip_xlsx_external_links,
+        strip_document_properties: effective.strip_document_properties,
+    };
 
     let mut removed_parts: Vec<String> = Vec::new();
     for path in &to_remove {
@@ -1491,7 +2079,7 @@ pub fn sanitize_ooxml_bytes(
         let rewritten = sanitize_rels_xml(
             &rels_path,
             &raw,
-            opts,
+            filter_flags,
             format,
             &to_remove,
             &stripped_sheet_rids,
@@ -1501,7 +2089,7 @@ pub fn sanitize_ooxml_bytes(
     }
 
     if let Some(raw) = members.get("[Content_Types].xml").cloned() {
-        let rewritten = sanitize_content_types_xml(&raw, format, opts, &to_remove)?;
+        let rewritten = sanitize_content_types_xml(&raw, format, filter_flags, &to_remove)?;
         members.insert("[Content_Types].xml".to_string(), rewritten);
     }
 
@@ -1516,6 +2104,37 @@ pub fn sanitize_ooxml_bytes(
         };
 
     let out_bytes = rebuild_ooxml_zip(&members, opts.deflate_output)?;
+    let mut pptx_verify_ok = true;
+    if matches!(format, OoxmlFormat::Pptx) {
+        match extract_pptx_parts(&out_bytes, &DocumentExtractLimits::default()) {
+            Ok(ext) => {
+                if effective.strip_pptx_speaker_notes
+                    && ext.parts.iter().any(|p| is_pptx_notes_part(&p.part_name))
+                {
+                    pptx_verify_ok = false;
+                    warnings
+                        .push("post-sanitization pptx still contains speaker notes".to_string());
+                }
+                if effective.strip_pptx_comments
+                    && ext
+                        .parts
+                        .iter()
+                        .any(|p| is_pptx_comment_xml_part(&p.part_name))
+                {
+                    pptx_verify_ok = false;
+                    warnings
+                        .push("post-sanitization pptx still contains comment parts".to_string());
+                }
+            }
+            Err(err) => {
+                pptx_verify_ok = false;
+                warnings.push(format!(
+                    "post-sanitization pptx re-verification failed: {}",
+                    redact_host_paths_in_note(&err.to_string())
+                ));
+            }
+        }
+    }
     let verification_report =
         scan_outbound_bytes(logical_name, &out_bytes, &OutboundGateOptions::default());
     let has_scan_errors = !verification_report.proof_bundle.errors.is_empty();
@@ -1524,6 +2143,8 @@ pub fn sanitize_ooxml_bytes(
         && verification_report.proof_bundle.coverage_complete
         && !has_scan_errors
         && !contains_macros
+        && pptx_verify_ok
+        && !is_pptm
         && unreferenced_shared_strings == 0
         && shared_strings_check_error.is_none();
 
@@ -1532,6 +2153,15 @@ pub fn sanitize_ooxml_bytes(
             "macro parts remain unverified: {}",
             macro_parts.join(", ")
         ));
+    }
+    if is_pptm && !contains_macros {
+        warnings.push("macro-enabled .pptm presentation remains unverified".to_string());
+    }
+    if effective.override_active {
+        warnings.push(
+            "explicit high-risk hidden-content override is active; export is not a clean export"
+                .to_string(),
+        );
     }
     if unreferenced_shared_strings > 0 {
         warnings.push(format!(
@@ -1575,6 +2205,8 @@ pub fn sanitize_ooxml_bytes(
 
     let source_format = if is_xlsm {
         "xlsm".to_string()
+    } else if is_pptm {
+        "pptm".to_string()
     } else {
         format.as_str().to_string()
     };
@@ -1584,6 +2216,7 @@ pub fn sanitize_ooxml_bytes(
         sanitized_digest: ContentRevision::of_bytes(&out_bytes).as_str().to_string(),
         removed_parts,
         stripped_comment_elements,
+        stripped_speaker_notes,
         stripped_tracked_revisions,
         stripped_hidden_sheets,
         stripped_external_links,
@@ -1599,8 +2232,414 @@ pub fn sanitize_ooxml_bytes(
         stripped_metadata_parts,
         verification_report,
         verification_passed,
+        hidden_content_override_active: effective.override_active,
     };
     Ok((out_bytes, receipt))
+}
+
+fn override_export_is_approved(
+    receipt: &SanitizedOoxmlReceipt,
+    allowed_categories: &[LeakCategory],
+) -> bool {
+    !receipt.contains_macros
+        && receipt.source_format != "pptm"
+        && receipt.unreferenced_shared_strings == 0
+        && receipt.uncached_baked_cells.is_empty()
+        && receipt.error_baked_cells.is_empty()
+        && !receipt
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("post-sanitization pptx"))
+        && !receipt.verification_report.coverage_incomplete
+        && receipt.verification_report.proof_bundle.coverage_complete
+        && receipt.verification_report.proof_bundle.errors.is_empty()
+        && receipt.verification_report.findings.iter().all(|finding| {
+            finding.category.is_hidden_content_category()
+                && allowed_categories.contains(&finding.category)
+        })
+}
+
+fn validate_output_destination_ancestors(output_path: &Path) -> Result<(), (bool, String)> {
+    if is_sanitized_export_path(output_path) {
+        return Err((
+            false,
+            "refusing output destination inside _clean_export or sanitized_exports".to_string(),
+        ));
+    }
+
+    let mut cur = PathBuf::new();
+    let mut seen_normal = false;
+    for component in output_path.components() {
+        cur.push(component.as_os_str());
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        seen_normal = true;
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point(&cur) {
+                    return Err((
+                        true,
+                        "refusing output path with symlink or reparse point in ancestor chain"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err((false, format!("failed to inspect output ancestor: {error}")));
+            }
+        }
+    }
+    if !seen_normal {
+        return Err((
+            false,
+            "refusing output destination without a file name".to_string(),
+        ));
+    }
+
+    match std::fs::symlink_metadata(output_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(output_path) {
+                return Err((
+                    true,
+                    "refusing to write through symlink destination".to_string(),
+                ));
+            }
+            if meta.is_dir() {
+                return Err((false, "output destination is a directory".to_string()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err((false, format!("failed to inspect output: {error}")));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_compare_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let mut normalized = stripped.replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) {
+        normalized = normalized.to_lowercase();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn paths_refer_to_same_file(input_path: &Path, output_path: &Path) -> bool {
+    let canonical_input =
+        std::fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
+
+    let canonical_output = match std::fs::canonicalize(output_path) {
+        Ok(path) => path,
+        Err(_) => {
+            let parent = output_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            match (std::fs::canonicalize(parent), output_path.file_name()) {
+                (Ok(canonical_parent), Some(file_name)) => canonical_parent.join(file_name),
+                _ => output_path.to_path_buf(),
+            }
+        }
+    };
+
+    normalize_compare_path(&canonical_input) == normalize_compare_path(&canonical_output)
+}
+
+fn write_staged_and_atomically_replace(
+    staged_path: &Path,
+    output_path: &Path,
+    sanitized: &[u8],
+    backup_path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let staged_file_result = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(staged_path)
+    };
+    #[cfg(not(unix))]
+    let staged_file_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged_path);
+
+    let staged_file = staged_file_result.map_err(|error| {
+        format!(
+            "failed to create staged output {}: {error}",
+            staged_path.display()
+        )
+    })?;
+    drop(staged_file);
+
+    if let Err(error) = crate::dsvault_container::restrict_owner_only_permissions(staged_path) {
+        let _ = std::fs::remove_file(staged_path);
+        return Err(format!(
+            "failed to restrict staged output permissions {}: {error}",
+            staged_path.display()
+        ));
+    }
+
+    let write_result = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::OpenOptions::new().write(true).open(staged_path)?;
+        file.write_all(sanitized)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(staged_path);
+        return Err(format!(
+            "failed to write staged output {}: {error}",
+            staged_path.display()
+        ));
+    }
+
+    let existing_regular = match std::fs::symlink_metadata(output_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(output_path) {
+                let _ = std::fs::remove_file(staged_path);
+                return Err("refusing to write through symlink destination".to_string());
+            }
+            if !meta.file_type().is_file() {
+                let _ = std::fs::remove_file(staged_path);
+                return Err("output destination is not a regular file".to_string());
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            let _ = std::fs::remove_file(staged_path);
+            return Err(redact_host_paths_in_note(&format!(
+                "failed to inspect output {}: {error}",
+                output_path.display()
+            )));
+        }
+    };
+
+    if existing_regular {
+        if let Err(error) =
+            crate::dsvault_container::copy_file_to_new_restricted_backup(output_path, backup_path)
+        {
+            let _ = std::fs::remove_file(staged_path);
+            return Err(redact_host_paths_in_note(&format!(
+                "failed to create restricted backup for {}: {error}",
+                output_path.display()
+            )));
+        }
+        if let Err(error) = std::fs::rename(staged_path, output_path) {
+            let _ = std::fs::remove_file(staged_path);
+            if crate::dsvault_container::secure_wipe_regular_file(backup_path).is_err() {
+                let _ = std::fs::remove_file(backup_path);
+            }
+            return Err(redact_host_paths_in_note(&format!(
+                "failed to move staged output into place {}: {error}",
+                output_path.display()
+            )));
+        }
+        match crate::dsvault_container::secure_wipe_regular_file(backup_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(error) = std::fs::remove_file(backup_path) {
+                    warnings.push(redact_host_paths_in_note(&format!(
+                        "backup cleanup warning: {error}"
+                    )));
+                }
+            }
+            Err(error) => {
+                if let Err(remove_error) = std::fs::remove_file(backup_path) {
+                    warnings.push(redact_host_paths_in_note(&format!(
+                        "backup cleanup warning: {error}; {remove_error}"
+                    )));
+                }
+            }
+        }
+    } else if let Err(error) = std::fs::rename(staged_path, output_path) {
+        let _ = std::fs::remove_file(staged_path);
+        return Err(redact_host_paths_in_note(&format!(
+            "failed to move staged output into place {}: {error}",
+            output_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+fn parse_sanitize_stage_name(name: &str) -> Option<(bool, u32, u64)> {
+    let rest = name.strip_prefix('.')?;
+    let (base, suffix) = rest.rsplit_once(".sanitize-")?;
+    if base.is_empty() {
+        return None;
+    }
+    let (pid_text, tail) = suffix.split_once('-')?;
+    let pid = pid_text.parse::<u32>().ok()?;
+    let (seq_text, kind) = tail.split_once('.')?;
+    let seq = seq_text.parse::<u64>().ok()?;
+    let is_bak = match kind {
+        "tmp" => false,
+        "bak" => true,
+        _ => return None,
+    };
+    Some((is_bak, pid, seq))
+}
+
+/// Reclaim orphaned sanitized-export staging and backup files in `dir` for
+/// process IDs that are no longer alive, using a caller-supplied liveness probe.
+///
+/// Returns the number of reclaimed files together with any per-entry errors
+/// accumulated during the sweep. Missing directories are treated as a
+/// successful no-op and return `Ok((0, Vec::new()))`. The directory itself
+/// must not be a symlink, reparse point, or non-directory, and only regular
+/// files matching the `.sanitize-<pid>-<seq>.tmp` / `.bak` naming pattern are
+/// touched. Per-entry failures are collected in the returned error vector so
+/// a single unreadable entry never aborts the sweep.
+///
+/// # Errors
+///
+/// Returns an error string when the stage directory cannot be inspected or
+/// read, or when the stage directory is a symlink, a reparse point, or a
+/// non-directory. Per-entry cleanup failures are *not* returned as `Err`;
+/// they are reported in the second element of the `Ok` tuple.
+pub fn sweep_orphaned_sanitize_stages_detailed(
+    dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> Result<(usize, Vec<String>), String> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((0, Vec::new()));
+        }
+        Err(error) => {
+            return Err(redact_host_paths_in_note(&format!(
+                "failed to inspect sanitize stage dir: {error}"
+            )));
+        }
+    };
+    if dir_meta.file_type().is_symlink() || is_reparse_point(dir) || !dir_meta.is_dir() {
+        return Err("sanitize stage sweep target is not a regular directory".to_string());
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+    let read_dir = std::fs::read_dir(dir).map_err(|error| {
+        redact_host_paths_in_note(&format!("failed to read sanitize stage dir: {error}"))
+    })?;
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errors.push(redact_host_paths_in_note(&format!(
+                "failed to read sanitize stage entry: {error}"
+            ))),
+        }
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut cleaned = 0usize;
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((is_bak, pid, _seq)) = parse_sanitize_stage_name(name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(redact_host_paths_in_note(&format!(
+                    "failed to inspect sanitize stage entry {}: {error}",
+                    path.display()
+                )));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || is_reparse_point(&path) || !meta.file_type().is_file() {
+            continue;
+        }
+        if is_pid_alive(pid) {
+            continue;
+        }
+        if is_bak {
+            match crate::dsvault_container::secure_wipe_regular_file(&path) {
+                Ok(true) => cleaned += 1,
+                Ok(false) => {
+                    errors.push(redact_host_paths_in_note(&format!(
+                        "sanitize backup wipe did not complete: {}",
+                        path.display()
+                    )));
+                }
+                Err(error) => {
+                    errors.push(redact_host_paths_in_note(&format!(
+                        "failed to securely wipe sanitize backup {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => cleaned += 1,
+                Err(error) => {
+                    errors.push(redact_host_paths_in_note(&format!(
+                        "failed to remove sanitize stage {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok((cleaned, errors))
+}
+
+///
+/// Returns the number of reclaimed files. Missing directories are treated as a
+/// successful no-op. The directory itself must not be a symlink, reparse point,
+/// or non-directory, and only regular files matching the
+/// `.sanitize-<pid>-<seq>.tmp` / `.bak` naming pattern are touched.
+///
+/// # Errors
+///
+/// Returns an error string when the stage directory cannot be inspected or read,
+/// or when one or more matching entries could not be reclaimed. Per-entry
+/// failures are accumulated so a single unreadable entry never aborts the sweep.
+pub fn sweep_orphaned_sanitize_stages_with(
+    dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> Result<usize, String> {
+    let (cleaned, errors) = sweep_orphaned_sanitize_stages_detailed(dir, is_pid_alive)?;
+    if errors.is_empty() {
+        Ok(cleaned)
+    } else {
+        Err(redact_host_paths_in_note(&format!(
+            "cleaned {cleaned} orphaned sanitize stage(s) with {} error(s): {}",
+            errors.len(),
+            errors.join("; ")
+        )))
+    }
+}
+
+/// Reclaim orphaned sanitized-export staging and backup files for dead process IDs.
+///
+/// # Errors
+///
+/// Returns an error string when the stage directory cannot be inspected or read,
+/// or when one or more matching entries could not be reclaimed.
+pub fn sweep_orphaned_sanitize_stages(dir: &Path) -> Result<usize, String> {
+    sweep_orphaned_sanitize_stages_with(dir, crate::dsvault_container::is_process_pid_alive)
 }
 
 /// Sanitize an on-disk `.docx`, `.xlsx`, or `.xlsm` file into a clean package
@@ -1643,28 +2682,9 @@ pub fn export_sanitized_ooxml_file(
             input_path.display()
         ));
     }
-    match std::fs::symlink_metadata(output_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to write through symlink destination: {}",
-                    output_path.display()
-                ));
-            }
-            if meta.is_dir() {
-                return Err(format!(
-                    "output destination is a directory: {}",
-                    output_path.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect output {}: {error}",
-                output_path.display()
-            ))
-        }
+    validate_output_destination_ancestors(output_path).map_err(|(_, message)| message)?;
+    if paths_refer_to_same_file(input_path, output_path) {
+        return Err("refusing to overwrite the input file with sanitized output".to_string());
     }
 
     let budget = opts.archive_limits.max_uncompressed_bytes as u64;
@@ -1683,7 +2703,27 @@ pub fn export_sanitized_ooxml_file(
     }
 
     let logical_name = select_export_logical_name(input_path, output_path);
-    let (sanitized, receipt) = sanitize_ooxml_bytes(&logical_name, &input_bytes, opts)?;
+    let (sanitized, mut receipt) = sanitize_ooxml_bytes(&logical_name, &input_bytes, opts)?;
+
+    if !receipt.hidden_content_override_active {
+        receipt
+            .ensure_clean_export()
+            .map_err(|e| format!("refusing to export non-clean package: {e}"))?;
+    } else {
+        let allowed_categories: &[LeakCategory] = match &opts.hidden_content_policy {
+            HiddenContentOutboundPolicy::StripAll => &[],
+            HiddenContentOutboundPolicy::AllowWithExplicitConfirmation {
+                allowed_categories,
+                ..
+            } => allowed_categories.as_slice(),
+        };
+        if !override_export_is_approved(&receipt, allowed_categories) {
+            return Err(format!(
+                "refusing to export package with unapproved risks or incomplete coverage: {}",
+                receipt.warnings.join("; ")
+            ));
+        }
+    }
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1700,6 +2740,15 @@ pub fn export_sanitized_ooxml_file(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let (_cleaned, orphan_sweep_warnings) = sweep_orphaned_sanitize_stages_detailed(
+        stage_parent,
+        crate::dsvault_container::is_process_pid_alive,
+    )?;
+    for warning in orphan_sweep_warnings {
+        receipt.warnings.push(redact_host_paths_in_note(&format!(
+            "orphaned sanitize stage cleanup warning: {warning}"
+        )));
+    }
     let file_name = output_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1710,101 +2759,258 @@ pub fn export_sanitized_ooxml_file(
         std::process::id()
     ));
 
-    let staged_result = (|| -> Result<(), String> {
-        let mut staged_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)
-            .map_err(|error| {
-                format!(
-                    "failed to create staged output {}: {error}",
-                    staged_path.display()
-                )
-            })?;
-        staged_file.write_all(&sanitized).map_err(|error| {
-            format!(
-                "failed to write staged output {}: {error}",
-                staged_path.display()
-            )
-        })?;
-        staged_file.sync_all().map_err(|error| {
-            format!(
-                "failed to sync staged output {}: {error}",
-                staged_path.display()
-            )
-        })
-    })();
-    if let Err(error) = staged_result {
-        let _ = std::fs::remove_file(&staged_path);
-        return Err(error);
+    let bak_path = stage_parent.join(format!(
+        ".{file_name}.sanitize-{}-{seq}.bak",
+        std::process::id()
+    ));
+    write_staged_and_atomically_replace(
+        &staged_path,
+        output_path,
+        &sanitized,
+        &bak_path,
+        &mut receipt.warnings,
+    )?;
+    Ok(receipt)
+}
+
+static GUARDED_EXPORT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Export a sanitized OOXML package through the live-file authorization and
+/// freshness guard with explicit overwrite and target revision controls.
+///
+/// The package is sanitized from the exact bytes verified by the guard, so no
+/// second disk read can introduce a time-of-check/time-of-use gap. Both the
+/// input and output paths are rejected when they point inside sanitized export
+/// directories, and the output ancestor chain must not contain symlinks or
+/// reparse points. Existing outputs require `allow_overwrite`, and when
+/// `expected_target_revision` is supplied the existing bytes must match it.
+/// Replacement is performed with a single atomic rename over a copy backup.
+pub fn export_sanitized_ooxml_file_guarded_checked(
+    input_path: &Path,
+    output_path: &Path,
+    opts: &OoxmlSanitizeOptions,
+    guard: &crate::agent_context_guard::LiveFileGuardOptions<'_>,
+    allow_overwrite: bool,
+    expected_target_revision: Option<&ContentRevision>,
+) -> Result<
+    (
+        SanitizedOoxmlReceipt,
+        crate::agent_context_guard::VerifiedLiveFile,
+    ),
+    crate::agent_context_guard::AgentGuardError,
+> {
+    use crate::agent_context_guard::{AgentGuardError, AgentGuardErrorCode};
+
+    if is_sanitized_export_path(input_path) {
+        return Err(AgentGuardError::new(
+            AgentGuardErrorCode::AuthorizationDenied,
+            "refusing recursive export from _clean_export or sanitized_exports",
+        ));
+    }
+    if is_sanitized_export_path(output_path) {
+        return Err(AgentGuardError::new(
+            AgentGuardErrorCode::AuthorizationDenied,
+            "refusing output destination inside _clean_export or sanitized_exports",
+        ));
     }
 
-    let existing_regular = match std::fs::symlink_metadata(output_path) {
-        Ok(meta) => meta.file_type().is_file() && !meta.file_type().is_symlink(),
-        Err(_) => false,
-    };
-    if existing_regular {
-        let bak_path = stage_parent.join(format!(
-            ".{file_name}.sanitize-{}-{seq}.bak",
-            std::process::id()
-        ));
-        if let Err(backup_error) = std::fs::rename(output_path, &bak_path) {
-            let _ = std::fs::remove_file(&staged_path);
-            return Err(format!(
-                "failed to move existing output to backup {}: {backup_error}",
-                output_path.display()
-            ));
-        }
-        if let Err(rename_error) = std::fs::rename(&staged_path, output_path) {
-            let _ = std::fs::rename(&bak_path, output_path);
-            let _ = std::fs::remove_file(&staged_path);
-            return Err(format!(
-                "failed to move staged output into place {}: {rename_error}",
-                output_path.display()
-            ));
-        }
-        let _ = std::fs::remove_file(&bak_path);
-    } else if let Err(first_error) = std::fs::rename(&staged_path, output_path) {
-        let appeared_regular = match std::fs::symlink_metadata(output_path) {
-            Ok(meta) => meta.file_type().is_file() && !meta.file_type().is_symlink(),
-            Err(_) => false,
-        };
-        if appeared_regular {
-            let bak_path = stage_parent.join(format!(
-                ".{file_name}.sanitize-{}-{seq}.bak",
-                std::process::id()
-            ));
-            if let Err(backup_error) = std::fs::rename(output_path, &bak_path) {
-                let _ = std::fs::remove_file(&staged_path);
-                return Err(format!(
-                    "failed to move existing output to backup {}: {backup_error}",
-                    output_path.display()
-                ));
-            }
-            if let Err(rename_error) = std::fs::rename(&staged_path, output_path) {
-                let _ = std::fs::rename(&bak_path, output_path);
-                let _ = std::fs::remove_file(&staged_path);
-                return Err(format!(
-                    "failed to move staged output into place {}: {rename_error} (initial rename: {first_error})",
-                    output_path.display()
-                ));
-            }
-            let _ = std::fs::remove_file(&bak_path);
+    let verified = crate::agent_context_guard::verify_live_file_authorization_and_freshness(
+        input_path, guard,
+    )?;
+
+    if let Err((is_symlink, message)) = validate_output_destination_ancestors(output_path) {
+        let code = if is_symlink {
+            AgentGuardErrorCode::SymlinkOrNonRegular
+        } else if message.contains("_clean_export") || message.contains("sanitized_exports") {
+            AgentGuardErrorCode::AuthorizationDenied
         } else {
-            let _ = std::fs::remove_file(&staged_path);
-            return Err(format!(
-                "failed to move staged output into place {}: {first_error}",
-                output_path.display()
+            AgentGuardErrorCode::IoError
+        };
+        return Err(AgentGuardError::new(code, message));
+    }
+
+    if paths_refer_to_same_file(&verified.canonical_path, output_path) {
+        return Err(AgentGuardError::new(
+            AgentGuardErrorCode::AuthorizationDenied,
+            "refusing to overwrite the input file with sanitized output",
+        ));
+    }
+
+    if std::fs::symlink_metadata(output_path).is_ok() {
+        if !allow_overwrite {
+            return Err(AgentGuardError::new(
+                AgentGuardErrorCode::AuthorizationDenied,
+                "refusing to overwrite existing output file without explicit overwrite confirmation",
+            ));
+        }
+        if let Some(expected_revision) = expected_target_revision {
+            let budget: u64 = guard.max_bytes;
+            let existing_file = std::fs::File::open(output_path).map_err(|error| {
+                AgentGuardError::new(
+                    AgentGuardErrorCode::IoError,
+                    format!("failed to open existing output target: {error}"),
+                )
+            })?;
+            let mut existing = Vec::new();
+            existing_file
+                .take(budget.saturating_add(1))
+                .read_to_end(&mut existing)
+                .map_err(|error| {
+                    AgentGuardError::new(
+                        AgentGuardErrorCode::IoError,
+                        format!("failed to read existing output target: {error}"),
+                    )
+                })?;
+            if existing.len() as u64 > budget {
+                return Err(AgentGuardError::new(
+                    AgentGuardErrorCode::IoError,
+                    "existing output target exceeds byte budget",
+                ));
+            }
+            let actual = ContentRevision::of_bytes(&existing);
+            if actual.as_str() != expected_revision.as_str() {
+                return Err(AgentGuardError::stale(
+                    "existing output target revision changed",
+                    expected_revision.as_str(),
+                    actual.as_str(),
+                ));
+            }
+        }
+    }
+
+    if verified.bytes.len() as u64 > opts.archive_limits.max_uncompressed_bytes as u64 {
+        return Err(AgentGuardError::new(
+            AgentGuardErrorCode::IoError,
+            "input file exceeds archive byte budget",
+        ));
+    }
+
+    let orphan_sweep_warnings = {
+        let stage_parent = output_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let (_cleaned, warnings) = sweep_orphaned_sanitize_stages_detailed(
+            stage_parent,
+            crate::dsvault_container::is_process_pid_alive,
+        )
+        .map_err(|error| AgentGuardError::new(AgentGuardErrorCode::IoError, error))?;
+        warnings
+    };
+
+    let logical_name = select_export_logical_name(&verified.canonical_path, output_path);
+    let (sanitized, mut receipt) = sanitize_ooxml_bytes(&logical_name, &verified.bytes, opts)
+        .map_err(|e| {
+            let is_policy = e.contains("StripAll")
+                || e.contains("high-risk confirmation")
+                || e.contains("high-risk hidden-content override")
+                || e.contains("allowed_categories");
+            if is_policy {
+                AgentGuardError::new(
+                    AgentGuardErrorCode::AuthorizationDenied,
+                    format!("non_clean_export: {e}"),
+                )
+            } else {
+                AgentGuardError::new(
+                    AgentGuardErrorCode::IoError,
+                    format!("non_clean_export: {e}"),
+                )
+            }
+        })?;
+
+    if !receipt.hidden_content_override_active {
+        receipt.ensure_clean_export().map_err(|e| {
+            AgentGuardError::new(
+                AgentGuardErrorCode::AuthorizationDenied,
+                format!("non_clean_export: refusing to export non-clean package: {e}"),
+            )
+        })?;
+    } else {
+        let allowed_categories: &[LeakCategory] = match &opts.hidden_content_policy {
+            HiddenContentOutboundPolicy::StripAll => &[],
+            HiddenContentOutboundPolicy::AllowWithExplicitConfirmation {
+                allowed_categories,
+                ..
+            } => allowed_categories.as_slice(),
+        };
+        if !override_export_is_approved(&receipt, allowed_categories) {
+            return Err(AgentGuardError::new(
+                AgentGuardErrorCode::AuthorizationDenied,
+                format!(
+                    "non_clean_export: refusing to export package with unapproved risks or incomplete coverage: {}",
+                    receipt.warnings.join("; ")
+                ),
             ));
         }
     }
-    Ok(receipt)
+
+    for warning in orphan_sweep_warnings {
+        receipt.warnings.push(redact_host_paths_in_note(&format!(
+            "orphaned sanitize stage cleanup warning: {warning}"
+        )));
+    }
+
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            AgentGuardError::new(
+                AgentGuardErrorCode::IoError,
+                format!("failed to create output directory: {error}"),
+            )
+        })?;
+    }
+
+    let file_name = output_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("sanitized.ooxml");
+    let pid = std::process::id();
+    let seq = GUARDED_EXPORT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged_path = output_path.with_file_name(format!(".{file_name}.sanitize-{pid}-{seq}.tmp"));
+    let backup_path = output_path.with_file_name(format!(".{file_name}.bak-{pid}-{seq}"));
+
+    write_staged_and_atomically_replace(
+        &staged_path,
+        output_path,
+        &sanitized,
+        &backup_path,
+        &mut receipt.warnings,
+    )
+    .map_err(|error| AgentGuardError::new(AgentGuardErrorCode::IoError, error))?;
+
+    Ok((receipt, verified))
+}
+
+/// Export a sanitized OOXML package through the live-file authorization and
+/// freshness guard.
+///
+/// The package is sanitized from the exact bytes verified by the guard, so no
+/// second disk read can introduce a time-of-check/time-of-use gap. The output
+/// destination is inspected before staging to reject symlinks, reparse points,
+/// and directories. All failures are reported through [`AgentGuardError`],
+/// which redacts host paths.
+pub fn export_sanitized_ooxml_file_guarded(
+    input_path: &Path,
+    output_path: &Path,
+    opts: &OoxmlSanitizeOptions,
+    guard: &crate::agent_context_guard::LiveFileGuardOptions<'_>,
+) -> Result<
+    (
+        SanitizedOoxmlReceipt,
+        crate::agent_context_guard::VerifiedLiveFile,
+    ),
+    crate::agent_context_guard::AgentGuardError,
+> {
+    export_sanitized_ooxml_file_guarded_checked(input_path, output_path, opts, guard, false, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OoxmlFormat {
     Docx,
     Xlsx,
+    Pptx,
 }
 
 impl OoxmlFormat {
@@ -1812,6 +3018,7 @@ impl OoxmlFormat {
         match self {
             Self::Docx => "docx",
             Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
         }
     }
 }
@@ -1840,6 +3047,14 @@ fn detect_xlsx_macro_parts(members: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
         .collect()
 }
 
+fn detect_pptx_macro_parts(members: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    members
+        .keys()
+        .filter(|path| is_pptx_macro_part(path))
+        .cloned()
+        .collect()
+}
+
 fn detect_ooxml_format(
     logical_name: &str,
     members: &BTreeMap<String, Vec<u8>>,
@@ -1851,11 +3066,20 @@ fn detect_ooxml_format(
     if lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
         return Ok(OoxmlFormat::Xlsx);
     }
+    if lower.ends_with(".pptx") || lower.ends_with(".pptm") {
+        return Ok(OoxmlFormat::Pptx);
+    }
     if members.contains_key("word/document.xml") {
         return Ok(OoxmlFormat::Docx);
     }
     if members.contains_key("xl/workbook.xml") {
         return Ok(OoxmlFormat::Xlsx);
+    }
+    if members.keys().any(|k| {
+        let l = k.to_ascii_lowercase();
+        l == "ppt/presentation.xml" || (l.starts_with("ppt/slides/slide") && l.ends_with(".xml"))
+    }) {
+        return Ok(OoxmlFormat::Pptx);
     }
     Err(format!("unsupported OOXML container: {logical_name}"))
 }
@@ -1864,7 +3088,12 @@ fn select_export_logical_name(input_path: &Path, output_path: &Path) -> String {
     for path in [input_path, output_path] {
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".docx") || lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
+            if lower.ends_with(".docx")
+                || lower.ends_with(".xlsx")
+                || lower.ends_with(".xlsm")
+                || lower.ends_with(".pptx")
+                || lower.ends_with(".pptm")
+            {
                 return name.to_string();
             }
         }
@@ -2043,7 +3272,8 @@ fn resolve_rel_target(base_dir: &str, target: &str) -> Option<String> {
 }
 
 fn is_docx_comment_part(path: &str) -> bool {
-    path.starts_with("word/comments") && path.ends_with(".xml")
+    let lower = path.to_ascii_lowercase();
+    (lower.starts_with("word/comments") && lower.ends_with(".xml")) || lower == "word/people.xml"
 }
 
 fn is_xlsx_comment_part(path: &str) -> bool {
@@ -2053,6 +3283,168 @@ fn is_xlsx_comment_part(path: &str) -> bool {
 
 fn is_xlsx_comment_rels_part(path: &str) -> bool {
     path.starts_with("xl/_rels/comments") || path.starts_with("xl/_rels/threadedComments")
+}
+
+fn is_pptx_macro_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "ppt/vbaproject.bin"
+        || lower.ends_with("/vbaproject.bin")
+        || lower.starts_with("ppt/vbaproject")
+}
+
+fn is_pptx_notes_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.starts_with("ppt/notesslides/notesslide") || lower.starts_with("ppt/notesmasters/"))
+        && lower.ends_with(".xml")
+}
+
+fn strip_pptx_notes_master_id_lst(raw: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let mut count = 0usize;
+    let mut skip_depth = 0usize;
+    let out = rewrite_xml(raw, |event| {
+        if skip_depth > 0 {
+            match event {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth = skip_depth.saturating_sub(1),
+                _ => {}
+            }
+            return false;
+        }
+        match event {
+            Event::Empty(start) | Event::Start(start) => {
+                if xml_local_name(start.name().as_ref()) != "notesMasterIdLst" {
+                    return true;
+                }
+                count += 1;
+                if matches!(event, Event::Start(_)) {
+                    skip_depth = 1;
+                }
+                false
+            }
+            _ => true,
+        }
+    })?;
+    Ok((out, count))
+}
+
+fn is_pptx_comment_xml_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("ppt/comments/")
+        && lower.ends_with(".xml")
+        && !lower.ends_with("commentauthors.xml")
+        && !lower.ends_with("authors.xml")
+}
+
+fn is_pptx_notes_rels_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.starts_with("ppt/notesslides/_rels/") || lower.starts_with("ppt/notesmasters/_rels/"))
+        && lower.ends_with(".rels")
+}
+
+fn is_pptx_comment_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.starts_with("ppt/comments/") && lower.ends_with(".xml"))
+        || lower == "ppt/commentauthors.xml"
+        || lower == "ppt/authors.xml"
+}
+
+fn is_pptx_comment_rels_part(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("ppt/comments/_rels/") && lower.ends_with(".rels")
+}
+
+fn strip_pptx_comment_extensions(raw: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let mut count = 0usize;
+    let mut skip_depth = 0usize;
+    let out = rewrite_xml(raw, |event| {
+        if skip_depth > 0 {
+            match event {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth = skip_depth.saturating_sub(1),
+                _ => {}
+            }
+            return false;
+        }
+        match event {
+            Event::Empty(start) | Event::Start(start) => {
+                if xml_local_name(start.name().as_ref()) != "commentRel" {
+                    return true;
+                }
+                count += 1;
+                if matches!(event, Event::Start(_)) {
+                    skip_depth = 1;
+                }
+                false
+            }
+            _ => true,
+        }
+    })?;
+    Ok((out, count))
+}
+
+fn is_known_unsupported_binary_ext(lower: &str) -> bool {
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".bin", ".exe",
+        ".dll", ".so", ".dylib", ".xls", ".ppt", ".odt", ".ods", ".odp", ".7z", ".rar", ".dsvault",
+        ".dskv", ".ds", ".mp3", ".mp4", ".mov", ".wav", ".avi", ".sqlite", ".sqlite3", ".db",
+        ".wasm", ".class", ".pyc",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn looks_like_binary_magic(bytes: &[u8]) -> bool {
+    const OLE2: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    const JPEG: [u8; 3] = [0xFF, 0xD8, 0xFF];
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(&OLE2)
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&JPEG)
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"\x7fELF")
+        || (bytes.len() >= 64 && bytes.starts_with(b"MZ"))
+        || bytes.starts_with(b"7z\xBC\xAF\x27\x1C")
+        || bytes.starts_with(b"Rar!\x1A\x07")
+}
+
+fn redact_host_paths_in_note(input: &str) -> String {
+    fn starts_path(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let windows_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        windows_drive
+            || text.starts_with("/Users/")
+            || text.starts_with("/home/")
+            || text.starts_with("\\\\")
+    }
+    let pre = crate::agent_context_guard::redact_host_paths(input);
+    let mut out = String::with_capacity(pre.len());
+    let mut rest = pre.as_str();
+    while !rest.is_empty() {
+        if starts_path(rest) {
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ')' | ']' | '}' | '\'' | '"' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            out.push_str("<REDACTED_PATH>");
+            rest = &rest[end..];
+        } else {
+            match rest.chars().next() {
+                Some(ch) => {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+                None => break,
+            }
+        }
+    }
+    out
 }
 
 fn is_metadata_part(path: &str) -> bool {
@@ -3962,17 +5354,18 @@ fn count_unreferenced_shared_strings(members: &BTreeMap<String, Vec<u8>>) -> Res
 fn sanitize_rels_xml(
     rels_path: &str,
     raw: &[u8],
-    opts: &OoxmlSanitizeOptions,
+    flags: SanitizeFilterFlags,
     format: OoxmlFormat,
     removed_parts: &BTreeSet<String>,
     stripped_sheet_rids: &HashSet<String>,
     stripped_external_links: &mut Vec<String>,
 ) -> Result<Vec<u8>, String> {
     let base_dir = rels_base_dir(rels_path);
-    let strip_comments = opts.strip_comments;
-    let strip_metadata = opts.strip_document_properties;
-    let strip_external = opts.strip_external_links && matches!(format, OoxmlFormat::Xlsx);
-    let strip_hidden = opts.strip_hidden_sheets
+    let strip_comments = flags.strip_comments;
+    let strip_speaker_notes = flags.strip_speaker_notes;
+    let strip_metadata = flags.strip_document_properties;
+    let strip_external = flags.strip_external_links && matches!(format, OoxmlFormat::Xlsx);
+    let strip_hidden = flags.strip_hidden_sheets
         && matches!(format, OoxmlFormat::Xlsx)
         && rels_path == "xl/_rels/workbook.xml.rels";
     let mut skip_depth = 0usize;
@@ -4007,10 +5400,34 @@ fn sanitize_rels_xml(
                     let comment_target = resolved.as_deref().is_some_and(|path| match format {
                         OoxmlFormat::Docx => is_docx_comment_part(path),
                         OoxmlFormat::Xlsx => is_xlsx_comment_part(path),
+                        OoxmlFormat::Pptx => is_pptx_comment_part(path),
                     });
                     if comment_target {
                         drop = true;
                     }
+                }
+                if !drop
+                    && matches!(format, OoxmlFormat::Docx)
+                    && strip_comments
+                    && lower_type.contains("/people")
+                {
+                    drop = true;
+                }
+                if !drop
+                    && matches!(format, OoxmlFormat::Pptx)
+                    && strip_comments
+                    && lower_type.contains("authors")
+                {
+                    drop = true;
+                }
+                if !drop
+                    && matches!(format, OoxmlFormat::Pptx)
+                    && strip_speaker_notes
+                    && (lower_type.contains("notesslide")
+                        || lower_type.contains("notesmaster")
+                        || resolved.as_deref().is_some_and(is_pptx_notes_part))
+                {
+                    drop = true;
                 }
                 if !drop && strip_metadata && is_metadata_relationship(&lower_type) {
                     drop = true;
@@ -4029,9 +5446,12 @@ fn sanitize_rels_xml(
                     drop = true;
                 }
                 if !drop
-                    && resolved
-                        .as_deref()
-                        .is_some_and(|path| removed_parts.contains(path))
+                    && resolved.as_deref().is_some_and(|path| {
+                        removed_parts.contains(path)
+                            || removed_parts
+                                .iter()
+                                .any(|removed| removed.eq_ignore_ascii_case(path))
+                    })
                 {
                     drop = true;
                 }
@@ -4052,12 +5472,13 @@ fn sanitize_rels_xml(
 fn sanitize_content_types_xml(
     raw: &[u8],
     format: OoxmlFormat,
-    opts: &OoxmlSanitizeOptions,
+    flags: SanitizeFilterFlags,
     removed_parts: &BTreeSet<String>,
 ) -> Result<Vec<u8>, String> {
-    let strip_comments = opts.strip_comments;
-    let strip_metadata = opts.strip_document_properties;
-    let strip_external = opts.strip_external_links && matches!(format, OoxmlFormat::Xlsx);
+    let strip_comments = flags.strip_comments;
+    let strip_speaker_notes = flags.strip_speaker_notes;
+    let strip_metadata = flags.strip_document_properties;
+    let strip_external = flags.strip_external_links && matches!(format, OoxmlFormat::Xlsx);
     let mut skip_depth = 0usize;
     rewrite_xml(raw, |event| {
         if skip_depth > 0 {
@@ -4076,7 +5497,10 @@ fn sanitize_content_types_xml(
                 let attrs = element_attrs(start);
                 let part_name = attr_exact(&attrs, "PartName").unwrap_or_default();
                 let normalized = part_name.trim_start_matches('/');
-                let mut drop = removed_parts.contains(normalized);
+                let mut drop = removed_parts.contains(normalized)
+                    || removed_parts
+                        .iter()
+                        .any(|removed| removed.eq_ignore_ascii_case(normalized));
                 if !drop && strip_metadata && is_metadata_part(normalized) {
                     drop = true;
                 }
@@ -4084,10 +5508,18 @@ fn sanitize_content_types_xml(
                     let comment_override = match format {
                         OoxmlFormat::Docx => is_docx_comment_part(normalized),
                         OoxmlFormat::Xlsx => is_xlsx_comment_part(normalized),
+                        OoxmlFormat::Pptx => is_pptx_comment_part(normalized),
                     };
                     if comment_override {
                         drop = true;
                     }
+                }
+                if !drop
+                    && matches!(format, OoxmlFormat::Pptx)
+                    && strip_speaker_notes
+                    && is_pptx_notes_part(normalized)
+                {
+                    drop = true;
                 }
                 if !drop && strip_external && normalized.starts_with("xl/externalLinks/") {
                     drop = true;
@@ -5148,5 +6580,867 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn guarded_export_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn guarded_export_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = guarded_export_crc32(data);
+            let name_bytes = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let central_offset = out.len() as u32;
+        let central_len = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&central_len.to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn guarded_export_minimal_docx_bytes() -> Vec<u8> {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        let rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let document = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
+        guarded_export_stored_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", rels),
+            ("word/document.xml", document),
+        ])
+    }
+
+    #[test]
+    fn guarded_export_writes_clean_package_without_leftover_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "diff-sdk-guarded-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let input = dir.join("input.docx");
+        let output = dir.join("output.docx");
+        std::fs::write(&input, guarded_export_minimal_docx_bytes()).expect("write input");
+
+        let opts = OoxmlSanitizeOptions::default();
+        let guard = crate::agent_context_guard::LiveFileGuardOptions::default();
+        let (receipt, verified) =
+            export_sanitized_ooxml_file_guarded(&input, &output, &opts, &guard)
+                .expect("clean guarded export should succeed");
+        receipt
+            .ensure_clean_export()
+            .expect("exported package should be clean");
+        assert_eq!(
+            verified.canonical_path,
+            std::fs::canonicalize(&input).expect("canonical")
+        );
+        assert!(output.is_file());
+        assert!(std::fs::metadata(&output).expect("output meta").len() > 0);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.ends_with(".tmp") || name.contains(".bak-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover files: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_no_tmp_or_bak(dir: &std::path::Path) {
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp") || name.contains(".bak"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover files: {leftovers:?}"
+        );
+    }
+
+    fn four_way_stored_docx(document_text: &str) -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{document_text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        guarded_export_stored_zip(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/document.xml", document.as_bytes()),
+        ])
+    }
+
+    fn four_way_people_docx() -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/people.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml"/>
+<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+</Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let document = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
+        let people = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:person w15:author="Test Author"/></w15:people>"#;
+        let core = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Test Author</dc:creator><cp:lastModifiedBy>Test Author</cp:lastModifiedBy></cp:coreProperties>"#;
+        guarded_export_stored_zip(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/document.xml", document.as_bytes()),
+            ("word/people.xml", people.as_bytes()),
+            ("docProps/core.xml", core.as_bytes()),
+        ])
+    }
+
+    fn assert_guard_error_contains(
+        error: &crate::agent_context_guard::AgentGuardError,
+        needle: &str,
+    ) {
+        assert!(
+            format!("{error:?}").contains(needle),
+            "expected {needle}, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn guarded_export_four_way_contrast_change_failure_overwrite_and_empty() {
+        use crate::agent_context_guard::{LiveFileGuardOptions, StaleRevisionPolicy};
+
+        let make_dir = |label: &str| -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "diff-sdk-four-way-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            dir
+        };
+
+        // Change contrast: same-size, same-mtime overwrite of the input.
+        {
+            let dir = make_dir("change");
+            let input = dir.join("input.docx");
+            let output_reject = dir.join("output-reject.docx");
+            let original = four_way_stored_docx("AAAA");
+            let mutated = four_way_stored_docx("BBBB");
+            assert_eq!(
+                original.len(),
+                mutated.len(),
+                "stored zips should keep identical size"
+            );
+            std::fs::write(&input, &original).expect("write input");
+            let revision = ContentRevision::of_bytes(&original);
+            let modified = std::fs::metadata(&input)
+                .expect("input metadata")
+                .modified()
+                .expect("input mtime");
+
+            std::fs::write(&input, &mutated).expect("overwrite input");
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&input)
+                .expect("open input to restore mtime");
+            file.set_modified(modified).expect("restore mtime");
+            drop(file);
+
+            let opts = OoxmlSanitizeOptions::default();
+            let reject_guard = LiveFileGuardOptions {
+                expected_revision: Some(&revision),
+                stale_policy: StaleRevisionPolicy::Reject,
+                ..LiveFileGuardOptions::default()
+            };
+            let rejected = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &output_reject,
+                &opts,
+                &reject_guard,
+                false,
+                None,
+            )
+            .expect_err("stale revision must be rejected");
+            assert_guard_error_contains(&rejected, "StaleContentRevision");
+            assert!(
+                !output_reject.exists(),
+                "rejected export must not create output"
+            );
+
+            let output_refresh = dir.join("output-refresh.docx");
+            let refresh_guard = LiveFileGuardOptions {
+                expected_revision: Some(&revision),
+                stale_policy: StaleRevisionPolicy::Refresh,
+                ..LiveFileGuardOptions::default()
+            };
+            let (refresh_receipt, _) = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &output_refresh,
+                &opts,
+                &refresh_guard,
+                false,
+                None,
+            )
+            .expect("refresh policy should allow the export");
+            refresh_receipt
+                .ensure_clean_export()
+                .expect("refresh export should be clean");
+            assert!(output_refresh.is_file());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Failure and overwrite contrast.
+        {
+            let dir = make_dir("overwrite");
+            let input = dir.join("input.docx");
+            let output = dir.join("output.docx");
+            std::fs::write(&input, guarded_export_minimal_docx_bytes()).expect("write input");
+            let existing = b"EXISTING-OUTPUT".to_vec();
+            std::fs::write(&output, &existing).expect("write existing output");
+            let opts = OoxmlSanitizeOptions::default();
+            let guard = LiveFileGuardOptions::default();
+
+            let denied = export_sanitized_ooxml_file_guarded_checked(
+                &input, &output, &opts, &guard, false, None,
+            )
+            .expect_err("overwrite without confirmation must be denied");
+            assert_guard_error_contains(&denied, "AuthorizationDenied");
+            assert_eq!(std::fs::read(&output).expect("read output"), existing);
+
+            let wrong_revision = ContentRevision::of_bytes(b"not-the-existing-bytes");
+            let stale = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &output,
+                &opts,
+                &guard,
+                true,
+                Some(&wrong_revision),
+            )
+            .expect_err("wrong target revision must be rejected");
+            assert_guard_error_contains(&stale, "StaleContentRevision");
+            assert_eq!(std::fs::read(&output).expect("read output"), existing);
+
+            let matching_revision = ContentRevision::of_bytes(&existing);
+            let (receipt, _) = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &output,
+                &opts,
+                &guard,
+                true,
+                Some(&matching_revision),
+            )
+            .expect("matching revision should replace output");
+            receipt.ensure_clean_export().expect("clean receipt");
+            assert_ne!(std::fs::read(&output).expect("read output"), existing);
+            assert_no_tmp_or_bak(&dir);
+
+            // Same input/output path rejection.
+            let before_input = std::fs::read(&input).expect("read input");
+            let same = export_sanitized_ooxml_file_guarded_checked(
+                &input, &input, &opts, &guard, true, None,
+            )
+            .expect_err("same input/output path must be denied");
+            assert_guard_error_contains(&same, "AuthorizationDenied");
+            assert_eq!(std::fs::read(&input).expect("read input"), before_input);
+
+            // _clean_export output rejection.
+            let clean_dir = dir.join("_clean_export");
+            std::fs::create_dir_all(&clean_dir).expect("create _clean_export dir");
+            let clean_output = clean_dir.join("out.docx");
+            let clean_err = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &clean_output,
+                &opts,
+                &guard,
+                false,
+                None,
+            )
+            .expect_err("_clean_export output must be denied");
+            assert_guard_error_contains(&clean_err, "AuthorizationDenied");
+            assert!(!clean_output.exists());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Hidden-content policy contrast.
+        {
+            let dir = make_dir("policy");
+            let input = dir.join("input.docx");
+            std::fs::write(&input, four_way_people_docx()).expect("write policy input");
+            let guard = LiveFileGuardOptions::default();
+
+            let restricted_opts = OoxmlSanitizeOptions {
+                hidden_content_policy: HiddenContentOutboundPolicy::AllowWithExplicitConfirmation {
+                    allowed_categories: vec![LeakCategory::ApiSecretOrToken],
+                    confirmed_high_risk: true,
+                    reason: "test override".to_string(),
+                },
+                ..OoxmlSanitizeOptions::default()
+            };
+            let restricted_output = dir.join("restricted.docx");
+            let restricted_err = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &restricted_output,
+                &restricted_opts,
+                &guard,
+                false,
+                None,
+            )
+            .expect_err("unapproved hidden content category must be denied");
+            assert_guard_error_contains(&restricted_err, "AuthorizationDenied");
+            assert!(!restricted_output.exists());
+
+            let props_opts = OoxmlSanitizeOptions {
+                hidden_content_policy: HiddenContentOutboundPolicy::StripAll,
+                strip_document_properties: false,
+                ..OoxmlSanitizeOptions::default()
+            };
+            let props_output = dir.join("props.docx");
+            let props_err = export_sanitized_ooxml_file_guarded_checked(
+                &input,
+                &props_output,
+                &props_opts,
+                &guard,
+                false,
+                None,
+            )
+            .expect_err("StripAll with strip_document_properties=false must be denied");
+            assert_guard_error_contains(&props_err, "AuthorizationDenied");
+            assert!(!props_output.exists());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Symlink ancestor rejection (Unix only).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir = make_dir("symlink");
+            let real_dir = dir.join("real");
+            std::fs::create_dir_all(&real_dir).expect("create real dir");
+            let input = dir.join("input.docx");
+            std::fs::write(&input, guarded_export_minimal_docx_bytes()).expect("write input");
+            let link_dir = dir.join("link");
+            symlink(&real_dir, &link_dir).expect("create symlink dir");
+            let output = link_dir.join("output.docx");
+            let opts = OoxmlSanitizeOptions::default();
+            let guard = LiveFileGuardOptions::default();
+            let error = export_sanitized_ooxml_file_guarded_checked(
+                &input, &output, &opts, &guard, false, None,
+            )
+            .expect_err("symlink ancestor must be rejected");
+            assert_guard_error_contains(&error, "SymlinkOrNonRegular");
+            assert!(!real_dir.join("output.docx").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Empty and invalid inputs fail closed without leftovers.
+        {
+            let dir = make_dir("empty");
+            let opts = OoxmlSanitizeOptions::default();
+            let guard = LiveFileGuardOptions::default();
+            for (name, bytes) in [
+                ("empty.docx", Vec::new()),
+                ("invalid.docx", b"not a zip package".to_vec()),
+            ] {
+                let input = dir.join(name);
+                let output = dir.join(format!("{name}.out.docx"));
+                std::fs::write(&input, &bytes).expect("write input");
+                let result = export_sanitized_ooxml_file_guarded_checked(
+                    &input, &output, &opts, &guard, false, None,
+                );
+                assert!(result.is_err(), "{name} must fail closed");
+                assert!(!output.exists(), "{name} must not create output");
+            }
+            assert_no_tmp_or_bak(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn docx_people_xml_detected_and_stripped() {
+        let docx = four_way_people_docx();
+        let scan = scan_outbound_bytes("doc.docx", &docx, &OutboundGateOptions::default());
+        assert!(
+            format!("{scan:?}").contains("DocxUncleanedComment"),
+            "expected DocxUncleanedComment in scan: {scan:?}"
+        );
+
+        let opts = OoxmlSanitizeOptions::default();
+        let (sanitized, receipt) =
+            sanitize_ooxml_bytes("people.docx", &docx, &opts).expect("sanitize people docx");
+        assert!(
+            receipt.is_clean_export(),
+            "sanitized package should be clean"
+        );
+        assert!(
+            !sanitized
+                .windows(b"word/people.xml".len())
+                .any(|window| window == b"word/people.xml"),
+            "word/people.xml should be physically removed"
+        );
+    }
+
+    #[test]
+    fn sweep_orphaned_sanitize_stages_reclaims_dead_pid_and_preserves_live_pid() {
+        let dir = std::env::temp_dir().join(format!(
+            "diff_sdk_sweep_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let dead_tmp = dir.join(".report.docx.sanitize-99999-0.tmp");
+        let dead_bak = dir.join(".report.docx.sanitize-99999-0.bak");
+        let live_tmp = dir.join(".report.docx.sanitize-4242-0.tmp");
+        let live_bak = dir.join(".report.docx.sanitize-4242-0.bak");
+        let unrelated = dir.join("keep.txt");
+        std::fs::write(&dead_tmp, b"dead tmp").expect("write dead tmp");
+        std::fs::write(&dead_bak, b"dead bak").expect("write dead bak");
+        std::fs::write(&live_tmp, b"live tmp").expect("write live tmp");
+        std::fs::write(&live_bak, b"live bak").expect("write live bak");
+        std::fs::write(&unrelated, b"keep").expect("write unrelated");
+
+        let cleaned = sweep_orphaned_sanitize_stages_with(&dir, |pid| pid == 4242)
+            .expect("sweep orphaned stages");
+        assert_eq!(cleaned, 2);
+        assert!(!dead_tmp.exists());
+        assert!(!dead_bak.exists());
+        assert!(live_tmp.exists());
+        assert!(live_bak.exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
+    fn export_sanitized_ooxml_tolerates_locked_orphan_stage_and_records_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "diff_sdk_locked_orphan_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let dead_pid = [999_999u32, 999_998, 999_997, 999_996]
+            .iter()
+            .copied()
+            .find(|&pid| !crate::dsvault_container::is_process_pid_alive(pid))
+            .expect("at least one synthetic pid should be dead");
+
+        let input_path = dir.join("input.docx");
+        let output_path = dir.join("clean.docx");
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let parts: &[(&str, &[u8])] = &[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                ),
+                (
+                    "word/document.xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+                ),
+            ];
+            for (name, bytes) in parts {
+                writer.start_file(*name, options).expect("start zip file");
+                std::io::Write::write_all(&mut writer, bytes).expect("write zip file");
+            }
+            let bytes = writer.finish().expect("finish zip").into_inner();
+            std::fs::write(&input_path, bytes).expect("write input docx");
+        }
+
+        let orphan = dir.join(format!(".clean.docx.sanitize-{dead_pid}-0.tmp"));
+        std::fs::write(&orphan, b"orphan-stage-bytes").expect("write orphan stage");
+        let mut orphan_perms = std::fs::metadata(&orphan)
+            .expect("stat orphan stage")
+            .permissions();
+        orphan_perms.set_readonly(true);
+        std::fs::set_permissions(&orphan, orphan_perms).expect("mark orphan readonly");
+        #[cfg(windows)]
+        let orphan_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&orphan)
+                .expect("lock orphan stage with share_mode(0)")
+        };
+        #[cfg(not(windows))]
+        let orphan_handle = std::fs::File::open(&orphan).expect("hold orphan stage open");
+
+        let receipt = export_sanitized_ooxml_file(
+            &input_path,
+            &output_path,
+            &OoxmlSanitizeOptions::default(),
+        )
+        .expect("export should tolerate locked orphan stage");
+        assert!(receipt.is_clean_export(), "exported package must be clean");
+        assert!(output_path.exists(), "sanitized output should exist");
+
+        #[cfg(windows)]
+        {
+            assert!(
+                receipt
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("orphaned sanitize stage cleanup warning")),
+                "locked orphan cleanup should surface a warning: {:?}",
+                receipt.warnings
+            );
+            assert!(orphan.exists(), "locked orphan stage should remain on disk");
+            for key in ["USERPROFILE", "HOME"] {
+                let value = std::env::var(key).unwrap_or_default();
+                if !value.is_empty() {
+                    assert!(
+                        receipt
+                            .warnings
+                            .iter()
+                            .all(|warning| !warning.contains(&value)),
+                        "warnings must not leak host path from {key}"
+                    );
+                }
+            }
+        }
+
+        drop(orphan_handle);
+        if orphan.exists() {
+            let mut orphan_perms = std::fs::metadata(&orphan)
+                .expect("stat orphan stage")
+                .permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                orphan_perms.set_mode(0o600);
+            }
+            #[cfg(not(unix))]
+            {
+                orphan_perms.set_readonly(false);
+            }
+            std::fs::set_permissions(&orphan, orphan_perms).expect("clear orphan readonly");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_staged_replace_rejects_preplanted_hardlink_bak_without_clobbering_victim() {
+        let dir = std::env::temp_dir().join(format!(
+            "diff_sdk_hardlink_bak_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let output_path = dir.join("output.docx");
+        let victim_path = dir.join("victim.docx");
+        let staged_path = dir.join(".output.docx.sanitize-1-0.tmp");
+        let bak_path = dir.join(".output.docx.sanitize-1-0.bak");
+        std::fs::write(&output_path, b"original-output").expect("write output");
+        std::fs::write(&victim_path, b"victim-bytes").expect("write victim");
+        std::fs::hard_link(&victim_path, &bak_path).expect("plant hardlink backup");
+
+        let mut warnings = Vec::new();
+        let result = write_staged_and_atomically_replace(
+            &staged_path,
+            &output_path,
+            b"new",
+            &bak_path,
+            &mut warnings,
+        );
+        assert!(
+            result.is_err(),
+            "preplanted hardlink backup must fail: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&victim_path).expect("read victim"),
+            b"victim-bytes"
+        );
+        assert_eq!(
+            std::fs::read(&output_path).expect("read output"),
+            b"original-output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_notes_master_detected_and_stripped_cleanly() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let files: &[(&str, &[u8])] = &[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst/><p:notesMasterIdLst><p:notesMasterId r:id="rId3"/></p:notesMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="notesMasters/notesMaster1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/notesMasters/notesMaster1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><p:notesMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>PROSE_NOTES_MASTER_SENTINEL_9042</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notesMaster>"#,
+            ),
+            (
+                "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+        ];
+        for (name, bytes) in files {
+            writer.start_file(*name, options).expect("start zip file");
+            std::io::Write::write_all(&mut writer, bytes).expect("write zip file");
+        }
+        let cursor = writer.finish().expect("finish zip");
+        let pptx_bytes = cursor.into_inner();
+
+        let scan = scan_outbound_bytes("notes.pptx", &pptx_bytes, &OutboundGateOptions::default());
+        assert!(!scan.passed, "dirty pptx with notesMaster must fail scan");
+        assert!(
+            scan.findings.iter().any(|finding| {
+                finding.category == LeakCategory::PptxSpeakerNotes
+                    && finding
+                        .location
+                        .to_ascii_lowercase()
+                        .contains("notesmaster1.xml")
+            }),
+            "expected PptxSpeakerNotes finding on notesMaster1.xml: {scan:?}"
+        );
+
+        let opts = OoxmlSanitizeOptions::default();
+        let (sanitized, receipt) = sanitize_ooxml_bytes("notes.pptx", &pptx_bytes, &opts)
+            .expect("sanitize pptx with notes master");
+        assert!(
+            receipt.is_clean_export(),
+            "sanitized package should be clean"
+        );
+
+        for removed in [
+            "ppt/notesMasters/notesMaster1.xml",
+            "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+        ] {
+            assert!(
+                !sanitized
+                    .windows(removed.len())
+                    .any(|window| window == removed.as_bytes()),
+                "{removed} should be physically removed"
+            );
+        }
+
+        let sentinel = "PROSE_NOTES_MASTER_SENTINEL_9042";
+        let original_parts: Vec<String> =
+            files.iter().map(|(name, _)| (*name).to_string()).collect();
+        assert_eq!(original_parts.len(), 7, "fixture should contain 7 parts");
+
+        let mut kept_parts: Vec<String> = Vec::new();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(sanitized.as_slice()))
+            .expect("open sanitized zip");
+        for index in 0..archive.len() {
+            let (name, bytes) = {
+                let mut entry = archive.by_index(index).expect("read sanitized zip entry");
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes)
+                    .expect("decompress sanitized zip entry");
+                (entry.name().expect("zip entry name").to_string(), bytes)
+            };
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes()),
+                "sentinel must be absent from kept part {name}"
+            );
+            kept_parts.push(name);
+        }
+        assert!(
+            !sanitized
+                .windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes()),
+            "sentinel must be absent from raw sanitized bytes"
+        );
+        assert!(original_parts
+            .iter()
+            .any(|part| part == "ppt/notesMasters/notesMaster1.xml"));
+        assert!(receipt
+            .removed_parts
+            .iter()
+            .any(|part| part == "ppt/notesMasters/notesMaster1.xml"));
+        assert!(!kept_parts
+            .iter()
+            .any(|part| part == "ppt/notesMasters/notesMaster1.xml"));
+        assert_eq!(
+            original_parts.len(),
+            kept_parts.len() + receipt.removed_parts.len()
+        );
+
+        let mut presentation = String::new();
+        {
+            let mut entry = archive
+                .by_name("ppt/presentation.xml")
+                .expect("presentation.xml should remain");
+            std::io::Read::read_to_string(&mut entry, &mut presentation)
+                .expect("read presentation.xml");
+        }
+        assert!(
+            !presentation.contains("notesMasterIdLst"),
+            "notesMasterIdLst should be removed from presentation.xml"
+        );
+
+        let mut rels = String::new();
+        {
+            let mut entry = archive
+                .by_name("ppt/_rels/presentation.xml.rels")
+                .expect("presentation.xml.rels should remain");
+            std::io::Read::read_to_string(&mut entry, &mut rels)
+                .expect("read presentation.xml.rels");
+        }
+        assert!(
+            !rels.to_ascii_lowercase().contains("notesmaster"),
+            "notesMaster relationship should be removed: {rels}"
+        );
+
+        let mut content_types = String::new();
+        {
+            let mut entry = archive
+                .by_name("[Content_Types].xml")
+                .expect("[Content_Types].xml should remain");
+            std::io::Read::read_to_string(&mut entry, &mut content_types)
+                .expect("read content types");
+        }
+        assert!(
+            !content_types.to_ascii_lowercase().contains("notesmaster"),
+            "notesMaster override should be removed: {content_types}"
+        );
+
+        assert!(archive
+            .by_name("ppt/notesMasters/notesMaster1.xml")
+            .is_err());
+        assert!(archive
+            .by_name("ppt/notesMasters/_rels/notesMaster1.xml.rels")
+            .is_err());
+
+        let extracted = extract_pptx_parts(&sanitized, &DocumentExtractLimits::default())
+            .expect("extract sanitized pptx parts");
+        assert!(extracted.parts.iter().any(|part| {
+            part.part_name == "ppt/slides/slide1.xml" && part.visible_text.contains("Hello")
+        }));
+        assert!(extracted.parts.iter().all(|part| {
+            let lower = part.part_name.to_ascii_lowercase();
+            !lower.contains("notesmaster")
+                && !lower.contains("notesslide")
+                && !lower.contains("comment")
+        }));
     }
 }

@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::outbound_leak_gate::{
-    is_sanitized_export_path, sanitize_ooxml_bytes, scan_outbound_bytes, OoxmlSanitizeOptions,
-    OutboundGateOptions,
+    is_sanitized_export_path, sanitize_ooxml_bytes, scan_outbound_bytes,
+    HiddenContentOutboundPolicy, OoxmlSanitizeOptions, OutboundGateOptions,
 };
 use crate::sheet_projection::{
     edit_spreadsheet_cell_with_backup, ensure_pre_write_backup, load_projection_from_path,
@@ -491,6 +491,26 @@ pub fn execute_writeback_and_export_tx_with_fault(
         })?;
         let logical = logical_name(export_path);
         let sanitize_opts = op.sanitize_options.clone().unwrap_or_default();
+        // Dead Law 5: clean exports must use the strictest hidden-content policy and
+        // enable every strip flag.
+        if !matches!(
+            sanitize_opts.hidden_content_policy,
+            HiddenContentOutboundPolicy::StripAll
+        ) || !sanitize_opts.strip_comments
+            || !sanitize_opts.accept_tracked_revisions
+            || !sanitize_opts.strip_hidden_sheets
+            || !sanitize_opts.strip_external_links
+            || !sanitize_opts.strip_speaker_notes
+            || !sanitize_opts.strip_document_properties
+        {
+            return Err(aborted(
+                &staging_dir,
+                WritebackTxError::SanitizeFailed(
+                    "clean export requires StripAll hidden-content policy with all strip flags enabled"
+                        .to_string(),
+                ),
+            ));
+        }
         let (sanitized, receipt) = sanitize_ooxml_bytes(&logical, &staged_bytes, &sanitize_opts)
             .map_err(|e| aborted(&staging_dir, WritebackTxError::SanitizeFailed(e)))?;
         receipt
@@ -1489,8 +1509,11 @@ mod tests {
         let dir = unique_dir("export_fail");
         let original = dir.join("budget_v1.xlsx");
         let clean = dir.join("budget_v1_clean.xlsx");
-        let synthetic_token = format!("Token: {}{}", "sk_live_", "0123456789abcdefghij1234");
-        let original_bytes = build_budget_xlsx("30", true, Some(&synthetic_token));
+        let original_bytes = build_budget_xlsx(
+            "30",
+            true,
+            Some(concat!("Token: sk", "_live_", "0123456789abcdefghij1234")),
+        );
         fs::write(&original, &original_bytes).unwrap();
 
         let req = tx_request("tx-export-fail", &dir, &original, Some(clean.clone()));

@@ -10,7 +10,8 @@ pub use crate::secret_vault_store::{
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::process::{Command, Stdio};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+pub use zeroize::Zeroizing;
 const CHUNK_SIZE: usize = 32 * 1024;
 const DS_SECRET_OPEN: &str = "{{DS_SECRET:";
 const DS_VAULT_PREFIX: &str = "ds-vault://";
@@ -172,6 +173,22 @@ pub fn scrub_text(input: &str, rules: &[ScrubRule]) -> String {
     out
 }
 
+/// Options describing one scrubbed child-process invocation.
+pub struct ScrubbedCommandOptions<'a> {
+    /// Executable name or path to spawn.
+    pub program: &'a str,
+    /// Command-line arguments passed to the child.
+    pub args: &'a [String],
+    /// Optional working directory for the child process.
+    pub working_dir: Option<&'a std::path::Path>,
+    /// Explicit environment variables applied to the child.
+    pub env_vars: &'a [(String, zeroize::Zeroizing<String>)],
+    /// Environment variable names removed from the inherited environment.
+    pub env_removals: &'a [String],
+    /// Secret scrub rules applied to child stdout and stderr.
+    pub scrub_rules: &'a [ScrubRule],
+}
+
 /// Runs a child process streaming scrubbed stdout/stderr to both sinks.
 /// Returns the exit code (`status.code().unwrap_or(1)`); rejects empty `program`.
 pub fn run_scrubbed_command<W1: std::io::Write + Send, W2: std::io::Write + Send>(
@@ -183,13 +200,37 @@ pub fn run_scrubbed_command<W1: std::io::Write + Send, W2: std::io::Write + Send
     stdout_sink: &mut W1,
     stderr_sink: &mut W2,
 ) -> Result<i32, VaultError> {
-    if program.trim().is_empty() {
+    run_scrubbed_command_with_options(
+        &ScrubbedCommandOptions {
+            program,
+            args,
+            working_dir,
+            env_vars,
+            env_removals: &[],
+            scrub_rules,
+        },
+        stdout_sink,
+        stderr_sink,
+    )
+}
+
+/// Runs a child process described by `options`, streaming scrubbed stdout/stderr
+/// to both sinks. `DIFFSPAN_VAULT_PASSPHRASE` and every non-empty entry in
+/// `env_removals` are removed from the inherited environment before `env_vars`
+/// is applied. Returns the exit code (`status.code().unwrap_or(1)`); rejects
+/// empty `program`.
+pub fn run_scrubbed_command_with_options<W1: std::io::Write + Send, W2: std::io::Write + Send>(
+    options: &ScrubbedCommandOptions<'_>,
+    stdout_sink: &mut W1,
+    stderr_sink: &mut W2,
+) -> Result<i32, VaultError> {
+    if options.program.trim().is_empty() {
         return Err(VaultError::SpawnFailed(
             "program must not be empty".to_owned(),
         ));
     }
-    let mut cmd = Command::new(program);
-    cmd.args(args)
+    let mut cmd = Command::new(options.program);
+    cmd.args(options.args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -200,15 +241,24 @@ pub fn run_scrubbed_command<W1: std::io::Write + Send, W2: std::io::Write + Send
         // Windows Terminal / conhost window (`0x800700e8`) when spawning CLI tools.
         cmd.creation_flags(0x0800_0000);
     }
-    if let Some(dir) = working_dir {
+    if let Some(dir) = options.working_dir {
         cmd.current_dir(dir);
     }
-    for (key, value) in env_vars {
+    cmd.env_remove("DIFFSPAN_VAULT_PASSPHRASE");
+    for name in options.env_removals {
+        if !name.trim().is_empty() {
+            cmd.env_remove(name);
+        }
+    }
+    for (key, value) in options.env_vars {
         cmd.env(key, value.as_str());
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| VaultError::SpawnFailed(format!("{program}: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        VaultError::SpawnFailed(crate::agent_context_guard::redact_host_paths(&format!(
+            "{}: {e}",
+            options.program
+        )))
+    })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -216,11 +266,13 @@ pub fn run_scrubbed_command<W1: std::io::Write + Send, W2: std::io::Write + Send
             "child output pipe unavailable".to_owned(),
         ));
     };
-    let max_secret_len = scrub_rules
+    let max_secret_len = options
+        .scrub_rules
         .iter()
         .map(|r| r.secret.len())
         .max()
         .unwrap_or(0);
+    let scrub_rules = options.scrub_rules;
     let (out_sink, err_sink) = (&mut *stdout_sink, &mut *stderr_sink);
     let (out_res, err_res) = std::thread::scope(|scope| {
         let out = scope.spawn(move || {
@@ -231,12 +283,44 @@ pub fn run_scrubbed_command<W1: std::io::Write + Send, W2: std::io::Write + Send
         });
         (out.join(), err.join())
     });
-    let status = child
-        .wait()
-        .map_err(|e| VaultError::IoError(format!("wait child process: {e}")))?;
+    let status = child.wait().map_err(|e| {
+        VaultError::IoError(crate::agent_context_guard::redact_host_paths(&format!(
+            "wait child process: {e}"
+        )))
+    })?;
     join_stream(out_res, "stdout")?;
     join_stream(err_res, "stderr")?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Compatibility wrapper around [`run_scrubbed_command_with_options`] that
+/// adds explicit environment removals.
+#[allow(clippy::too_many_arguments)]
+pub fn run_scrubbed_command_with_env_removals<
+    W1: std::io::Write + Send,
+    W2: std::io::Write + Send,
+>(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&std::path::Path>,
+    env_vars: &[(String, zeroize::Zeroizing<String>)],
+    env_removals: &[String],
+    scrub_rules: &[ScrubRule],
+    stdout_sink: &mut W1,
+    stderr_sink: &mut W2,
+) -> Result<i32, VaultError> {
+    run_scrubbed_command_with_options(
+        &ScrubbedCommandOptions {
+            program,
+            args,
+            working_dir,
+            env_vars,
+            env_removals,
+            scrub_rules,
+        },
+        stdout_sink,
+        stderr_sink,
+    )
 }
 
 fn sort_scrub_rules(rules: &mut [ScrubRule]) {
@@ -352,9 +436,11 @@ fn stream_scrubbed<R: Read, W: Write>(
     );
     let mut carry: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     loop {
-        let read = reader
-            .read(chunk.as_mut_slice())
-            .map_err(|e| VaultError::IoError(format!("read child {label}: {e}")))?;
+        let read = reader.read(chunk.as_mut_slice()).map_err(|e| {
+            VaultError::IoError(crate::agent_context_guard::redact_host_paths(&format!(
+                "read child {label}: {e}"
+            )))
+        })?;
         if read == 0 {
             break;
         }
@@ -369,8 +455,11 @@ fn stream_scrubbed<R: Read, W: Write>(
     if !carry.is_empty() {
         emit_scrubbed(carry.as_slice(), rules, sink, label)?;
     } else {
-        sink.flush()
-            .map_err(|e| VaultError::IoError(format!("flush child {label} sink: {e}")))?;
+        sink.flush().map_err(|e| {
+            VaultError::IoError(crate::agent_context_guard::redact_host_paths(&format!(
+                "flush child {label} sink: {e}"
+            )))
+        })?;
     }
     Ok(())
 }
@@ -434,10 +523,169 @@ fn emit_scrubbed<W: Write>(
 ) -> Result<(), VaultError> {
     let mut text = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
     let scrubbed = Zeroizing::new(scrub_text(text.as_str(), rules));
-    sink.write_all(scrubbed.as_bytes())
-        .map_err(|e| VaultError::IoError(format!("write child {label} sink: {e}")))?;
-    sink.flush()
-        .map_err(|e| VaultError::IoError(format!("flush child {label} sink: {e}")))?;
+    sink.write_all(scrubbed.as_bytes()).map_err(|e| {
+        VaultError::IoError(crate::agent_context_guard::redact_host_paths(&format!(
+            "write child {label} sink: {e}"
+        )))
+    })?;
+    sink.flush().map_err(|e| {
+        VaultError::IoError(crate::agent_context_guard::redact_host_paths(&format!(
+            "flush child {label} sink: {e}"
+        )))
+    })?;
     text.zeroize();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn inherited_var() -> Option<String> {
+        const CANDIDATES: &[&str] = &[
+            "USERPROFILE",
+            "HOME",
+            "COMPUTERNAME",
+            "USERDOMAIN",
+            "LOGNAME",
+            "USER",
+            "HOSTNAME",
+            "SHELL",
+        ];
+        let mut selected = None;
+        for name in CANDIDATES {
+            if std::env::var_os(*name)
+                .map(|value| !value.is_empty())
+                .unwrap_or(false)
+            {
+                selected = Some((*name).to_owned());
+                break;
+            }
+        }
+        selected
+    }
+
+    #[test]
+    fn env_removals_strips_inherited_variable() {
+        let Some(var) = inherited_var() else {
+            return;
+        };
+        let inherited = std::env::var(&var).unwrap_or_default();
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd".to_owned(),
+                vec![
+                    "/c".to_owned(),
+                    format!("if defined {var} (echo VAL=%{var}%) else (echo VAL=)"),
+                ],
+            )
+        } else {
+            (
+                "sh".to_owned(),
+                vec![
+                    "-c".to_owned(),
+                    format!("printf \"VAL=%s\\n\" \"${{{var}:-}}\""),
+                ],
+            )
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let options = ScrubbedCommandOptions {
+            program: &program,
+            args: &args,
+            working_dir: None,
+            env_vars: &[],
+            env_removals: std::slice::from_ref(&var),
+            scrub_rules: &[],
+        };
+        let code = run_scrubbed_command_with_options(&options, &mut stdout, &mut stderr)
+            .expect("child should spawn");
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&stdout).into_owned();
+        assert!(
+            text.lines().any(|line| line.trim() == "VAL="),
+            "expected stripped variable to print `VAL=`, got {text:?}"
+        );
+        if !inherited.is_empty() {
+            assert!(
+                !text.contains(&inherited),
+                "inherited value leaked into child output: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_env_var_overrides_removal_and_scrubs_output() {
+        let var = "DIFFSPAN_P73_TEST_VAR".to_owned();
+        let secret = format!("{}_{}_{}", "sec", "p73", "override_99");
+        let env_vars = vec![(var.clone(), Zeroizing::new(secret.clone()))];
+        let env_removals = vec![var.clone()];
+        let scrub_rules = vec![ScrubRule {
+            key_name: "TEST_VAR".to_owned(),
+            secret: Zeroizing::new(secret.clone()),
+        }];
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd".to_owned(),
+                vec!["/c".to_owned(), format!("echo VAL=%{var}%")],
+            )
+        } else {
+            (
+                "sh".to_owned(),
+                vec![
+                    "-c".to_owned(),
+                    format!("printf \"VAL=%s\\n\" \"${{{var}:-}}\""),
+                ],
+            )
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let options = ScrubbedCommandOptions {
+            program: &program,
+            args: &args,
+            working_dir: None,
+            env_vars: &env_vars,
+            env_removals: &env_removals,
+            scrub_rules: &scrub_rules,
+        };
+        let code = run_scrubbed_command_with_options(&options, &mut stdout, &mut stderr)
+            .expect("child should spawn");
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&stdout).into_owned();
+        assert!(
+            text.contains("VAL=[MASKED:TEST_VAR]"),
+            "expected masked value in output, got {text:?}"
+        );
+        assert!(
+            !text.contains(&secret),
+            "raw secret leaked into child output: {text:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_failed_redacts_host_home_path() {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        let Some(home) = home else {
+            return;
+        };
+        let home_text = home.to_string_lossy().into_owned();
+        if home_text.is_empty() {
+            return;
+        }
+        let missing_binary = home.join("diffspan-p73-missing-binary-does-not-exist");
+        let missing_text = missing_binary.to_string_lossy().into_owned();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let error =
+            run_scrubbed_command(&missing_text, &[], None, &[], &[], &mut stdout, &mut stderr)
+                .expect_err("spawn of a missing binary must fail");
+        let message = error.to_string();
+        assert!(
+            !message.contains(&home_text),
+            "error displayed raw home path: {message}"
+        );
+    }
 }

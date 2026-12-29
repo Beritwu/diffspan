@@ -1010,7 +1010,51 @@ pub fn try_extract_pdf_pages_with_ocr(
     limits: &DocumentExtractLimits,
     ocr_config: &crate::ocr::OcrConfig,
 ) -> Result<Vec<PdfPage>, DocumentExtractError> {
-    let pages = extract_pdf_pages_impl(data, limits, ocr_config)?;
+    let pages = extract_pdf_pages_impl(data, limits, ocr_config, false)?;
+    if pages.is_empty() {
+        return Err(DocumentExtractError::InvalidContainer(
+            "PDF contains no extractable pages".to_string(),
+        ));
+    }
+    Ok(pages)
+}
+
+fn apply_hybrid_image_ocr_result(
+    text: &mut String,
+    ocr_result: Result<String, crate::ocr::OcrError>,
+) -> Option<String> {
+    match ocr_result {
+        Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+            text.push('\n');
+            text.push_str(ocr_text.trim());
+            None
+        }
+        Ok(_) => None,
+        Err(ocr_err) => Some(crate::ocr::sanitize_diagnostic_message(&format!(
+            "hybrid PDF page embedded image OCR unavailable or failed: {ocr_err}"
+        ))),
+    }
+}
+
+/// Extracts pages from a PDF, inspecting embedded images even when a page
+/// already has an extracted text layer.
+///
+/// Behaves like [`try_extract_pdf_pages_with_ocr`] but additionally runs OCR
+/// over embedded images on pages that already contain text. Recognized OCR
+/// text is appended to the existing text layer.
+///
+/// When a page already has a non-empty text layer and embedded-image OCR
+/// succeeds with empty text (confirming a decorative or non-text image such as
+/// a logo or photo), the page remains decodable. OCR failures, image extraction
+/// failures, and unextracted visual XObjects still fail closed by marking the
+/// page undecodable with a diagnostic. The existing text layer is kept in all
+/// cases.
+pub fn try_extract_pdf_pages_with_hybrid_ocr(
+    data: &[u8],
+    limits: &DocumentExtractLimits,
+    ocr_config: &crate::ocr::OcrConfig,
+) -> Result<Vec<PdfPage>, DocumentExtractError> {
+    let pages = extract_pdf_pages_impl(data, limits, ocr_config, true)?;
     if pages.is_empty() {
         return Err(DocumentExtractError::InvalidContainer(
             "PDF contains no extractable pages".to_string(),
@@ -1707,6 +1751,7 @@ fn extract_pdf_pages_impl(
     data: &[u8],
     limits: &DocumentExtractLimits,
     ocr_config: &crate::ocr::OcrConfig,
+    ocr_hybrid_images: bool,
 ) -> Result<Vec<PdfPage>, DocumentExtractError> {
     if !data.windows(5).any(|w| w == b"%PDF-") {
         return Err(DocumentExtractError::InvalidContainer(
@@ -1770,7 +1815,7 @@ fn extract_pdf_pages_impl(
     for page_index in 0..pages_to_read {
         let remaining = limits.max_uncompressed_bytes.saturating_sub(total_budget);
         let page_result = catch_unwind(AssertUnwindSafe(
-            || -> Result<(String, usize), Option<String>> {
+            || -> Result<(String, usize, bool, Option<String>), Option<String>> {
                 let stream_bytes = verify_page_streams(&doc, page_index, remaining)
                     .map_err(|_| Some("failed to verify PDF page streams".to_string()))?;
                 let content = doc.get_page_content_data(page_index).map_err(|error| {
@@ -1848,18 +1893,47 @@ fn extract_pdf_pages_impl(
                             ))));
                         }
                     }
+                    return Ok((text.trim_end().to_string(), page_bytes, false, None));
                 }
-                Ok((text.trim_end().to_string(), page_bytes))
+                if ocr_hybrid_images {
+                    let mut diagnostic: Option<String> = None;
+                    match doc.extract_images(page_index) {
+                        Ok(images) if !images.is_empty() => {
+                            diagnostic = apply_hybrid_image_ocr_result(
+                                &mut text,
+                                crate::ocr::ocr_pdf_images(&images, ocr_config),
+                            );
+                        }
+                        Ok(_) => {
+                            if content_stream_has_unextracted_visuals(&content) {
+                                diagnostic = Some(
+                                    "hybrid PDF page contains unextracted visual/image XObject"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            diagnostic = Some(crate::ocr::sanitize_diagnostic_message(&format!(
+                                "hybrid PDF page image extraction failed: {err}"
+                            )));
+                        }
+                    }
+                    if let Some(message) = diagnostic {
+                        return Ok((text.trim_end().to_string(), page_bytes, true, Some(message)));
+                    }
+                    return Ok((text.trim_end().to_string(), page_bytes, false, None));
+                }
+                Ok((text.trim_end().to_string(), page_bytes, false, None))
             },
         ));
         match page_result {
-            Ok(Ok((text, used))) => {
+            Ok(Ok((text, used, undecodable, diagnostic))) => {
                 total_budget = total_budget.saturating_add(used);
                 pages.push(PdfPage {
                     scope: format!("page:{}", page_index + 1),
                     text,
-                    undecodable: false,
-                    diagnostic: None,
+                    undecodable,
+                    diagnostic,
                 });
             }
             Ok(Err(diagnostic)) => pages.push(PdfPage {
@@ -3893,6 +3967,101 @@ mod tests {
         assert!(pages[0].text.is_empty(), "OCR text: {:?}", pages[0].text);
     }
 
+    fn build_hybrid_text_and_image_pdf(text: &str, rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let compressed = zlib_compress(rgb);
+        let content = format!(
+            "BT /F1 12 Tf 72 700 Td ({text}) Tj ET\nq {width} 0 0 {height} 50 500 cm /Im1 Do Q"
+        );
+
+        let mut objects: Vec<Vec<u8>> = Vec::new();
+        objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        objects.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+        objects.push(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        );
+
+        let mut image = Vec::new();
+        image.extend_from_slice(
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        image.extend_from_slice(&compressed);
+        image.extend_from_slice(b"\nendstream");
+        objects.push(image);
+
+        let mut content_obj = Vec::new();
+        content_obj
+            .extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+        content_obj.extend_from_slice(content.as_bytes());
+        content_obj.extend_from_slice(b"\nendstream");
+        objects.push(content_obj);
+
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+
+        let xref_at = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_at
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn hybrid_pdf_preserves_text_layer_when_embedded_image_ocr_fails() {
+        let limits = DocumentExtractLimits::default();
+        let (rgb, width, height) = render_ascii_banner_rgb("HYBRID");
+        let hybrid = build_hybrid_text_and_image_pdf("Hybrid Text Layer", &rgb, width, height);
+
+        let ocr = crate::ocr::OcrConfig {
+            model_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("missing-ocr-models-for-test")
+                .into(),
+            ..Default::default()
+        };
+
+        let pages = try_extract_pdf_pages_with_hybrid_ocr(&hybrid, &limits, &ocr)
+            .expect("hybrid extraction should return the page");
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].undecodable);
+        assert!(pages[0].diagnostic.is_some());
+        assert!(
+            pages[0].text.contains("Hybrid Text Layer"),
+            "hybrid text: {:?}",
+            pages[0].text
+        );
+
+        let legacy_pages = try_extract_pdf_pages_with_ocr(&hybrid, &limits, &ocr)
+            .expect("legacy extraction should return the page");
+        assert_eq!(legacy_pages.len(), 1);
+        assert!(!legacy_pages[0].undecodable);
+        assert!(
+            legacy_pages[0].text.contains("Hybrid Text Layer"),
+            "legacy text: {:?}",
+            legacy_pages[0].text
+        );
+    }
+
     #[test]
     fn scanned_pdf_with_local_ocr_models_detects_equivalence_and_diff() {
         let Some(model_dir) =
@@ -4199,5 +4368,77 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn hybrid_pdf_decorative_image_with_text_layer_remains_decodable() {
+        let mut text = "Quarterly Report".to_string();
+        assert!(apply_hybrid_image_ocr_result(&mut text, Ok(String::new())).is_none());
+        assert_eq!(text, "Quarterly Report");
+
+        let mut text = "Quarterly Report".to_string();
+        assert!(apply_hybrid_image_ocr_result(&mut text, Ok("Stamp".to_string())).is_none());
+        assert_eq!(text, "Quarterly Report\nStamp");
+
+        let mut text = String::new();
+        let diagnostic = apply_hybrid_image_ocr_result(
+            &mut text,
+            Err(crate::ocr::OcrError::ModelsNotFound("missing".to_string())),
+        );
+        assert!(diagnostic
+            .as_deref()
+            .map(|message| message.contains("unavailable or failed"))
+            .unwrap_or(false));
+        assert!(text.is_empty());
+
+        let blank_rgb = vec![255u8; 64 * 64 * 3];
+        let pdf = build_hybrid_text_and_image_pdf("Quarterly Report", &blank_rgb, 64, 64);
+
+        let missing_dir = std::env::temp_dir().join(format!(
+            "diffspan-missing-ocr-models-{}",
+            std::process::id()
+        ));
+        let missing_config = crate::ocr::OcrConfig {
+            model_dir: Some(missing_dir),
+            ..Default::default()
+        };
+        let pages = try_extract_pdf_pages_with_hybrid_ocr(
+            &pdf,
+            &DocumentExtractLimits::default(),
+            &missing_config,
+        )
+        .expect("hybrid PDF extraction with missing OCR models should succeed");
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].undecodable);
+        assert!(pages[0].diagnostic.is_some());
+        assert!(pages[0].text.contains("Quarterly Report"));
+
+        let candidate_dirs = [
+            std::env::var_os("DIFFSPAN_OCR_MODEL_DIR").map(std::path::PathBuf::from),
+            Some(std::path::PathBuf::from(
+                "../../../../scratch/p1b-ocr-models",
+            )),
+        ];
+        let model_dir = candidate_dirs.into_iter().flatten().find(|dir| {
+            dir.join(crate::ocr::DETECTION_MODEL_FILENAME).is_file()
+                && dir.join(crate::ocr::RECOGNITION_MODEL_FILENAME).is_file()
+        });
+        let Some(model_dir) = model_dir else {
+            return;
+        };
+        let ocr_config = crate::ocr::OcrConfig {
+            model_dir: Some(model_dir),
+            ..Default::default()
+        };
+        let pages = try_extract_pdf_pages_with_hybrid_ocr(
+            &pdf,
+            &DocumentExtractLimits::default(),
+            &ocr_config,
+        )
+        .expect("hybrid PDF extraction with local OCR models should succeed");
+        assert_eq!(pages.len(), 1);
+        assert!(!pages[0].undecodable);
+        assert!(pages[0].diagnostic.is_none());
+        assert!(pages[0].text.contains("Quarterly Report"));
     }
 }

@@ -5,7 +5,9 @@
 
 use crate::proof_bundle::{MaskingPolicy, ProofBundle};
 use diff_formats::archive::ArchiveLimits;
+use diff_formats::ocr::OcrConfig;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Category of a potential outbound data leak.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,81 @@ pub enum LeakCategory {
     XlsxFormulaOverwritten,
     /// Archive member not scanned because a budget was exhausted.
     UncoveredArchiveBudget,
+    /// Unresolved legacy (`xl/comments*.xml`) or threaded
+    /// (`xl/threadedComments/*.xml`) comment left inside an XLSX workbook.
+    XlsxUncleanedComment,
+    /// Speaker notes left inside a PPTX presentation
+    /// (`ppt/notesSlides/notesSlide*.xml`).
+    PptxSpeakerNotes,
+    /// Legacy (`ppt/comments/comment*.xml`) or modern
+    /// (`ppt/comments/modernComment_*.xml` / `p188:`) comment left inside a PPTX
+    /// presentation.
+    PptxUncleanedComment,
+    /// Unknown binary, encrypted or corrupt container, macro-enabled workbook or
+    /// presentation (`.xlsm`/`.pptm`), or another unextractable/incomplete coverage
+    /// format.
+    UnsupportedOrUnverifiedFormat,
+}
+impl LeakCategory {
+    /// Stable snake_case identifier for the leak category.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PrivateKeyPem => "private_key_pem",
+            Self::ApiSecretOrToken => "api_secret_or_token",
+            Self::ChineseNationalId => "chinese_national_id",
+            Self::BankCardLuhn => "bank_card_luhn",
+            Self::SensitivePii => "sensitive_pii",
+            Self::PhoneNumber => "phone_number",
+            Self::LocalMachinePath => "local_machine_path",
+            Self::DocxUncleanedComment => "docx_uncleaned_comment",
+            Self::DocxTrackedRevision => "docx_tracked_revision",
+            Self::XlsxHiddenSheet => "xlsx_hidden_sheet",
+            Self::XlsxExternalWorkbookRef => "xlsx_external_workbook_ref",
+            Self::XlsxFormulaOverwritten => "xlsx_formula_overwritten",
+            Self::UncoveredArchiveBudget => "uncovered_archive_budget",
+            Self::XlsxUncleanedComment => "xlsx_uncleaned_comment",
+            Self::PptxSpeakerNotes => "pptx_speaker_notes",
+            Self::PptxUncleanedComment => "pptx_uncleaned_comment",
+            Self::UnsupportedOrUnverifiedFormat => "unsupported_or_unverified_format",
+        }
+    }
+    /// Risk severity assigned to the leak category.
+    pub fn severity(&self) -> LeakSeverity {
+        match self {
+            Self::PrivateKeyPem
+            | Self::ApiSecretOrToken
+            | Self::ChineseNationalId
+            | Self::BankCardLuhn
+            | Self::XlsxFormulaOverwritten => LeakSeverity::Critical,
+            Self::SensitivePii
+            | Self::PhoneNumber
+            | Self::DocxUncleanedComment
+            | Self::DocxTrackedRevision
+            | Self::XlsxHiddenSheet
+            | Self::XlsxExternalWorkbookRef
+            | Self::XlsxUncleanedComment
+            | Self::PptxSpeakerNotes
+            | Self::PptxUncleanedComment
+            | Self::UncoveredArchiveBudget
+            | Self::UnsupportedOrUnverifiedFormat => LeakSeverity::High,
+            Self::LocalMachinePath => LeakSeverity::Medium,
+        }
+    }
+    /// Returns `true` only for strip-eligible hidden-content categories
+    /// (comments, tracked revisions, hidden sheets, external links, speaker notes).
+    /// Never returns `true` for credentials, PII, local paths, formulas, macros, or uncovered formats.
+    pub fn is_hidden_content_category(&self) -> bool {
+        matches!(
+            self,
+            Self::DocxUncleanedComment
+                | Self::DocxTrackedRevision
+                | Self::XlsxHiddenSheet
+                | Self::XlsxUncleanedComment
+                | Self::XlsxExternalWorkbookRef
+                | Self::PptxSpeakerNotes
+                | Self::PptxUncleanedComment
+        )
+    }
 }
 /// Severity assigned to an [`OutboundLeakFinding`].
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -73,6 +150,15 @@ pub struct OutboundGateOptions {
     pub baseline_xlsx_bytes: Option<Vec<u8>>,
     /// Field-level masking policy shared with the proof bundle.
     pub masking_policy: MaskingPolicy,
+    /// Optional directory containing OCR model assets.
+    #[serde(default)]
+    pub ocr_model_dir: Option<PathBuf>,
+    /// Optional maximum pixel count processed per OCR image.
+    #[serde(default)]
+    pub ocr_max_image_pixels: Option<usize>,
+    /// Optional maximum number of images processed per page.
+    #[serde(default)]
+    pub ocr_max_images_per_page: Option<usize>,
 }
 impl Default for OutboundGateOptions {
     fn default() -> Self {
@@ -84,7 +170,31 @@ impl Default for OutboundGateOptions {
                 sensitive_markers: Vec::new(),
                 authorized_ref_token: String::new(),
             },
+            ocr_model_dir: None,
+            ocr_max_image_pixels: None,
+            ocr_max_images_per_page: None,
         }
+    }
+}
+impl OutboundGateOptions {
+    /// Build an [`OcrConfig`] from the OCR fields of this configuration.
+    ///
+    /// Starts from the default OCR configuration and overrides only fields that
+    /// are explicitly set. `Some(0)` is defensively clamped to `1` for both
+    /// `ocr_max_image_pixels` and `ocr_max_images_per_page` so downstream OCR
+    /// limits are always positive.
+    pub fn to_ocr_config(&self) -> OcrConfig {
+        let mut config = OcrConfig::default();
+        if let Some(model_dir) = &self.ocr_model_dir {
+            config.model_dir = Some(model_dir.clone());
+        }
+        if let Some(max_image_pixels) = self.ocr_max_image_pixels {
+            config.max_image_pixels = max_image_pixels.max(1) as u64;
+        }
+        if let Some(max_images_per_page) = self.ocr_max_images_per_page {
+            config.max_images_per_page = max_images_per_page.max(1);
+        }
+        config
     }
 }
 /// Result of running the outbound leak gate over one target.
@@ -181,5 +291,106 @@ mod tests {
         assert_eq!(mask_secret_excerpt("abc123"), "<REDACTED>");
         assert_eq!(mask_secret_excerpt("sk-abcdefghijk"), "sk***jk");
         assert_eq!(mask_secret_excerpt("密钥令牌abcd"), "密钥***cd");
+    }
+    #[test]
+    fn ocr_config_and_new_leak_categories_are_consistent() {
+        let options = OutboundGateOptions::default();
+        assert!(options.ocr_model_dir.is_none());
+        let default_ocr = options.to_ocr_config();
+        let expected_ocr = OcrConfig::default();
+        assert_eq!(default_ocr.model_dir, expected_ocr.model_dir);
+        assert_eq!(default_ocr.max_image_pixels, expected_ocr.max_image_pixels);
+        assert_eq!(
+            default_ocr.max_images_per_page,
+            expected_ocr.max_images_per_page
+        );
+        let configured = OutboundGateOptions {
+            ocr_model_dir: Some(PathBuf::from("models/ocr")),
+            ocr_max_image_pixels: Some(1_000_000),
+            ocr_max_images_per_page: Some(4),
+            ..OutboundGateOptions::default()
+        };
+        let ocr = configured.to_ocr_config();
+        assert_eq!(ocr.model_dir, Some(PathBuf::from("models/ocr")));
+        assert_eq!(ocr.max_image_pixels, 1_000_000);
+        assert_eq!(ocr.max_images_per_page, 4);
+        assert_eq!(
+            LeakCategory::XlsxUncleanedComment.name(),
+            "xlsx_uncleaned_comment"
+        );
+        assert_eq!(
+            LeakCategory::XlsxUncleanedComment.severity(),
+            LeakSeverity::High
+        );
+        assert_eq!(LeakCategory::PptxSpeakerNotes.name(), "pptx_speaker_notes");
+        assert_eq!(
+            LeakCategory::PptxSpeakerNotes.severity(),
+            LeakSeverity::High
+        );
+        assert_eq!(
+            LeakCategory::PptxUncleanedComment.name(),
+            "pptx_uncleaned_comment"
+        );
+        assert_eq!(
+            LeakCategory::PptxUncleanedComment.severity(),
+            LeakSeverity::High
+        );
+        assert_eq!(
+            LeakCategory::UnsupportedOrUnverifiedFormat.name(),
+            "unsupported_or_unverified_format"
+        );
+        assert_eq!(
+            LeakCategory::UnsupportedOrUnverifiedFormat.severity(),
+            LeakSeverity::High
+        );
+    }
+    #[test]
+    fn hidden_content_category_matches_only_strip_eligible_variants() {
+        let hidden = [
+            LeakCategory::DocxUncleanedComment,
+            LeakCategory::DocxTrackedRevision,
+            LeakCategory::XlsxHiddenSheet,
+            LeakCategory::XlsxUncleanedComment,
+            LeakCategory::XlsxExternalWorkbookRef,
+            LeakCategory::PptxSpeakerNotes,
+            LeakCategory::PptxUncleanedComment,
+        ];
+        for category in &hidden {
+            assert!(
+                category.is_hidden_content_category(),
+                "expected hidden-content category: {}",
+                category.name()
+            );
+        }
+        let non_hidden = [
+            LeakCategory::PrivateKeyPem,
+            LeakCategory::ApiSecretOrToken,
+            LeakCategory::ChineseNationalId,
+            LeakCategory::BankCardLuhn,
+            LeakCategory::SensitivePii,
+            LeakCategory::PhoneNumber,
+            LeakCategory::LocalMachinePath,
+            LeakCategory::XlsxFormulaOverwritten,
+            LeakCategory::UncoveredArchiveBudget,
+            LeakCategory::UnsupportedOrUnverifiedFormat,
+        ];
+        for category in &non_hidden {
+            assert!(
+                !category.is_hidden_content_category(),
+                "did not expect hidden-content category: {}",
+                category.name()
+            );
+        }
+    }
+    #[test]
+    fn to_ocr_config_clamps_zero_limits_to_one() {
+        let options = OutboundGateOptions {
+            ocr_max_image_pixels: Some(0),
+            ocr_max_images_per_page: Some(0),
+            ..OutboundGateOptions::default()
+        };
+        let ocr = options.to_ocr_config();
+        assert_eq!(ocr.max_image_pixels, 1);
+        assert_eq!(ocr.max_images_per_page, 1);
     }
 }

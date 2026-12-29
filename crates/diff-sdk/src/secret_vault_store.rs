@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Generate, Payload};
@@ -39,6 +40,8 @@ const MAX_T_COST: u32 = 16;
 const MAX_P_COST: u32 = 16;
 const INSECURE_KEYFILE_ENV: &str = "DIFFSPAN_ALLOW_INSECURE_KEYFILE";
 const KEYRING_FALLBACK_DIR_ENV: &str = "DIFFSPAN_KEYRING_FALLBACK_DIR";
+
+static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 type Key32 = Zeroizing<[u8; 32]>;
 
@@ -71,19 +74,20 @@ pub enum VaultError {
 
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyInitialized(p) => write!(f, "vault already initialized: {}", p.display()),
-            Self::NotInitialized(p) => write!(f, "vault not initialized: {}", p.display()),
-            Self::InvalidKeyName(k) => write!(f, "invalid secret key name: {k}"),
-            Self::ParseError(m) => write!(f, "vault parse error: {m}"),
-            Self::MissingSecret(k) => write!(f, "secret not found: {k}"),
-            Self::AuthenticationFailed => f.write_str("vault authentication failed"),
-            Self::CryptoError(m) => write!(f, "vault crypto error: {m}"),
-            Self::KeyringError(m) => write!(f, "vault keyring error: {m}"),
-            Self::SymlinkRefused(p) => write!(f, "refusing symbolic link: {}", p.display()),
-            Self::SpawnFailed(m) => write!(f, "vault key provider spawn failed: {m}"),
-            Self::IoError(m) => write!(f, "vault I/O error: {m}"),
-        }
+        let message = match self {
+            Self::AlreadyInitialized(p) => format!("vault already initialized: {}", p.display()),
+            Self::NotInitialized(p) => format!("vault not initialized: {}", p.display()),
+            Self::InvalidKeyName(k) => format!("invalid secret key name: {k}"),
+            Self::ParseError(m) => format!("vault parse error: {m}"),
+            Self::MissingSecret(k) => format!("secret not found: {k}"),
+            Self::AuthenticationFailed => "vault authentication failed".to_owned(),
+            Self::CryptoError(m) => format!("vault crypto error: {m}"),
+            Self::KeyringError(m) => format!("vault keyring error: {m}"),
+            Self::SymlinkRefused(p) => format!("refusing symbolic link: {}", p.display()),
+            Self::SpawnFailed(m) => format!("vault key provider spawn failed: {m}"),
+            Self::IoError(m) => format!("vault I/O error: {m}"),
+        };
+        f.write_str(&crate::agent_context_guard::redact_host_paths(&message))
     }
 }
 impl std::error::Error for VaultError {}
@@ -168,6 +172,7 @@ pub struct SecretVault {
     vault_path: PathBuf,
     kdf_params: VaultKdfParams,
     entries: BTreeMap<String, String>,
+    last_disk_revision: Option<crate::ContentRevision>,
 }
 impl Drop for SecretVault {
     fn drop(&mut self) {
@@ -189,10 +194,11 @@ impl SecretVault {
         if refuse_symlink(&vault_path)? {
             return Err(VaultError::AlreadyInitialized(vault_path));
         }
-        let vault = Self {
+        let mut vault = Self {
             vault_path,
             kdf_params: kdf,
             entries: BTreeMap::new(),
+            last_disk_revision: None,
         };
         vault.save(provider, true)?;
         Ok(vault)
@@ -200,15 +206,18 @@ impl SecretVault {
     /// Opens and authenticates an existing vault in `vault_dir`.
     pub fn open(vault_dir: &Path, provider: &VaultKeyProvider) -> Result<Self, VaultError> {
         prepare_dir(vault_dir, false)?;
+        cleanup_orphan_vault_tmps(vault_dir);
         let vault_path = vault_dir.join(VAULT_FILE_NAME);
         match fs::symlink_metadata(&vault_path) {
-            Ok(m) if m.file_type().is_symlink() => {
+            Ok(m) if m.file_type().is_symlink() || is_reparse_point(&m) => {
                 return Err(VaultError::SymlinkRefused(vault_path))
             }
             Ok(m) if !m.is_file() => {
                 return Err(VaultError::ParseError(format!(
                     "not a regular file: {}",
-                    vault_path.display()
+                    crate::agent_context_guard::redact_host_paths(
+                        &vault_path.display().to_string()
+                    )
                 )))
             }
             Ok(_) => {}
@@ -218,50 +227,13 @@ impl SecretVault {
             Err(e) => return Err(io_err(&vault_path, e)),
         }
         let data = fs::read(&vault_path).map_err(|e| io_err(&vault_path, e))?;
-        if data.len() < HEADER_LEN {
-            return Err(VaultError::ParseError("truncated vault header".into()));
-        }
-        let (header, ciphertext) = data.split_at(HEADER_LEN);
-        let parsed = ParsedHeader::parse(header);
-        if (parsed.mode != MODE_PASSPHRASE && parsed.mode != MODE_MASTER)
-            || provider_mode(provider) != parsed.mode
-            || parsed.kdf.validate().is_err()
-        {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let key = match derive_key(provider, &parsed.salt, &parsed.kdf, parsed.mode, false) {
-            Ok(key) => key,
-            Err(VaultError::CryptoError(_)) => return Err(VaultError::AuthenticationFailed),
-            Err(e) => return Err(e),
-        };
-        let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        let nonce = XNonce::from(parsed.nonce);
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad: header,
-                    },
-                )
-                .map_err(|_| VaultError::AuthenticationFailed)?,
-        );
-        if &parsed.magic != MAGIC
-            || parsed.version != VERSION
-            || u32::try_from(ciphertext.len()).ok() != Some(parsed.ct_len)
-        {
-            return Err(VaultError::ParseError(
-                "unsupported or inconsistent vault header".into(),
-            ));
-        }
-        let entries: BTreeMap<String, String> = serde_json::from_slice(plaintext.as_slice())
-            .map_err(|e| VaultError::ParseError(format!("invalid vault payload: {e}")))?;
+        let revision = crate::ContentRevision::of_bytes(&data);
+        let (parsed, entries) = decrypt_vault_bytes(&data, provider)?;
         Ok(Self {
             vault_path,
             kdf_params: parsed.kdf,
             entries,
+            last_disk_revision: Some(revision),
         })
     }
     /// Validates `key`, stores `value`, and atomically rewrites the vault.
@@ -320,44 +292,270 @@ impl SecretVault {
             .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
             .collect()
     }
-    fn save(&self, provider: &VaultKeyProvider, create_key: bool) -> Result<(), VaultError> {
-        self.kdf_params
+    /// Re-encrypts the vault under `new_provider` and `new_kdf` atomically.
+    ///
+    /// The new ciphertext is written to a unique staged file, read back and
+    /// decrypted for verification, and only then atomically replaces the
+    /// existing vault file. Any validation, staging, or verification failure
+    /// leaves the existing vault file and KDF parameters untouched.
+    pub fn rotate_key(
+        &mut self,
+        new_provider: &VaultKeyProvider,
+        new_kdf: VaultKdfParams,
+    ) -> Result<(), VaultError> {
+        self.rotate_key_checked(None, new_provider, new_kdf, false)
+    }
+    /// Re-encrypts the vault under `new_provider` and `new_kdf` atomically,
+    /// rejecting equivalent key providers (when `current_provider` is given),
+    /// silent KDF parameter downgrades (unless `allow_kdf_downgrade` is `true`),
+    /// and concurrent on-disk modifications detected via `ContentRevision`.
+    pub fn rotate_key_checked(
+        &mut self,
+        current_provider: Option<&VaultKeyProvider>,
+        new_provider: &VaultKeyProvider,
+        new_kdf: VaultKdfParams,
+        allow_kdf_downgrade: bool,
+    ) -> Result<(), VaultError> {
+        new_kdf
             .validate()
             .map_err(|m| VaultError::CryptoError(m.to_owned()))?;
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&self.entries)
-                .map_err(|e| VaultError::CryptoError(format!("encode vault payload: {e}")))?,
-        );
-        let ct_len = plaintext
-            .len()
-            .checked_add(TAG_LEN)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| VaultError::CryptoError("vault payload is too large".into()))?;
-        let salt_source = XNonce::generate();
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&salt_source.as_slice()[..16]);
-        let nonce = XNonce::generate();
-        let mut nonce_bytes = [0u8; 24];
-        nonce_bytes.copy_from_slice(nonce.as_slice());
-        let mode = provider_mode(provider);
-        let key = derive_key(provider, &salt, &self.kdf_params, mode, create_key)?;
-        let header = build_header(mode, &self.kdf_params, &salt, &nonce_bytes, ct_len);
-        let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
-            .map_err(|_| VaultError::CryptoError("invalid vault key length".into()))?;
-        let ciphertext = cipher
-            .encrypt(
+        if current_provider.is_some_and(|cur| providers_equivalent(cur, new_provider)) {
+            return Err(VaultError::CryptoError(
+                "new key provider must differ from current key provider".into(),
+            ));
+        }
+        if !allow_kdf_downgrade
+            && (new_kdf.m_cost_kib < self.kdf_params.m_cost_kib
+                || new_kdf.t_cost < self.kdf_params.t_cost
+                || new_kdf.p_cost < self.kdf_params.p_cost)
+        {
+            return Err(VaultError::CryptoError(
+                "refusing silent KDF downgrade without explicit confirmation".into(),
+            ));
+        }
+        let parent = self
+            .vault_path
+            .parent()
+            .ok_or_else(|| VaultError::NotInitialized(self.vault_path.clone()))?;
+        prepare_dir(parent, false)?;
+        match fs::symlink_metadata(&self.vault_path) {
+            Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
+                return Err(VaultError::SymlinkRefused(self.vault_path.clone()))
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(VaultError::ParseError(format!(
+                    "not a regular file: {}",
+                    crate::agent_context_guard::redact_host_paths(
+                        &self.vault_path.display().to_string()
+                    )
+                )))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(VaultError::NotInitialized(self.vault_path.clone()))
+            }
+            Err(e) => return Err(io_err(&self.vault_path, e)),
+        }
+        check_disk_revision(&self.vault_path, self.last_disk_revision.as_ref())?;
+        cleanup_orphan_vault_tmps(parent);
+        let bytes = encrypt_entries(&self.entries, new_provider, &new_kdf, true)?;
+        let staged_path = unique_sibling_path(&self.vault_path, "rotate.tmp");
+        write_staged_file(&staged_path, &bytes)?;
+        let read_back = match fs::read(&staged_path) {
+            Ok(data) => data,
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                return Err(io_err(&staged_path, e));
+            }
+        };
+        let verify = (|| -> Result<(), VaultError> {
+            let (parsed, mut verified) = decrypt_vault_bytes(&read_back, new_provider)?;
+            let kdf_matches = parsed.kdf == new_kdf;
+            let entries_match = verified.len() == self.entries.len()
+                && self.entries.iter().all(|(key, value)| {
+                    verified.get(key).map(|v| v.as_str()) == Some(value.as_str())
+                });
+            for value in verified.values_mut() {
+                value.zeroize();
+            }
+            verified.clear();
+            if !kdf_matches {
+                return Err(VaultError::CryptoError(
+                    "rotated vault header KDF mismatch".into(),
+                ));
+            }
+            if !entries_match {
+                return Err(VaultError::CryptoError(
+                    "rotated vault verification mismatch".into(),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = verify {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e);
+        }
+        if let Err(e) = check_disk_revision(&self.vault_path, self.last_disk_revision.as_ref()) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e);
+        }
+        replace_with_backup(&staged_path, &self.vault_path)?;
+        self.kdf_params = new_kdf;
+        self.last_disk_revision = Some(crate::ContentRevision::of_bytes(&bytes));
+        Ok(())
+    }
+    fn save(&mut self, provider: &VaultKeyProvider, create_key: bool) -> Result<(), VaultError> {
+        let bytes = encrypt_entries(&self.entries, provider, &self.kdf_params, create_key)?;
+        write_atomic(&self.vault_path, &bytes)?;
+        self.last_disk_revision = Some(crate::ContentRevision::of_bytes(&bytes));
+        Ok(())
+    }
+}
+
+fn providers_equivalent(a: &VaultKeyProvider, b: &VaultKeyProvider) -> bool {
+    match (a, b) {
+        (VaultKeyProvider::Passphrase(p1), VaultKeyProvider::Passphrase(p2)) => {
+            p1.as_str() == p2.as_str()
+        }
+        (VaultKeyProvider::FileKey(p1), VaultKeyProvider::FileKey(p2)) => {
+            match (
+                fs::canonicalize(p1.as_path()),
+                fs::canonicalize(p2.as_path()),
+            ) {
+                (Ok(c1), Ok(c2)) => c1 == c2,
+                _ => {
+                    normalize_path_for_compare(p1.as_path())
+                        == normalize_path_for_compare(p2.as_path())
+                }
+            }
+        }
+        (
+            VaultKeyProvider::OsKeyring {
+                service: s1,
+                account: a1,
+            },
+            VaultKeyProvider::OsKeyring {
+                service: s2,
+                account: a2,
+            },
+        ) => s1 == s2 && a1 == a2,
+        _ => false,
+    }
+}
+
+fn normalize_path_for_compare(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn check_disk_revision(
+    vault_path: &Path,
+    expected: Option<&crate::ContentRevision>,
+) -> Result<(), VaultError> {
+    if let Some(expected_rev) = expected {
+        let disk_bytes = fs::read(vault_path).map_err(|e| io_err(vault_path, e))?;
+        let actual_rev = crate::ContentRevision::of_bytes(&disk_bytes);
+        if actual_rev != *expected_rev {
+            return Err(VaultError::IoError(
+                "vault modified concurrently on disk; reopen before rotating".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encrypt_entries(
+    entries: &BTreeMap<String, String>,
+    provider: &VaultKeyProvider,
+    kdf: &VaultKdfParams,
+    create_key: bool,
+) -> Result<Vec<u8>, VaultError> {
+    kdf.validate()
+        .map_err(|m| VaultError::CryptoError(m.to_owned()))?;
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(entries)
+            .map_err(|e| VaultError::CryptoError(format!("encode vault payload: {e}")))?,
+    );
+    let ct_len = plaintext
+        .len()
+        .checked_add(TAG_LEN)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| VaultError::CryptoError("vault payload is too large".into()))?;
+    let salt_source = XNonce::generate();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_source.as_slice()[..16]);
+    let nonce = XNonce::generate();
+    let mut nonce_bytes = [0u8; 24];
+    nonce_bytes.copy_from_slice(nonce.as_slice());
+    let mode = provider_mode(provider);
+    let key = derive_key(provider, &salt, kdf, mode, create_key)?;
+    let header = build_header(mode, kdf, &salt, &nonce_bytes, ct_len);
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|_| VaultError::CryptoError("invalid vault key length".into()))?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: &header[..],
+            },
+        )
+        .map_err(|_| VaultError::CryptoError("vault encryption failed".into()))?;
+    let mut bytes = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&ciphertext);
+    Ok(bytes)
+}
+
+fn decrypt_vault_bytes(
+    data: &[u8],
+    provider: &VaultKeyProvider,
+) -> Result<(ParsedHeader, BTreeMap<String, String>), VaultError> {
+    if data.len() < HEADER_LEN {
+        return Err(VaultError::ParseError("truncated vault header".into()));
+    }
+    let (header, ciphertext) = data.split_at(HEADER_LEN);
+    let parsed = ParsedHeader::parse(header);
+    if (parsed.mode != MODE_PASSPHRASE && parsed.mode != MODE_MASTER)
+        || provider_mode(provider) != parsed.mode
+        || parsed.kdf.validate().is_err()
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let key = match derive_key(provider, &parsed.salt, &parsed.kdf, parsed.mode, false) {
+        Ok(key) => key,
+        Err(VaultError::CryptoError(_)) => return Err(VaultError::AuthenticationFailed),
+        Err(e) => return Err(e),
+    };
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    let nonce = XNonce::from(parsed.nonce);
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
                 &nonce,
                 Payload {
-                    msg: plaintext.as_slice(),
-                    aad: &header[..],
+                    msg: ciphertext,
+                    aad: header,
                 },
             )
-            .map_err(|_| VaultError::CryptoError("vault encryption failed".into()))?;
-        let mut bytes = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(&ciphertext);
-        write_atomic(&self.vault_path, &bytes)
+            .map_err(|_| VaultError::AuthenticationFailed)?,
+    );
+    if &parsed.magic != MAGIC
+        || parsed.version != VERSION
+        || u32::try_from(ciphertext.len()).ok() != Some(parsed.ct_len)
+    {
+        return Err(VaultError::ParseError(
+            "unsupported or inconsistent vault header".into(),
+        ));
     }
+    let entries: BTreeMap<String, String> = serde_json::from_slice(plaintext.as_slice())
+        .map_err(|e| VaultError::ParseError(format!("invalid vault payload: {e}")))?;
+    Ok((parsed, entries))
 }
 
 struct ParsedHeader {
@@ -485,8 +683,12 @@ fn generate_master_key() -> Key32 {
     Zeroizing::new(raw)
 }
 fn restrict_key_file_permissions(path: &Path) -> Result<(), VaultError> {
-    crate::dsvault_container::restrict_owner_only_permissions(path)
-        .map_err(|e| VaultError::IoError(format!("{}: {e}", path.display())))
+    crate::dsvault_container::restrict_owner_only_permissions(path).map_err(|e| {
+        VaultError::IoError(format!(
+            "{}: {e}",
+            crate::agent_context_guard::redact_host_paths(&path.display().to_string())
+        ))
+    })
 }
 fn load_key_file(path: &Path, create: bool) -> Result<Key32, VaultError> {
     if refuse_symlink(path)? {
@@ -533,7 +735,11 @@ fn read_key_file(path: &Path) -> Result<Key32, VaultError> {
         return Err(VaultError::NotInitialized(path.to_path_buf()));
     }
     let raw = Zeroizing::new(fs::read_to_string(path).map_err(|e| io_err(path, e))?);
-    decode_master_key(raw.as_str(), &format!("master key file {}", path.display()))
+    let origin = format!(
+        "master key file {}",
+        crate::agent_context_guard::redact_host_paths(&path.display().to_string())
+    );
+    decode_master_key(raw.as_str(), &origin)
 }
 fn decode_master_key(raw: &str, origin: &str) -> Result<Key32, VaultError> {
     let bytes = raw.trim().as_bytes();
@@ -599,9 +805,7 @@ fn insecure_keyring_fallback_file(
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
         _ => return Ok(None),
     };
-    if create {
-        fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
-    }
+    prepare_dir(&dir, create)?;
     let file_name = format!(
         "keyring_{}_{}.key",
         keyring_fallback_component(service),
@@ -730,30 +934,56 @@ fn load_keyring_key(service: &str, account: &str, create: bool) -> Result<Key32,
     }
 }
 fn prepare_dir(dir: &Path, create: bool) -> Result<(), VaultError> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err(VaultError::SymlinkRefused(dir.to_path_buf()));
+            }
+            if meta.is_dir() {
+                Ok(())
+            } else {
+                Err(VaultError::IoError(format!(
+                    "not a directory: {}",
+                    crate::agent_context_guard::redact_host_paths(&dir.display().to_string())
+                )))
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
             fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
-            return prepare_dir(dir, false);
+            let created = fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
+            if created.file_type().is_symlink() || is_reparse_point(&created) {
+                return Err(VaultError::SymlinkRefused(dir.to_path_buf()));
+            }
+            if !created.is_dir() {
+                return Err(VaultError::IoError(format!(
+                    "not a directory: {}",
+                    crate::agent_context_guard::redact_host_paths(&dir.display().to_string())
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| io_err(dir, e))?;
+            }
+            Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(dir, e)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(VaultError::SymlinkRefused(dir.to_path_buf()));
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(dir, e)),
     }
-    if meta.is_dir() {
-        Ok(())
-    } else {
-        Err(VaultError::IoError(format!(
-            "not a directory: {}",
-            dir.display()
-        )))
-    }
+}
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x0400 != 0
+}
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 fn refuse_symlink(path: &Path) -> Result<bool, VaultError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
             Err(VaultError::SymlinkRefused(path.to_path_buf()))
         }
         Ok(_) => Ok(true),
@@ -761,31 +991,198 @@ fn refuse_symlink(path: &Path) -> Result<bool, VaultError> {
         Err(e) => Err(io_err(path, e)),
     }
 }
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    let temp_path = path.with_file_name(format!("{VAULT_FILE_NAME}.tmp"));
-    refuse_symlink(&temp_path)?;
-    refuse_symlink(path)?;
+fn unique_sibling_path(target_path: &Path, suffix: &str) -> PathBuf {
+    let file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(VAULT_FILE_NAME);
+    let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    target_path.with_file_name(format!(
+        ".{file_name}.{}.{seq}.{suffix}",
+        std::process::id()
+    ))
+}
+fn write_staged_file(staged_path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    refuse_symlink(staged_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let created = opts.open(staged_path).map_err(|e| io_err(staged_path, e))?;
+    drop(created);
+    if let Err(e) = restrict_key_file_permissions(staged_path) {
+        let _ = fs::remove_file(staged_path);
+        return Err(e);
+    }
+    let mut file = match OpenOptions::new().write(true).open(staged_path) {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = fs::remove_file(staged_path);
+            return Err(io_err(staged_path, e));
+        }
+    };
+    let write_result = file
+        .write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| io_err(staged_path, e));
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(staged_path);
+        return Err(e);
+    }
+    Ok(())
+}
+fn replace_with_backup(staged_path: &Path, target_path: &Path) -> Result<(), VaultError> {
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp_path)
-            .map_err(|e| io_err(&temp_path, e))?;
-        file.write_all(bytes).map_err(|e| io_err(&temp_path, e))?;
-        file.sync_all().map_err(|e| io_err(&temp_path, e))?;
-        drop(file);
-        restrict_key_file_permissions(&temp_path)?;
-        fs::rename(&temp_path, path).map_err(|e| io_err(path, e))?;
-        restrict_key_file_permissions(path)
+        if let Err(err) =
+            crate::agent_context_guard::validate_no_symlink_or_reparse_in_chain(staged_path, None)
+        {
+            return Err(match err.code {
+                crate::agent_context_guard::AgentGuardErrorCode::SymlinkOrNonRegular => {
+                    VaultError::SymlinkRefused(staged_path.to_path_buf())
+                }
+                _ => VaultError::IoError(err.message),
+            });
+        }
+        if let Err(err) =
+            crate::agent_context_guard::validate_no_symlink_or_reparse_in_chain(target_path, None)
+        {
+            return Err(match err.code {
+                crate::agent_context_guard::AgentGuardErrorCode::SymlinkOrNonRegular => {
+                    VaultError::SymlinkRefused(target_path.to_path_buf())
+                }
+                _ => VaultError::IoError(err.message),
+            });
+        }
+        if refuse_symlink(staged_path)? {
+            let staged_meta =
+                fs::symlink_metadata(staged_path).map_err(|e| io_err(staged_path, e))?;
+            if !staged_meta.is_file() {
+                return Err(VaultError::ParseError(format!(
+                    "staged file is not a regular file: {}",
+                    crate::agent_context_guard::redact_host_paths(
+                        &staged_path.display().to_string()
+                    )
+                )));
+            }
+        }
+        if refuse_symlink(target_path)? {
+            let target_meta =
+                fs::symlink_metadata(target_path).map_err(|e| io_err(target_path, e))?;
+            if !target_meta.is_file() {
+                return Err(VaultError::ParseError(format!(
+                    "target is not a regular file: {}",
+                    crate::agent_context_guard::redact_host_paths(
+                        &target_path.display().to_string()
+                    )
+                )));
+            }
+            let bak_path = unique_sibling_path(target_path, "bak");
+            if let Err(err) =
+                crate::dsvault_container::copy_file_to_new_restricted_backup(target_path, &bak_path)
+            {
+                return Err(match err {
+                    crate::dsvault_container::DsvaultError::SymlinkRefused(path) => {
+                        VaultError::SymlinkRefused(path)
+                    }
+                    other => VaultError::IoError(other.to_string()),
+                });
+            }
+            if let Err(e) = fs::rename(staged_path, target_path) {
+                let _ = fs::remove_file(staged_path);
+                let _ = fs::remove_file(&bak_path);
+                return Err(io_err(target_path, e));
+            }
+            if let Err(perm_err) = restrict_key_file_permissions(target_path) {
+                return match fs::rename(&bak_path, target_path) {
+                    Ok(()) => Err(perm_err),
+                    Err(rollback_err) => Err(VaultError::IoError(format!(
+                        "{}; rollback of backup failed: {}",
+                        perm_err,
+                        io_err(&bak_path, rollback_err)
+                    ))),
+                };
+            }
+            fs::remove_file(&bak_path).map_err(|e| io_err(&bak_path, e))?;
+            Ok(())
+        } else {
+            if let Err(e) = fs::rename(staged_path, target_path) {
+                let _ = fs::remove_file(staged_path);
+                return Err(io_err(target_path, e));
+            }
+            if let Err(e) = restrict_key_file_permissions(target_path) {
+                let _ = fs::remove_file(target_path);
+                return Err(e);
+            }
+            Ok(())
+        }
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(staged_path);
     }
     result
 }
+/// Sweep orphaned vault temporary and backup artifacts in `dir` whose
+/// owning PID is no longer alive according to `is_pid_alive`, refusing
+/// symlinks and reparse points. Returns the number of removed files.
+pub fn cleanup_orphan_vault_tmps_with(dir: &Path, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let legacy_name = format!("{VAULT_FILE_NAME}.tmp");
+    let unique_prefix = format!(".{VAULT_FILE_NAME}.");
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_legacy = name == legacy_name.as_str();
+        let is_unique =
+            name.starts_with(&unique_prefix) && (name.ends_with(".tmp") || name.ends_with(".bak"));
+        if !is_legacy && !is_unique {
+            continue;
+        }
+        if !is_legacy {
+            let rest = &name[unique_prefix.len()..];
+            let pid_part = rest.split('.').next().unwrap_or("");
+            if let Ok(pid) = pid_part.parse::<u32>() {
+                let alive = is_pid_alive(pid);
+                if alive {
+                    continue;
+                }
+            }
+        }
+        let entry_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+            continue;
+        }
+        if fs::remove_file(&entry_path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_orphan_vault_tmps(dir: &Path) {
+    let _ = cleanup_orphan_vault_tmps_with(dir, crate::dsvault_container::is_process_pid_alive);
+}
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let staged_path = unique_sibling_path(path, "tmp");
+    write_staged_file(&staged_path, bytes)?;
+    replace_with_backup(&staged_path, path)
+}
 fn io_err(path: &Path, error: io::Error) -> VaultError {
-    VaultError::IoError(format!("{}: {error}", path.display()))
+    VaultError::IoError(format!(
+        "{}: {error}",
+        crate::agent_context_guard::redact_host_paths(&path.display().to_string())
+    ))
 }
 
 #[cfg(test)]
@@ -934,5 +1331,405 @@ mod tests {
             }
             other => panic!("expected fail-closed KeyringError, got {other:?}"),
         }
+    }
+
+    fn assert_no_temp_artifacts(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with(".tmp") && !name.ends_with(".bak"),
+                "unexpected temp artifact: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn orphan_tmp_cleanup_removes_tmps_and_keeps_vault_and_key() {
+        let dir = temp_dir("orphan-tmps");
+        let provider = VaultKeyProvider::FileKey(dir.join(MASTER_KEY_FILE_NAME));
+        let mut vault =
+            SecretVault::init(&dir, &provider, VaultKdfParams::fast_for_tests()).unwrap();
+        vault.set_secret("alpha", "one", &provider).unwrap();
+        drop(vault);
+        let legacy = dir.join(format!("{VAULT_FILE_NAME}.tmp"));
+        let unique = dir.join(format!(".{VAULT_FILE_NAME}.999999999.1.tmp"));
+        let rotate = dir.join(format!(".{VAULT_FILE_NAME}.999999999.2.rotate.tmp"));
+        let unrelated = dir.join("notes.txt");
+        fs::write(&legacy, b"legacy").unwrap();
+        fs::write(&unique, b"unique").unwrap();
+        fs::write(&rotate, b"rotate").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        let opened = SecretVault::open(&dir, &provider).unwrap();
+        assert_eq!(opened.get_secret("alpha").unwrap().as_str(), "one");
+        assert!(!legacy.exists());
+        assert!(!unique.exists());
+        assert!(!rotate.exists());
+        assert!(dir.join(VAULT_FILE_NAME).is_file());
+        assert!(dir.join(MASTER_KEY_FILE_NAME).is_file());
+        assert!(unrelated.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_key_succeeds_and_invalidates_old_passphrase() {
+        let dir = temp_dir("rotate-success");
+        let old_provider = VaultKeyProvider::Passphrase(Zeroizing::new("old-pass".to_owned()));
+        let mut vault =
+            SecretVault::init(&dir, &old_provider, VaultKdfParams::fast_for_tests()).unwrap();
+        let secrets = [
+            ("alpha", "value-one"),
+            ("beta", "value-two"),
+            ("gamma", "value-three"),
+        ];
+        for (key, value) in secrets {
+            vault.set_secret(key, value, &old_provider).unwrap();
+        }
+        let new_pass = VaultKeyProvider::Passphrase(Zeroizing::new("new-pass".to_owned()));
+        vault
+            .rotate_key(&new_pass, VaultKdfParams::fast_for_tests())
+            .unwrap();
+        assert!(matches!(
+            SecretVault::open(&dir, &old_provider),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        let reopened = SecretVault::open(&dir, &new_pass).unwrap();
+        for (key, value) in secrets {
+            assert_eq!(reopened.get_secret(key).unwrap().as_str(), value);
+        }
+        assert_no_temp_artifacts(&dir);
+        drop(reopened);
+        drop(vault);
+
+        let key_provider = VaultKeyProvider::FileKey(dir.join(MASTER_KEY_FILE_NAME));
+        let mut vault = SecretVault::open(&dir, &new_pass).unwrap();
+        vault
+            .rotate_key(&key_provider, VaultKdfParams::fast_for_tests())
+            .unwrap();
+        assert!(matches!(
+            SecretVault::open(&dir, &new_pass),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        let reopened = SecretVault::open(&dir, &key_provider).unwrap();
+        for (key, value) in secrets {
+            assert_eq!(reopened.get_secret(key).unwrap().as_str(), value);
+        }
+        assert_no_temp_artifacts(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_key_failure_rolls_back_and_preserves_vault_bytes() {
+        let dir = temp_dir("rotate-failure");
+        let provider = VaultKeyProvider::Passphrase(Zeroizing::new("old-pass".to_owned()));
+        let mut vault =
+            SecretVault::init(&dir, &provider, VaultKdfParams::fast_for_tests()).unwrap();
+        vault.set_secret("alpha", "one", &provider).unwrap();
+        vault.set_secret("beta", "two", &provider).unwrap();
+        drop(vault);
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let before = fs::read(&vault_path).unwrap();
+        let before_hash = Sha256::digest(&before);
+        let mut vault = SecretVault::open(&dir, &provider).unwrap();
+
+        let invalid_kdf = VaultKdfParams {
+            m_cost_kib: 1,
+            ..VaultKdfParams::fast_for_tests()
+        };
+        let new_pass = VaultKeyProvider::Passphrase(Zeroizing::new("new-pass".to_owned()));
+        assert!(matches!(
+            vault.rotate_key(&new_pass, invalid_kdf),
+            Err(VaultError::CryptoError(_))
+        ));
+
+        let bad_key_dir = dir.join("not-a-file");
+        fs::create_dir_all(&bad_key_dir).unwrap();
+        let bad_key = VaultKeyProvider::FileKey(bad_key_dir);
+        assert!(vault
+            .rotate_key(&bad_key, VaultKdfParams::fast_for_tests())
+            .is_err());
+
+        let after = fs::read(&vault_path).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(before_hash, Sha256::digest(&after));
+        assert_no_temp_artifacts(&dir);
+        drop(vault);
+
+        let reopened = SecretVault::open(&dir, &provider).unwrap();
+        assert_eq!(reopened.get_secret("alpha").unwrap().as_str(), "one");
+        assert_eq!(reopened.get_secret("beta").unwrap().as_str(), "two");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_header_ciphertext_and_truncation_fail_closed() {
+        let dir = temp_dir("tampered");
+        let provider = VaultKeyProvider::Passphrase(Zeroizing::new("passphrase".to_owned()));
+        let mut vault =
+            SecretVault::init(&dir, &provider, VaultKdfParams::fast_for_tests()).unwrap();
+        vault.set_secret("alpha", "one", &provider).unwrap();
+        drop(vault);
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let original = fs::read(&vault_path).unwrap();
+
+        let mut header_flipped = original.clone();
+        header_flipped[23] ^= 0x01;
+        fs::write(&vault_path, &header_flipped).unwrap();
+        assert!(matches!(
+            SecretVault::open(&dir, &provider),
+            Err(VaultError::AuthenticationFailed) | Err(VaultError::ParseError(_))
+        ));
+
+        let mut ciphertext_flipped = original.clone();
+        let last = ciphertext_flipped.len() - 1;
+        ciphertext_flipped[last] ^= 0x01;
+        fs::write(&vault_path, &ciphertext_flipped).unwrap();
+        assert!(matches!(
+            SecretVault::open(&dir, &provider),
+            Err(VaultError::AuthenticationFailed) | Err(VaultError::ParseError(_))
+        ));
+
+        fs::write(&vault_path, &original[..HEADER_LEN - 1]).unwrap();
+        assert!(matches!(
+            SecretVault::open(&dir, &provider),
+            Err(VaultError::AuthenticationFailed) | Err(VaultError::ParseError(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_display_redacts_host_home_path() {
+        let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        let home_text = home.to_string_lossy().to_string();
+        if home_text.is_empty() {
+            return;
+        }
+        let path = home.join("secret-vault").join(VAULT_FILE_NAME);
+        let errors = [
+            VaultError::NotInitialized(path.clone()),
+            VaultError::SymlinkRefused(path.clone()),
+            io_err(
+                &path,
+                io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            ),
+        ];
+        for error in errors {
+            let rendered = error.to_string();
+            assert!(
+                !rendered.contains(&home_text),
+                "display leaked host home path: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_key_rejects_concurrent_disk_modification() {
+        let dir = temp_dir("rotate-concurrent");
+        let old_provider = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-old",
+            concat!("vault", "-pass")
+        )));
+        let mut vault_a =
+            SecretVault::init(&dir, &old_provider, VaultKdfParams::fast_for_tests()).unwrap();
+        vault_a.set_secret("alpha", "one", &old_provider).unwrap();
+        let mut vault_b = SecretVault::open(&dir, &old_provider).unwrap();
+        vault_b
+            .set_secret("concurrent", "fresh", &old_provider)
+            .unwrap();
+        let new_provider = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-new",
+            concat!("vault", "-pass")
+        )));
+        let result = vault_a.rotate_key(&new_provider, VaultKdfParams::fast_for_tests());
+        match result {
+            Err(VaultError::IoError(message)) => {
+                assert!(
+                    message.contains("concurrently"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected IoError, got {other:?}"),
+        }
+        let reopened = SecretVault::open(&dir, &old_provider).unwrap();
+        assert_eq!(reopened.get_secret("concurrent").unwrap().as_str(), "fresh");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_key_checked_rejects_silent_kdf_downgrade_and_allows_explicit() {
+        let dir = temp_dir("rotate-kdf-downgrade");
+        let old_provider = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-old",
+            concat!("vault", "-pass")
+        )));
+        let new_provider = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-new",
+            concat!("vault", "-pass")
+        )));
+        let strong = VaultKdfParams {
+            m_cost_kib: 128,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        let downgraded = || VaultKdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let mut vault = SecretVault::init(&dir, &old_provider, strong).unwrap();
+        vault.set_secret("alpha", "one", &old_provider).unwrap();
+        let rejected =
+            vault.rotate_key_checked(Some(&old_provider), &new_provider, downgraded(), false);
+        assert!(matches!(rejected, Err(VaultError::CryptoError(_))));
+        let reopened_after_rejection = SecretVault::open(&dir, &old_provider).unwrap();
+        assert_eq!(
+            reopened_after_rejection
+                .get_secret("alpha")
+                .unwrap()
+                .as_str(),
+            "one"
+        );
+        drop(reopened_after_rejection);
+        let accepted =
+            vault.rotate_key_checked(Some(&old_provider), &new_provider, downgraded(), true);
+        assert!(
+            accepted.is_ok(),
+            "explicit downgrade should succeed: {accepted:?}"
+        );
+        let reopened = SecretVault::open(&dir, &new_provider).unwrap();
+        assert_eq!(reopened.get_secret("alpha").unwrap().as_str(), "one");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_key_checked_rejects_equivalent_provider() {
+        let dir = temp_dir("rotate-equivalent");
+        let pass_a = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-same",
+            concat!("vault", "-pass")
+        )));
+        let pass_b = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-same",
+            concat!("vault", "-pass")
+        )));
+        let mut vault = SecretVault::init(&dir, &pass_a, VaultKdfParams::fast_for_tests()).unwrap();
+        vault.set_secret("alpha", "one", &pass_a).unwrap();
+        let before = fs::read(dir.join(VAULT_FILE_NAME)).unwrap();
+        let file_key_path = dir.join(MASTER_KEY_FILE_NAME);
+        let file_a = VaultKeyProvider::FileKey(file_key_path.clone());
+        let file_b = VaultKeyProvider::FileKey(file_key_path);
+        let ring_a = VaultKeyProvider::OsKeyring {
+            service: format!("{}-svc", concat!("diffspan", "-test")),
+            account: format!("{}-acct", concat!("vault", "-test")),
+        };
+        let ring_b = VaultKeyProvider::OsKeyring {
+            service: format!("{}-svc", concat!("diffspan", "-test")),
+            account: format!("{}-acct", concat!("vault", "-test")),
+        };
+        for (current, replacement) in [(&pass_a, &pass_b), (&file_a, &file_b), (&ring_a, &ring_b)] {
+            let result = vault.rotate_key_checked(
+                Some(current),
+                replacement,
+                VaultKdfParams::fast_for_tests(),
+                true,
+            );
+            assert!(
+                matches!(result, Err(VaultError::CryptoError(_))),
+                "equivalent provider must be rejected: {result:?}"
+            );
+            assert_eq!(fs::read(dir.join(VAULT_FILE_NAME)).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kdf_params_lower_bounds_are_enforced() {
+        let too_small_memory = VaultKdfParams {
+            m_cost_kib: 7,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        let zero_time = VaultKdfParams {
+            m_cost_kib: 128,
+            t_cost: 0,
+            p_cost: 1,
+        };
+        let zero_parallelism = VaultKdfParams {
+            m_cost_kib: 128,
+            t_cost: 2,
+            p_cost: 0,
+        };
+        assert!(too_small_memory.validate().is_err());
+        assert!(zero_time.validate().is_err());
+        assert!(zero_parallelism.validate().is_err());
+    }
+
+    #[test]
+    fn cleanup_orphan_vault_tmps_with_respects_live_pids_and_cleans_bak() {
+        let dir = temp_dir("orphan-cleanup-pid-aware");
+        fs::create_dir_all(&dir).unwrap();
+        let dead_tmp = dir.join(format!(".{VAULT_FILE_NAME}.424242.0.tmp"));
+        let dead_rotate = dir.join(format!(".{VAULT_FILE_NAME}.424242.1.rotate.tmp"));
+        let dead_bak = dir.join(format!(".{VAULT_FILE_NAME}.424242.2.bak"));
+        let live_tmp = dir.join(format!(".{VAULT_FILE_NAME}.515151.0.tmp"));
+        let live_rotate = dir.join(format!(".{VAULT_FILE_NAME}.515151.1.rotate.tmp"));
+        let live_bak = dir.join(format!(".{VAULT_FILE_NAME}.515151.2.bak"));
+        let legacy = dir.join(format!("{VAULT_FILE_NAME}.tmp"));
+        let vault_file = dir.join(VAULT_FILE_NAME);
+        let unrelated = dir.join("notes.txt");
+        for path in [
+            &dead_tmp,
+            &dead_rotate,
+            &dead_bak,
+            &live_tmp,
+            &live_rotate,
+            &live_bak,
+            &legacy,
+            &vault_file,
+            &unrelated,
+        ] {
+            fs::write(path, b"orphan").unwrap();
+        }
+        let removed = cleanup_orphan_vault_tmps_with(&dir, |pid| pid == 515_151);
+        assert_eq!(removed, 4);
+        assert!(!dead_tmp.exists());
+        assert!(!dead_rotate.exists());
+        assert!(!dead_bak.exists());
+        assert!(!legacy.exists());
+        assert!(live_tmp.exists());
+        assert!(live_rotate.exists());
+        assert!(live_bak.exists());
+        assert!(vault_file.exists());
+        assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restricted_backup_rejects_preplanted_hardlink_and_preserves_victim() {
+        let dir = temp_dir("restricted-backup-hardlink");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let provider = VaultKeyProvider::Passphrase(Zeroizing::new(format!(
+            "{}-pw",
+            concat!("vault", "-hardlink")
+        )));
+        let vault = SecretVault::init(&dir, &provider, VaultKdfParams::fast_for_tests()).unwrap();
+        drop(vault);
+        let sentinel: &[u8] = b"victim-sentinel-bytes";
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, sentinel).unwrap();
+        let bak_path = dir.join("victim.bak");
+        fs::hard_link(&victim, &bak_path).unwrap();
+        assert!(
+            crate::dsvault_container::copy_file_to_new_restricted_backup(&vault_path, &bak_path)
+                .is_err()
+        );
+        assert_eq!(fs::read(&victim).unwrap(), sentinel);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

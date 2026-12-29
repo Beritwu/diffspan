@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 use diff_core::{ByteSpan, ContentRevision};
+use diff_sdk::agent_context_guard::{
+    extract_redacted_agent_text, redact_host_paths, validate_no_symlink_or_reparse_in_chain,
+    verify_live_file_authorization_and_freshness_under_root, AgentRedactionOptions,
+    LiveFileGuardOptions, NormalizedExpectedRevisions, StaleRevisionPolicy,
+};
 use diff_sdk::context_pack::{
     build_task_context_pack, ContextBudget, ContextCandidate, ContextCandidateKind, ContextSeed,
 };
@@ -15,12 +20,249 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io::Write as _};
 /// JSON-RPC failure tuple: code, message, optional structured data.
 pub type RpcErr = (i64, String, Option<Value>);
 const RECEIPTS_FILE: &str = "ds_hunk_receipts.json";
 const SCAN_FILES: usize = 128;
 const SCAN_FILE_BYTES: u64 = 256 * 1024;
+const SCAN_RICH_DOC_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TOTAL_CORPUS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 32;
+const SCAN_SKIP_DIRS: [&str; 10] = [
+    ".git",
+    "target",
+    "_clean_export",
+    "sanitized_exports",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+];
+static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_rich_doc_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "docx" | "xlsx" | "xlsm" | "pptx" | "pptm" | "pdf"
+            )
+        })
+}
+
+fn max_scan_bytes_for_path(path: &Path) -> u64 {
+    if is_rich_doc_path(path) {
+        SCAN_RICH_DOC_BYTES
+    } else {
+        SCAN_FILE_BYTES
+    }
+}
+
+fn is_ooxml_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "docx" | "xlsx" | "xlsm" | "pptx" | "pptm"
+            )
+        })
+}
+
+fn parse_receipt_artifact_pid(name: &str) -> Option<u32> {
+    let prefix = format!(".{RECEIPTS_FILE}.");
+    let rest = name.strip_prefix(prefix.as_str())?;
+    let rest = rest
+        .strip_suffix(".tmp")
+        .or_else(|| rest.strip_suffix(".bak"))?;
+    let (pid_text, seq_text) = rest.split_once('.')?;
+    let pid = pid_text.parse::<u32>().ok()?;
+    let _seq = seq_text.parse::<u64>().ok()?;
+    Some(pid)
+}
+
+fn rel_posix(canon_root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(canon_root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn collect_candidate_paths(
+    canon_root: &Path,
+    start: &Path,
+    limit: usize,
+    skipped_files: &mut Vec<String>,
+    coverage_incomplete: &mut bool,
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if limit == 0 {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, start) {
+            skipped_files.push(rel);
+        }
+        return out;
+    }
+    if start != canon_root
+        && validate_no_symlink_or_reparse_in_chain(start, Some(canon_root)).is_err()
+    {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, start) {
+            skipped_files.push(rel);
+        }
+        return out;
+    }
+    let Ok(meta) = fs::symlink_metadata(start) else {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, start) {
+            skipped_files.push(rel);
+        }
+        return out;
+    };
+    if meta.file_type().is_symlink() {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, start) {
+            skipped_files.push(rel);
+        }
+        return out;
+    }
+    if meta.file_type().is_file() {
+        if let Some(rel) = rel_posix(canon_root, start) {
+            out.push((rel, start.to_path_buf()));
+        }
+        return out;
+    }
+    if meta.file_type().is_dir() {
+        walk_candidate_dir(
+            canon_root,
+            start,
+            limit,
+            0,
+            skipped_files,
+            coverage_incomplete,
+            &mut out,
+        );
+    } else {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, start) {
+            skipped_files.push(rel);
+        }
+    }
+    out
+}
+
+fn walk_candidate_dir(
+    canon_root: &Path,
+    dir: &Path,
+    limit: usize,
+    depth: usize,
+    skipped_files: &mut Vec<String>,
+    coverage_incomplete: &mut bool,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth > MAX_WALK_DEPTH {
+        *coverage_incomplete = true;
+        if let Some(rel) = rel_posix(canon_root, dir) {
+            skipped_files.push(rel);
+        }
+        return;
+    }
+    if out.len() >= limit {
+        *coverage_incomplete = true;
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            *coverage_incomplete = true;
+            if let Some(rel) = rel_posix(canon_root, dir) {
+                skipped_files.push(rel);
+            }
+            return;
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(_) => *coverage_incomplete = true,
+        }
+    }
+    paths.sort();
+    let mut more_entries = false;
+    for path in paths {
+        if out.len() >= limit {
+            more_entries = true;
+            break;
+        }
+        if validate_no_symlink_or_reparse_in_chain(&path, Some(canon_root)).is_err() {
+            *coverage_incomplete = true;
+            if let Some(rel) = rel_posix(canon_root, &path) {
+                skipped_files.push(rel);
+            }
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            *coverage_incomplete = true;
+            if let Some(rel) = rel_posix(canon_root, &path) {
+                skipped_files.push(rel);
+            }
+            continue;
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            *coverage_incomplete = true;
+            if let Some(rel) = rel_posix(canon_root, &path) {
+                skipped_files.push(rel);
+            }
+            continue;
+        }
+        if file_type.is_dir() {
+            let skip_dir = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| SCAN_SKIP_DIRS.contains(&name));
+            if skip_dir {
+                continue;
+            }
+            walk_candidate_dir(
+                canon_root,
+                &path,
+                limit,
+                depth + 1,
+                skipped_files,
+                coverage_incomplete,
+                out,
+            );
+        } else if file_type.is_file() {
+            if let Some(rel) = rel_posix(canon_root, &path) {
+                out.push((rel, path));
+            }
+        } else {
+            *coverage_incomplete = true;
+            if let Some(rel) = rel_posix(canon_root, &path) {
+                skipped_files.push(rel);
+            }
+        }
+    }
+    if more_entries {
+        *coverage_incomplete = true;
+    }
+}
 /// Classification of a session anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +360,9 @@ pub struct DsGatewayState {
     pub state_dir: Option<PathBuf>,
     /// Single-use host approval grants keyed by CSPRNG token (runtime only).
     pub(crate) pending_host_approvals: BTreeMap<String, HostApprovalGrant>,
+    /// Non-fatal warning from the most recent receipt persist (for example, a
+    /// post-commit backup cleanup failure that must not fail a committed write).
+    pub last_persist_warning: Option<String>,
 }
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
@@ -137,6 +382,27 @@ impl DsGatewayState {
         let Some(dir) = state.state_dir.clone() else {
             return state;
         };
+        if !is_symlink(&dir) {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let Some(pid) = parse_receipt_artifact_pid(name) else {
+                        continue;
+                    };
+                    if diff_sdk::dsvault_container::is_process_pid_alive(pid) {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
         if !is_symlink(&dir) && !is_symlink(&dir.join(RECEIPTS_FILE)) {
             if let Ok(text) = fs::read_to_string(dir.join(RECEIPTS_FILE)) {
                 if let Ok(saved) = serde_json::from_str::<ReceiptFile>(&text) {
@@ -186,20 +452,58 @@ impl DsGatewayState {
     }
     /// In-place variant of [`Self::persist_receipts`] so newly discovered anchors stay registered.
     pub(crate) fn persist_receipts_in_place(&mut self) -> Result<(), RpcErr> {
+        let pid = std::process::id();
+        let seq = RECEIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.persist_receipts_with_ops(
+            pid,
+            seq,
+            diff_sdk::dsvault_container::restrict_owner_only_permissions,
+            |bak, target| fs::rename(bak, target),
+        )
+    }
+
+    fn persist_receipts_with_ops<FRestrict, FRollback>(
+        &mut self,
+        pid: u32,
+        seq: u64,
+        post_rename_restrict: FRestrict,
+        rollback_rename: FRollback,
+    ) -> Result<(), RpcErr>
+    where
+        FRestrict: Fn(&Path) -> std::io::Result<()>,
+        FRollback: Fn(&Path, &Path) -> std::io::Result<()>,
+    {
         let Some(dir) = self.state_dir.clone() else {
             return Ok(());
         };
-        let fail = |what: &str, e: std::io::Error| rpc_err(-32603, format!("{what}: {e}"));
+        let fail = |what: &str, e: std::io::Error| {
+            let message = format!("{what}: {e}");
+            rpc_err(-32603, redact_host_paths(&message))
+        };
         if is_symlink(&dir) {
             return Err(rpc_err(-32603, "refusing symlinked state_dir"));
         }
         fs::create_dir_all(&dir).map_err(|e| fail("create state_dir failed", e))?;
-        let (target, tmp) = (
-            dir.join(RECEIPTS_FILE),
-            dir.join(format!("{RECEIPTS_FILE}.tmp")),
-        );
-        if is_symlink(&target) || is_symlink(&tmp) {
-            return Err(rpc_err(-32603, "refusing symlinked receipt path"));
+        validate_no_symlink_or_reparse_in_chain(&dir, None).map_err(|e| {
+            rpc_err(
+                -32603,
+                redact_host_paths(&format!("refusing reparse state_dir: {}", e.message)),
+            )
+        })?;
+        let target = dir.join(RECEIPTS_FILE);
+        let tmp = dir.join(format!(".{RECEIPTS_FILE}.{pid}.{seq}.tmp"));
+        let bak = dir.join(format!(".{RECEIPTS_FILE}.{pid}.{seq}.bak"));
+        for (path, label) in [
+            (&target, "receipt path"),
+            (&tmp, "tmp receipt path"),
+            (&bak, "backup receipt path"),
+        ] {
+            validate_no_symlink_or_reparse_in_chain(path, Some(&dir)).map_err(|e| {
+                rpc_err(
+                    -32603,
+                    redact_host_paths(&format!("refusing reparse {label}: {}", e.message)),
+                )
+            })?;
         }
         let json_text = serde_json::to_string(&ReceiptFile {
             next_receipt_seq: self.next_receipt_seq,
@@ -207,26 +511,76 @@ impl DsGatewayState {
         })
         .map_err(|e| rpc_err(-32603, format!("serialize receipts failed: {e}")))?;
         let scrubbed = self.ensure_zero_raw_leak(&json_text)?;
-        let mut file = fs::File::create(&tmp).map_err(|e| fail("create tmp failed", e))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| fail("create tmp failed", e))?;
+        if let Err(e) = diff_sdk::dsvault_container::restrict_owner_only_permissions(&tmp) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(fail("restrict tmp permissions failed", e));
+        }
         let write_result = file
             .write_all(scrubbed.as_bytes())
-            .and_then(|()| {
-                diff_sdk::dsvault_container::restrict_owner_only_permissions(&tmp).map_err(|e| {
-                    std::io::Error::new(e.kind(), format!("restrict tmp permissions: {e}"))
-                })
-            })
             .and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp);
             return Err(fail("write tmp failed", e));
         }
+        let target_meta = fs::symlink_metadata(&target).ok();
+        let target_is_regular = matches!(
+            target_meta.as_ref(),
+            Some(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file()
+        );
+        let mut bak_created = false;
+        if target_is_regular {
+            if let Err(e) =
+                diff_sdk::dsvault_container::copy_file_to_new_restricted_backup(&target, &bak)
+            {
+                let _ = fs::remove_file(&tmp);
+                return Err(rpc_err(
+                    -32603,
+                    redact_host_paths(&format!("backup target failed: {e}")),
+                ));
+            }
+            bak_created = true;
+        }
         if let Err(e) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
+            if bak_created {
+                let _ = fs::remove_file(&bak);
+            }
             return Err(fail("rename tmp failed", e));
         }
-        diff_sdk::dsvault_container::restrict_owner_only_permissions(&target)
-            .map_err(|e| fail("restrict receipt permissions failed", e))?;
+        if let Err(e) = post_rename_restrict(&target) {
+            if bak_created {
+                return match rollback_rename(&bak, &target) {
+                    Ok(()) => Err(rpc_err(
+                        -32603,
+                        redact_host_paths(&format!(
+                            "restrict receipt permissions failed (restored backup): {e}"
+                        )),
+                    )),
+                    Err(rb_err) => Err(rpc_err(
+                        -32603,
+                        redact_host_paths(&format!(
+                            "restrict receipt permissions failed: {e}; backup rollback failed (backup preserved): {rb_err}"
+                        )),
+                    )),
+                };
+            }
+            return Err(fail("restrict receipt permissions failed", e));
+        }
+        self.last_persist_warning = None;
+        if bak_created {
+            if let Err(e) = fs::remove_file(&bak) {
+                self.last_persist_warning = Some(redact_host_paths(&format!(
+                    "post-commit backup cleanup failed (will be swept on load): {e}"
+                )));
+            }
+        }
         Ok(())
     }
     /// Issue an unforgeable single-use host approval token bound to `plan_digest`.
@@ -414,7 +768,13 @@ impl DsGatewayState {
         parent_key: Option<&str>,
     ) -> Result<(), RpcErr> {
         match value {
-            Value::String(text) => self.scrub_output_string(text),
+            Value::String(text) => {
+                if is_cryptographic_digest_literal(text) {
+                    Ok(())
+                } else {
+                    self.scrub_output_string(text)
+                }
+            }
             Value::Array(items) => {
                 for item in items {
                     self.ensure_zero_raw_leak_value_at(item, None)?;
@@ -695,23 +1055,36 @@ pub fn resolve_within_root(canon_root: &Path, raw: &str) -> Result<PathBuf, RpcE
             Component::Normal(part) => {
                 cur.push(part);
                 if is_symlink(&cur) {
-                    return Err(rpc_err(-32602, format!("invalid path: symlink `{raw}`")));
+                    return Err(rpc_err(
+                        -32602,
+                        redact_host_paths(&format!("invalid path: symlink `{raw}`")),
+                    ));
+                }
+                if validate_no_symlink_or_reparse_in_chain(&cur, Some(canon_root)).is_err() {
+                    return Err(rpc_err(
+                        -32602,
+                        redact_host_paths(&format!("invalid path: reparse point in `{raw}`")),
+                    ));
                 }
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(rpc_err(
                     -32602,
-                    format!("invalid path: `{raw}` escapes root"),
+                    redact_host_paths(&format!("invalid path: `{raw}` escapes root")),
                 ))
             }
         }
     }
-    let canon = fs::canonicalize(&cur)
-        .map_err(|e| rpc_err(-32602, format!("invalid path `{raw}`: {e}")))?;
+    let canon = fs::canonicalize(&cur).map_err(|e| {
+        rpc_err(
+            -32602,
+            redact_host_paths(&format!("invalid path `{raw}`: {e}")),
+        )
+    })?;
     if !canon.starts_with(canon_root) {
         return Err(rpc_err(
             -32602,
-            format!("invalid path: `{raw}` escapes root"),
+            redact_host_paths(&format!("invalid path: `{raw}` escapes root")),
         ));
     }
     Ok(canon)
@@ -937,35 +1310,279 @@ pub fn handle_ds_redact_context(
         str_param(params, "before_text"),
         str_param(params, "after_text"),
     );
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_expected_revisions: BTreeMap<String, String> = BTreeMap::new();
+    match params.get("expected_revisions") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            let Some(obj) = value.as_object() else {
+                return Err(rpc_err(
+                    -32602,
+                    "invalid params: expected_revisions must be an object",
+                ));
+            };
+            for (rel, rev) in obj {
+                let Some(rev) = rev.as_str() else {
+                    return Err(rpc_err(
+                        -32602,
+                        redact_host_paths(&format!(
+                            "invalid params: expected revision for {rel} must be a string"
+                        )),
+                    ));
+                };
+                raw_expected_revisions.insert(rel.clone(), rev.to_string());
+            }
+        }
+    }
+    let expected_revisions = NormalizedExpectedRevisions::from_raw_map(&raw_expected_revisions)
+        .map_err(|e| rpc_err(-32602, redact_host_paths(&e.message)))?;
+    let stale_policy_raw = match params.get("stale_policy") {
+        None | Some(Value::Null) => "reject",
+        Some(value) => match value.as_str() {
+            Some("reject") => "reject",
+            Some("refresh") => "refresh",
+            _ => {
+                return Err(rpc_err(
+                    -32602,
+                    "invalid params: stale_policy must be 'reject' or 'refresh'",
+                ));
+            }
+        },
+    };
     let roots = str_array(params, "candidate_roots");
     let starts: Vec<PathBuf> = if roots.is_empty() {
         vec![canon_root.to_path_buf()]
     } else {
         roots
             .iter()
-            .map(|raw| resolve_within_root(canon_root, raw))
+            .map(|raw| {
+                resolve_within_root(canon_root, raw)
+                    .map_err(|(code, message, data)| (code, redact_host_paths(&message), data))
+            })
             .collect::<Result<Vec<_>, _>>()?
     };
+    let mut skipped_files: Vec<String> = Vec::new();
+    let mut coverage_incomplete = false;
+    let mut candidate_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
     for start in &starts {
-        for (rel, text) in collect_utf8_files(canon_root, start, SCAN_FILES, SCAN_FILE_BYTES) {
-            files.entry(rel).or_insert(text);
+        let found = collect_candidate_paths(
+            canon_root,
+            start,
+            SCAN_FILES,
+            &mut skipped_files,
+            &mut coverage_incomplete,
+        );
+        for (rel, path) in found {
+            if candidate_paths.len() >= SCAN_FILES {
+                coverage_incomplete = true;
+                break;
+            }
+            candidate_paths.entry(rel).or_insert(path);
         }
     }
-    let seed_rel = if let Some(raw) = &seed_raw {
-        let canon = resolve_within_root(canon_root, raw)?;
-        let meta =
-            fs::metadata(&canon).map_err(|e| rpc_err(-32602, format!("invalid seed_path: {e}")))?;
-        if !meta.is_file() {
+    let seed_target = if let Some(raw) = &seed_raw {
+        let canon = resolve_within_root(canon_root, raw)
+            .map_err(|(code, message, data)| (code, redact_host_paths(&message), data))?;
+        validate_no_symlink_or_reparse_in_chain(&canon, Some(canon_root))
+            .map_err(|_| rpc_err(-32602, "invalid params: seed_path is not a regular file"))?;
+        let meta = fs::symlink_metadata(&canon).map_err(|e| {
+            let message = format!("invalid seed_path: {e}");
+            rpc_err(-32602, redact_host_paths(&message))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(rpc_err(-32602, "invalid params: seed_path is not a file"));
         }
-        let Some((rel, text)) = read_utf8_file(canon_root, &canon, &meta, SCAN_FILE_BYTES) else {
-            return Err(rpc_err(
-                -32602,
-                "invalid params: seed_path is not a bounded UTF-8 file",
-            ));
+        let rel = rel_posix(canon_root, &canon)
+            .ok_or_else(|| rpc_err(-32602, "invalid params: seed_path is outside root"))?;
+        Some((rel, canon))
+    } else {
+        None
+    };
+    if let Some((rel, path)) = &seed_target {
+        candidate_paths.insert(rel.clone(), path.clone());
+    }
+
+    let seed_rel = seed_target.as_ref().map(|(rel, _)| rel.clone());
+    let mut ordered_candidates: Vec<(String, PathBuf)> = Vec::new();
+    if let Some((rel, path)) = &seed_target {
+        ordered_candidates.push((rel.clone(), path.clone()));
+    }
+    for (rel, path) in &candidate_paths {
+        if seed_rel.as_deref() == Some(rel.as_str()) {
+            continue;
+        }
+        ordered_candidates.push((rel.clone(), path.clone()));
+    }
+    let mut matched_expected_keys: BTreeSet<String> = BTreeSet::new();
+    let mut resolved_expected: BTreeMap<String, ContentRevision> = BTreeMap::new();
+    for (rel, _) in &ordered_candidates {
+        if let Some((key, revision)) = expected_revisions
+            .resolve_unique(&[rel.as_str()])
+            .map_err(|e| rpc_err(-32602, redact_host_paths(&e.message)))?
+        {
+            matched_expected_keys.insert(key);
+            resolved_expected.insert(rel.clone(), revision);
+        }
+    }
+    expected_revisions
+        .ensure_all_matched(&matched_expected_keys)
+        .map_err(|e| rpc_err(-32602, redact_host_paths(&e.message)))?;
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut file_revisions: BTreeMap<String, String> = BTreeMap::new();
+    let mut truncated_paths: Vec<String> = Vec::new();
+    let mut refreshed_from_stale = false;
+    let mut verified_count: usize = 0;
+    let mut all_auth_checked = true;
+    let mut compared_count: usize = 0;
+    let mut all_files_compared = true;
+    let mut any_ooxml_applicable = false;
+    let mut all_ooxml_sanitized = true;
+    let mut sanitize_not_applicable_count: usize = 0;
+    let mut total_corpus_bytes: usize = 0;
+    for (rel, path) in &ordered_candidates {
+        let is_seed = seed_rel.as_deref() == Some(rel.as_str());
+        if !is_seed && total_corpus_bytes >= MAX_TOTAL_CORPUS_BYTES {
+            coverage_incomplete = true;
+            truncated_paths.push(rel.clone());
+            continue;
+        }
+        let expected_rev = resolved_expected.get(rel).cloned();
+        let stale_policy = if stale_policy_raw == "refresh" {
+            StaleRevisionPolicy::Refresh
+        } else {
+            StaleRevisionPolicy::Reject
         };
-        files.entry(rel.clone()).or_insert(text);
+        let verified = match verify_live_file_authorization_and_freshness_under_root(
+            path,
+            Some(canon_root),
+            &LiveFileGuardOptions {
+                state_dir: state.state_dir.as_deref(),
+                expected_revision: expected_rev.as_ref(),
+                stale_policy,
+                require_registered: false,
+                max_bytes: max_scan_bytes_for_path(path),
+            },
+        ) {
+            Ok(verified) => verified,
+            Err(e) => {
+                let message = redact_host_paths(&e.message);
+                let code = e.code.as_str();
+                let code_is = |expected: &str| code.eq_ignore_ascii_case(expected);
+                if code_is("stale_content_revision") {
+                    return Err((
+                        -32603,
+                        message,
+                        Some(json!({
+                            "abort_reason": "stale_content_revision",
+                            "stale_path": rel,
+                            "expected_revision": e.expected_revision,
+                            "actual_revision": e.actual_revision,
+                        })),
+                    ));
+                }
+                if code_is("project_removed")
+                    || code_is("project_paused")
+                    || code_is("project_archived")
+                {
+                    return Err((
+                        -32603,
+                        message,
+                        Some(json!({"abort_reason": "revoked", "error_code": code})),
+                    ));
+                }
+                if code_is("authorization_denied") || code_is("feature_unavailable") {
+                    return Err((
+                        -32603,
+                        message,
+                        Some(json!({"abort_reason": "scope_denied", "error_code": code})),
+                    ));
+                }
+                if code_is("excluded_by_no_scan") {
+                    if is_seed {
+                        return Err((
+                            -32603,
+                            message,
+                            Some(json!({
+                                "abort_reason": "scope_denied",
+                                "error_code": "excluded_by_no_scan",
+                            })),
+                        ));
+                    }
+                    skipped_files.push(rel.clone());
+                    continue;
+                }
+                if code_is("symlink_or_non_regular") {
+                    if is_seed {
+                        return Err(rpc_err(-32602, message));
+                    }
+                    coverage_incomplete = true;
+                    skipped_files.push(rel.clone());
+                    continue;
+                }
+                if code_is("io_error") || code_is("ioerror") {
+                    if is_seed {
+                        return Err(rpc_err(-32603, message));
+                    }
+                    coverage_incomplete = true;
+                    skipped_files.push(rel.clone());
+                    continue;
+                }
+                if code_is("file_too_large") {
+                    if is_seed {
+                        return Err(rpc_err(-32603, message));
+                    }
+                    coverage_incomplete = true;
+                    skipped_files.push(rel.clone());
+                    truncated_paths.push(rel.clone());
+                    continue;
+                }
+                if is_seed {
+                    return Err(rpc_err(-32603, message));
+                }
+                coverage_incomplete = true;
+                skipped_files.push(rel.clone());
+                continue;
+            }
+        };
+        if total_corpus_bytes.saturating_add(verified.bytes.len()) > MAX_TOTAL_CORPUS_BYTES {
+            coverage_incomplete = true;
+            truncated_paths.push(rel.clone());
+            continue;
+        }
+        total_corpus_bytes += verified.bytes.len();
+        refreshed_from_stale |= verified.refreshed_from_stale;
+        all_auth_checked &= verified.authorization_checked;
+        verified_count += 1;
+        let file_compared = expected_rev.is_some();
+        if file_compared {
+            compared_count += 1;
+        }
+        all_files_compared &= file_compared;
+        file_revisions.insert(rel.clone(), verified.revision.as_str().to_string());
+        let extracted = extract_redacted_agent_text(
+            rel,
+            &verified.bytes,
+            &AgentRedactionOptions {
+                redact_secrets: false,
+                ..AgentRedactionOptions::default()
+            },
+        );
+        coverage_incomplete |= extracted.coverage_incomplete;
+        let ooxml_applicable = is_ooxml_path(path) || extracted.sanitized_before_redaction;
+        if ooxml_applicable {
+            any_ooxml_applicable = true;
+            all_ooxml_sanitized &= extracted.sanitized_before_redaction;
+        } else {
+            sanitize_not_applicable_count += 1;
+        }
+        if extracted.coverage_incomplete && extracted.text.is_empty() {
+            if is_seed {
+                files.insert(rel.clone(), String::new());
+            }
+            continue;
+        }
+        files.entry(rel.clone()).or_insert(extracted.text);
+    }
+    let seed_rel = if let Some(rel) = seed_rel {
         rel
     } else {
         let by_query = (!query.is_empty())
@@ -1117,20 +1734,139 @@ pub fn handle_ds_redact_context(
         },
         &ctx_candidates,
     );
+    truncated_paths.sort();
+    truncated_paths.dedup();
+    skipped_files.sort();
+    skipped_files.dedup();
+    let sanitized_before_redaction = any_ooxml_applicable && all_ooxml_sanitized;
+    let authorization_checked = verified_count > 0 && all_auth_checked;
+    let revisions_compared = compared_count > 0;
+    let freshness_verified = verified_count > 0 && all_files_compared;
     let anchors = json!({"count": state.anchor_kinds.len(), "kinds": state.anchor_kinds.clone()});
-    let mut out = json!({"context_pack": pack, "impact_report": impact, "anchors": anchors, "zero_raw_leak_verified": true});
+    let mut out = json!({
+        "context_pack": pack,
+        "impact_report": impact,
+        "anchors": anchors,
+        "zero_raw_leak_verified": false,
+        "freshness_verified": freshness_verified,
+        "authorization_checked": authorization_checked,
+        "revisions_compared": revisions_compared,
+        "sanitized_before_redaction": sanitized_before_redaction,
+        "sanitize_not_applicable_count": sanitize_not_applicable_count,
+        "coverage_incomplete": coverage_incomplete,
+        "truncated_paths": truncated_paths,
+        "skipped_files": skipped_files,
+        "refreshed_from_stale": refreshed_from_stale,
+        "file_revisions": file_revisions,
+    });
     state.ensure_zero_raw_leak_value(&mut out)?;
     let serialized = serde_json::to_string(&out)
         .map_err(|e| rpc_err(-32603, format!("serialize gateway output failed: {e}")))?;
     if state.contains_registered_secret(&serialized) {
         return Err(rpc_err(-32603, "Raw secret leak blocked by @ds gateway"));
     }
+    out["zero_raw_leak_verified"] = Value::Bool(true);
     Ok(out)
+}
+
+/// Returns `true` only when `s` is exactly `blake3:<64 hex>` or `sha256:<64 hex>`.
+fn is_cryptographic_digest_literal(s: &str) -> bool {
+    let (prefix, hex) = match s.split_once(':') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    matches!(prefix, "blake3" | "sha256")
+        && hex.len() == 64
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_literals_are_skipped_while_real_secrets_are_redacted() {
+        let blake3_digest =
+            "blake3:330d1db2045bb1233490b215870154cbaf0482bd7d966a7373512262910c1176";
+        let sha256_digest = format!("sha256:{}", "a".repeat(64));
+        let combined_digest = format!("blake3:{}", "b".repeat(64));
+
+        assert!(is_cryptographic_digest_literal(blake3_digest));
+        assert!(is_cryptographic_digest_literal(sha256_digest.as_str()));
+        assert!(is_cryptographic_digest_literal(combined_digest.as_str()));
+        let with_extra_text = format!("{blake3_digest} trailing");
+        let with_leading_space = format!(" {blake3_digest}");
+        let shortened = &blake3_digest[..blake3_digest.len() - 1];
+        let lengthened = format!("{blake3_digest}0");
+        let non_hex = "z".repeat(64);
+        let non_hex_digest = format!("blake3:{non_hex}");
+        assert!(!is_cryptographic_digest_literal(&with_extra_text));
+        assert!(!is_cryptographic_digest_literal(&with_leading_space));
+        assert!(!is_cryptographic_digest_literal(shortened));
+        assert!(!is_cryptographic_digest_literal(&lengthened));
+        assert!(!is_cryptographic_digest_literal(&non_hex_digest));
+
+        let mut digest_only = serde_json::json!({
+            "file_revisions": { "doc.txt": blake3_digest },
+            "revision": blake3_digest,
+            "sha256_digest": sha256_digest.as_str(),
+        });
+        let mut state = DsGatewayState::default();
+        state
+            .ensure_zero_raw_leak_value(&mut digest_only)
+            .expect("pure digest values must pass untouched");
+        assert_eq!(
+            digest_only["file_revisions"]["doc.txt"].as_str(),
+            Some(blake3_digest)
+        );
+        assert_eq!(digest_only["revision"].as_str(), Some(blake3_digest));
+        assert_eq!(
+            digest_only["sha256_digest"].as_str(),
+            Some(sha256_digest.as_str())
+        );
+        assert!(
+            state.anchor_to_secret.is_empty(),
+            "pure digest literals must not register secret anchors: {:?}",
+            state.anchor_to_secret
+        );
+        let serialized_digest_only =
+            serde_json::to_string(&digest_only).expect("serialize digest-only response");
+        assert!(!state.contains_registered_secret(&serialized_digest_only));
+
+        let raw_secret = ["sk", "live", "99887766554433221100aabbcc"].join("_");
+        let secret_text = format!("token={raw_secret}");
+        let combined_text = format!("{combined_digest} trailing token={raw_secret}");
+        let mut mixed = serde_json::json!({
+            "file_revisions": { "doc.txt": blake3_digest },
+            "revision": blake3_digest,
+            "sha256_digest": sha256_digest.as_str(),
+            "note": secret_text,
+            "combined": combined_text,
+        });
+        let mut mixed_state = DsGatewayState::default();
+        mixed_state
+            .ensure_zero_raw_leak_value(&mut mixed)
+            .expect("mixed digest and secret payload must scrub cleanly");
+        assert_eq!(
+            mixed["file_revisions"]["doc.txt"].as_str(),
+            Some(blake3_digest)
+        );
+        assert_eq!(mixed["revision"].as_str(), Some(blake3_digest));
+        assert_eq!(
+            mixed["sha256_digest"].as_str(),
+            Some(sha256_digest.as_str())
+        );
+        let serialized_mixed = serde_json::to_string(&mixed).expect("serialize mixed response");
+        assert!(
+            !serialized_mixed.contains(&raw_secret),
+            "raw secret leaked into serialized output: {serialized_mixed}"
+        );
+        assert!(
+            serialized_mixed.contains("<<DS:SECRET_"),
+            "expected secret anchors in serialized output: {serialized_mixed}"
+        );
+        assert!(!mixed_state.contains_registered_secret(&serialized_mixed));
+    }
 
     #[test]
     fn redact_text_anchors_redact_core_secrets_and_pii() {
@@ -1220,5 +1956,154 @@ mod tests {
         assert!(!content.contains("4111111111111111"), "{content}");
         assert!(content.contains("<<DS:SECRET_"), "{content}");
         assert!(state.secret_to_anchor.contains_key("4111111111111111"));
+    }
+
+    #[test]
+    fn persist_receipts_and_load_cleanup_leave_no_temp_artifacts() {
+        let seq_base = super::RECEIPT_TMP_SEQ.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ds_gateway_redact_receipts_test_{}_{}",
+            std::process::id(),
+            seq_base
+        ));
+        fs::create_dir_all(&dir).expect("create temp state dir");
+        let mut state = DsGatewayState::load(Some(dir.clone()));
+        state
+            .persist_receipts_in_place()
+            .expect("persist receipts in place");
+        let receipt_path = dir.join(super::RECEIPTS_FILE);
+        let before = fs::read_to_string(&receipt_path).expect("read persisted receipt file");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("read state dir")
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert!(names
+            .iter()
+            .any(|name| name.as_str() == super::RECEIPTS_FILE));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.ends_with(".tmp") || name.ends_with(".bak")),
+            "persist must not leave tmp or bak files: {names:?}"
+        );
+        let dead_pid = 999_999_999u32;
+        let dead_tmp = dir.join(format!(".{}.{}.0.tmp", super::RECEIPTS_FILE, dead_pid));
+        let dead_bak = dir.join(format!(".{}.{}.1.bak", super::RECEIPTS_FILE, dead_pid));
+        fs::write(&dead_tmp, b"orphan tmp").expect("write dead-pid tmp");
+        fs::write(&dead_bak, b"orphan bak").expect("write dead-pid bak");
+        let live_pid = std::process::id();
+        let live_tmp = dir.join(format!(".{}.{}.9000.tmp", super::RECEIPTS_FILE, live_pid));
+        let live_bak = dir.join(format!(".{}.{}.9001.bak", super::RECEIPTS_FILE, live_pid));
+        fs::write(&live_tmp, b"live tmp").expect("write live-pid tmp");
+        fs::write(&live_bak, b"live bak").expect("write live-pid bak");
+        let reloaded = DsGatewayState::load(Some(dir.clone()));
+        assert!(reloaded.state_dir.is_some());
+        assert!(!dead_tmp.exists(), "load must remove dead-pid tmp files");
+        assert!(!dead_bak.exists(), "load must remove dead-pid bak files");
+        assert!(live_tmp.exists(), "load must preserve live-pid tmp files");
+        assert!(live_bak.exists(), "load must preserve live-pid bak files");
+        assert_eq!(
+            fs::read_to_string(&receipt_path).expect("read receipt file after load"),
+            before
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_receipts_rejects_preplanted_hardlink_bak_without_clobbering_victim() {
+        let seq_base = super::RECEIPT_TMP_SEQ.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ds_gateway_redact_reg1_test_{}_{}",
+            std::process::id(),
+            seq_base
+        ));
+        fs::create_dir_all(&dir).expect("create temp state dir");
+        let mut state = DsGatewayState::load(Some(dir.clone()));
+        state
+            .persist_receipts_in_place()
+            .expect("persist initial receipts");
+        let receipt_path = dir.join(super::RECEIPTS_FILE);
+        let receipts_before = fs::read(&receipt_path).expect("read receipt file");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"VICTIM_BYTES_INTACT_REG1").expect("write victim");
+        let pid = std::process::id();
+        let seq = super::RECEIPT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bak = dir.join(format!(".{}.{}.{}.bak", super::RECEIPTS_FILE, pid, seq));
+        fs::hard_link(&victim, &bak).expect("preplant hardlink bak");
+        assert!(bak.exists());
+        let result = state.persist_receipts_with_ops(
+            pid,
+            seq,
+            diff_sdk::dsvault_container::restrict_owner_only_permissions,
+            |b, d| fs::rename(b, d),
+        );
+        assert!(result.is_err(), "preplanted hardlink bak must fail persist");
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"VICTIM_BYTES_INTACT_REG1"
+        );
+        assert!(bak.exists(), "bak hardlink must be preserved");
+        assert_eq!(
+            fs::read(&receipt_path).expect("read receipt file"),
+            receipts_before
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_receipts_rolls_back_and_preserves_bak_on_restrict_failure() {
+        let seq_base = super::RECEIPT_TMP_SEQ.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ds_gateway_redact_reg2_test_{}_{}",
+            std::process::id(),
+            seq_base
+        ));
+        fs::create_dir_all(&dir).expect("create temp state dir");
+        let mut state = DsGatewayState::load(Some(dir.clone()));
+        state
+            .persist_receipts_in_place()
+            .expect("persist v1 receipts");
+        let receipt_path = dir.join(super::RECEIPTS_FILE);
+        let orig_bytes = fs::read(&receipt_path).expect("read v1 receipts");
+        state.next_receipt_seq += 1;
+        let pid = std::process::id();
+
+        let seq_a = super::RECEIPT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let result_a = state.persist_receipts_with_ops(
+            pid,
+            seq_a,
+            |_: &Path| Err(std::io::Error::other("injected restrict failure")),
+            |bak, target| fs::rename(bak, target),
+        );
+        assert!(result_a.is_err(), "restrict failure must fail persist");
+        assert_eq!(
+            fs::read(&receipt_path).expect("read receipts after rollback"),
+            orig_bytes
+        );
+
+        let seq_b = super::RECEIPT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let result_b = state.persist_receipts_with_ops(
+            pid,
+            seq_b,
+            |_: &Path| Err(std::io::Error::other("injected restrict failure")),
+            |_: &Path, _: &Path| Err(std::io::Error::other("injected rollback failure")),
+        );
+        let (_, msg, _) = result_b.expect_err("double failure must return Err");
+        assert!(
+            msg.contains("restrict"),
+            "message must mention restrict: {msg}"
+        );
+        assert!(
+            msg.contains("rollback"),
+            "message must mention rollback: {msg}"
+        );
+        let bak = dir.join(format!(".{}.{}.{}.bak", super::RECEIPTS_FILE, pid, seq_b));
+        assert!(
+            bak.exists(),
+            "backup must be preserved after rollback failure"
+        );
+        assert_eq!(fs::read(&bak).expect("read preserved bak"), orig_bytes);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

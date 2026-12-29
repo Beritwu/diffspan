@@ -50,6 +50,8 @@ pub use diff_plan;
 #[cfg(feature = "cabi")]
 pub mod abi_core;
 pub mod action_pr_runner;
+/// Live authorization, freshness verification, and sanitize-first agent redaction guard.
+pub mod agent_context_guard;
 pub mod ai_draft_groups;
 pub mod app_residual;
 pub mod bm25_index;
