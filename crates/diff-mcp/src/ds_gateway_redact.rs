@@ -406,21 +406,46 @@ impl DsGatewayState {
     }
     /// Recursively scrub and verify every string value and object key inside `value`, failing closed with `-32603` if a raw registered secret or genuine scan leak remains.
     pub fn ensure_zero_raw_leak_value(&mut self, value: &mut Value) -> Result<(), RpcErr> {
+        self.ensure_zero_raw_leak_value_at(value, None)
+    }
+    fn ensure_zero_raw_leak_value_at(
+        &mut self,
+        value: &mut Value,
+        parent_key: Option<&str>,
+    ) -> Result<(), RpcErr> {
         match value {
             Value::String(text) => self.scrub_output_string(text),
             Value::Array(items) => {
                 for item in items {
-                    self.ensure_zero_raw_leak_value(item)?;
+                    self.ensure_zero_raw_leak_value_at(item, None)?;
                 }
                 Ok(())
             }
             Value::Object(map) => {
                 let original = std::mem::take(map);
                 let mut rebuilt = serde_json::Map::new();
+                let receipts_map = parent_key == Some("receipts");
                 for (mut key, mut entry) in original {
-                    self.scrub_output_string(&mut key)?;
-                    self.ensure_zero_raw_leak_value(&mut entry)?;
-                    rebuilt.insert(key, entry);
+                    if receipts_map {
+                        if self.contains_registered_secret(&key) {
+                            return Err(rpc_err(-32603, "Raw secret leak blocked by @ds gateway"));
+                        }
+                    } else {
+                        self.scrub_output_string(&mut key)?;
+                    }
+                    if is_opaque_integrity_field(&key) && entry.is_string() {
+                        if self.contains_registered_secret(entry.as_str().unwrap_or_default()) {
+                            return Err(rpc_err(-32603, "Raw secret leak blocked by @ds gateway"));
+                        }
+                    } else {
+                        self.ensure_zero_raw_leak_value_at(&mut entry, Some(&key))?;
+                    }
+                    if rebuilt.insert(key, entry).is_some() {
+                        return Err(rpc_err(
+                            -32603,
+                            "duplicate object key after gateway scrubbing",
+                        ));
+                    }
                 }
                 *map = rebuilt;
                 Ok(())
@@ -494,6 +519,9 @@ pub(crate) fn is_ds_anchor_token(token: &str) -> bool {
         && inner
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+fn is_opaque_integrity_field(key: &str) -> bool {
+    key.ends_with("_digest") || key == "history_snapshot_id" || key == "receipt_id"
 }
 fn scan_anchor_sequence(
     text: &str,
@@ -1137,5 +1165,60 @@ mod tests {
             state.rehydrate_text(&redacted).expect("rehydrate anchors"),
             raw
         );
+    }
+
+    #[test]
+    fn opaque_integrity_fields_are_not_rewritten_by_heuristic_scan() {
+        let mut state = DsGatewayState::default();
+        let digest = "blake3:5b9b9b6f6d206085f99f8cdf676909cb56c2907208901813fe22f70139e464e2";
+        let original = json!({
+            "plan_digest": digest,
+            "before_digest": digest,
+            "after_digest": digest,
+            "receipt_id": "ds_rcpt_000001",
+            "history_snapshot_id": "ds_gw_5b9b9b6f6d206085f99f8cdf676909cb56c2907208901813fe22f70139e464e2_2907208901813",
+            "receipts": {
+                "ds_rcpt_4111111111111111": {
+                    "receipt_id": "ds_rcpt_4111111111111111",
+                    "plan_digest": digest
+                }
+            }
+        });
+        let mut value = original.clone();
+        state
+            .ensure_zero_raw_leak_value(&mut value)
+            .expect("opaque integrity fields must pass unchanged");
+        assert_eq!(value, original);
+        assert!(state.secret_to_anchor.is_empty());
+        assert!(state.anchor_to_secret.is_empty());
+    }
+
+    #[test]
+    fn opaque_integrity_field_with_registered_secret_fails_closed() {
+        let mut state = DsGatewayState::default();
+        let secret = "sk_live_registered_secret_123456";
+        let anchor = state.register_anchor(AnchorKind::Secret, secret);
+        for key in ["plan_digest", "history_snapshot_id", "receipt_id"] {
+            let mut value = json!({ key: format!("blake3:prefix_{secret}_suffix") });
+            let error = state
+                .ensure_zero_raw_leak_value(&mut value)
+                .expect_err("registered secret in opaque field must fail closed");
+            assert_eq!(error.0, -32603);
+            assert_eq!(error.1, "Raw secret leak blocked by @ds gateway");
+            assert!(!value.to_string().contains(anchor.as_str()));
+        }
+    }
+
+    #[test]
+    fn normal_content_field_with_card_like_number_is_still_scrubbed() {
+        let mut state = DsGatewayState::default();
+        let mut value = json!({"content": "card number 4111111111111111"});
+        state
+            .ensure_zero_raw_leak_value(&mut value)
+            .expect("content leak should be scrubbed");
+        let content = value["content"].as_str().expect("content string");
+        assert!(!content.contains("4111111111111111"), "{content}");
+        assert!(content.contains("<<DS:SECRET_"), "{content}");
+        assert!(state.secret_to_anchor.contains_key("4111111111111111"));
     }
 }
