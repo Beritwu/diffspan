@@ -327,14 +327,107 @@ fn add_cli_input_path_needles(needles: &mut Vec<String>, raw_path: &str) {
     add_lexical_path_needles(needles, raw_path);
 }
 
+fn is_path_separator(byte: u8) -> bool {
+    byte == b'/' || byte == b'\\'
+}
+
+/// Returns the path prefixes ending at component boundaries, treating both `/`
+/// and `\\` as separators so Windows and UNC shapes work on every platform.
+fn lexical_path_ancestors(path: &str) -> Vec<&str> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut i = 0usize;
+    let mut unc = false;
+    let mut rooted = false;
+    let mut min_components = 2usize;
+
+    if bytes.len() >= 2 && is_path_separator(bytes[0]) && is_path_separator(bytes[1]) {
+        i = 2;
+        let verbatim =
+            bytes.get(i) == Some(&b'?') && bytes.get(i + 1).is_some_and(|b| is_path_separator(*b));
+        if verbatim {
+            i += 2;
+        }
+        let is_unc_keyword = verbatim
+            && bytes.len() >= i + 4
+            && bytes[i].eq_ignore_ascii_case(&b'u')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'n')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'c')
+            && is_path_separator(bytes[i + 3]);
+        if is_unc_keyword {
+            i += 4;
+            unc = true;
+        } else if !verbatim {
+            unc = true;
+        }
+        if unc {
+            rooted = true;
+            min_components = 1;
+        }
+    } else if is_path_separator(bytes[0]) {
+        rooted = true;
+        min_components = 1;
+        while bytes.get(i).is_some_and(|b| is_path_separator(*b)) {
+            i += 1;
+        }
+    }
+
+    if !unc && !rooted {
+        let has_drive =
+            bytes.get(i).is_some_and(u8::is_ascii_alphabetic) && bytes.get(i + 1) == Some(&b':');
+        if has_drive {
+            i += 2;
+            if bytes.get(i).is_some_and(|b| is_path_separator(*b)) {
+                min_components = 1;
+                while bytes.get(i).is_some_and(|b| is_path_separator(*b)) {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let mut components: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = i;
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && is_path_separator(bytes[cursor]) {
+            cursor += 1;
+        }
+        let start = cursor;
+        while cursor < bytes.len() && !is_path_separator(bytes[cursor]) {
+            cursor += 1;
+        }
+        if start < cursor {
+            components.push((start, cursor));
+        }
+    }
+    if components.len() < min_components {
+        return Vec::new();
+    }
+    (min_components..=components.len())
+        .map(|count| &path[..components[count - 1].1])
+        .collect()
+}
+
+fn push_path_needle(needles: &mut Vec<String>, ancestor: &str) {
+    if ancestor.is_empty() || ancestor.bytes().all(is_path_separator) {
+        return;
+    }
+    push_needle_variants(needles, ancestor);
+    let host_redacted = diff_sdk::agent_context_guard::redact_host_paths(ancestor);
+    if host_redacted != ancestor && (host_redacted.contains('/') || host_redacted.contains('\\')) {
+        push_needle_variants(needles, &host_redacted);
+    }
+}
+
 fn add_lexical_path_needles(needles: &mut Vec<String>, raw_path: &str) {
     if raw_path.is_empty() {
         return;
     }
     let stripped = super::strip_verbatim_prefix_str(raw_path);
-    let bases = [raw_path.to_string(), stripped];
-    for base in bases {
-        let base_path = PathBuf::from(&base);
+    for base in [raw_path, stripped.as_str()] {
+        let base_path = PathBuf::from(base);
         for ancestor in base_path.ancestors() {
             if ancestor.as_os_str().is_empty() {
                 break;
@@ -343,14 +436,10 @@ fn add_lexical_path_needles(needles: &mut Vec<String>, raw_path: &str) {
                 break;
             }
             let ancestor_text = ancestor.to_string_lossy();
-            let ancestor_str: &str = &ancestor_text;
-            push_needle_variants(needles, ancestor_str);
-            let host_redacted = diff_sdk::agent_context_guard::redact_host_paths(ancestor_str);
-            if host_redacted != ancestor_str
-                && (host_redacted.contains('/') || host_redacted.contains('\\'))
-            {
-                push_needle_variants(needles, &host_redacted);
-            }
+            push_path_needle(needles, &ancestor_text);
+        }
+        for ancestor in lexical_path_ancestors(base) {
+            push_path_needle(needles, ancestor);
         }
     }
 }
@@ -441,17 +530,17 @@ fn same_path(input: &Path, out: &Path) -> bool {
             None => base,
         }
     }
-    if resolve(input) == resolve(out) {
+    let resolved_same = resolve(input) == resolve(out);
+    #[cfg(any(feature = "directory", unix))]
+    if resolved_same {
         return true;
     }
     #[cfg(feature = "directory")]
-    {
-        if let (Some(left), Some(right)) = (
-            diff_sdk::space_dups::probe_physical_object_id(input),
-            diff_sdk::space_dups::probe_physical_object_id(out),
-        ) {
-            return left == right;
-        }
+    if let (Some(left), Some(right)) = (
+        diff_sdk::space_dups::probe_physical_object_id(input),
+        diff_sdk::space_dups::probe_physical_object_id(out),
+    ) {
+        return left == right;
     }
     #[cfg(unix)]
     {
@@ -460,7 +549,7 @@ fn same_path(input: &Path, out: &Path) -> bool {
             return (left.dev(), left.ino()) == (right.dev(), right.ino());
         }
     }
-    false
+    resolved_same
 }
 
 fn run_sanitize(parsed: &OutboundArgs) -> ExitCode {
@@ -644,6 +733,120 @@ mod tests {
             panic!("payload leaked host path: {rendered}");
         }
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn reg4_unc_and_windows_style_path_needles_are_lexical_per_variant() {
+        let variants = [
+            r"\\evil-host\share\secret.txt",
+            "//evil-host/share/secret.txt",
+            r"\\?\UNC\evil-host\share\secret.txt",
+            "//?/UNC/evil-host/share/secret.txt",
+            r"\\evil-host/share\secret.txt",
+            r"C:\Users\alice\secret.txt",
+            r"relative\dir\file.txt",
+        ];
+        for variant in variants {
+            let mut payload = serde_json::json!({ "path": variant });
+            clean_verbatim_in_value(&mut payload);
+            let mut needles: Vec<String> = Vec::new();
+            collect_path_needles_from_value(&payload, &mut needles);
+            let needles = finalize_needles(needles);
+            redact_input_paths_in_value(&mut payload, &needles);
+            let rendered = payload.to_string();
+            assert!(
+                !rendered.contains("evil-host")
+                    && !rendered.contains("alice")
+                    && !rendered.contains("relative"),
+                "variant {variant} leaked after redaction: {rendered}"
+            );
+            assert!(
+                rendered.contains("<redacted>"),
+                "variant {variant} was not redacted: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn reg4_unc_share_roots_and_host_only_variants_are_redacted() {
+        let cases = [
+            (
+                r"\\evil-host\share\secret.txt",
+                r"\\evil-host\share",
+                r"\\evil-host",
+            ),
+            (
+                "//evil-host/share/secret.txt",
+                "//evil-host/share",
+                "//evil-host",
+            ),
+            (
+                r"\\?\UNC\evil-host\share\secret.txt",
+                r"\\?\UNC\evil-host\share",
+                r"\\?\UNC\evil-host",
+            ),
+            (
+                "//?/UNC/evil-host/share/secret.txt",
+                "//?/UNC/evil-host/share",
+                "//?/UNC/evil-host",
+            ),
+        ];
+        for (full, share, host) in cases {
+            let mut needles = Vec::new();
+            add_lexical_path_needles(&mut needles, full);
+            let needles = finalize_needles(needles);
+            assert!(
+                needles
+                    .iter()
+                    .all(|needle| !needle.is_empty() && !needle.bytes().all(is_path_separator)),
+                "variant {full} produced empty or bare-separator needles: {needles:?}"
+            );
+            let mut payload = serde_json::json!({ "share": share, "host": host });
+            redact_input_paths_in_value(&mut payload, &needles);
+            let rendered = payload.to_string();
+            assert!(
+                !rendered.contains("evil-host"),
+                "variant {full} leaked share or host: {rendered}"
+            );
+            assert_eq!(
+                rendered.matches("<redacted>").count(),
+                2,
+                "variant {full} did not redact both share and host: {rendered}"
+            );
+        }
+
+        for variant in [
+            r"\\evil-host\share",
+            "//evil-host/share",
+            r"\\?\UNC\evil-host\share",
+            "//?/UNC/evil-host/share",
+            r"\\evil-host",
+            "//evil-host",
+            r"\\?\UNC\evil-host",
+            "//?/UNC/evil-host",
+        ] {
+            let mut payload = serde_json::json!({ "path": variant });
+            clean_verbatim_in_value(&mut payload);
+            let mut needles = Vec::new();
+            collect_path_needles_from_value(&payload, &mut needles);
+            let needles = finalize_needles(needles);
+            assert!(
+                needles
+                    .iter()
+                    .all(|needle| !needle.is_empty() && !needle.bytes().all(is_path_separator)),
+                "variant {variant} produced empty or bare-separator needles: {needles:?}"
+            );
+            redact_input_paths_in_value(&mut payload, &needles);
+            let rendered = payload.to_string();
+            assert!(
+                !rendered.contains("evil-host"),
+                "variant {variant} leaked host: {rendered}"
+            );
+            assert!(
+                rendered.contains("<redacted>"),
+                "variant {variant} was not redacted: {rendered}"
+            );
+        }
     }
 
     #[test]

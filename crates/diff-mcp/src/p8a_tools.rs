@@ -1009,11 +1009,156 @@ fn redact_all_host_paths_in_value(value: &mut Value) {
 
 #[cfg(feature = "directory")]
 fn redact_ledger_warning(ledger_error: &str, redact_paths: bool) -> String {
-    let base = redact_host_paths(ledger_error);
-    if !redact_paths {
-        return base;
+    let host_redacted = redact_host_paths(ledger_error);
+    let base = fold_absolute_path_spans(&redact_known_ledger_paths(&host_redacted));
+    if redact_paths {
+        fold_redacted_path_spans(&base)
+    } else {
+        base
     }
-    fold_redacted_path_spans(&base)
+}
+
+#[cfg(feature = "directory")]
+fn match_ledger_error_prefix(input: &str) -> Option<usize> {
+    const PREFIXES: [&str; 6] = [
+        "create savings ledger directory ",
+        "create directory ",
+        "write ",
+        "rename ",
+        "read ",
+        "decode ",
+    ];
+    PREFIXES
+        .iter()
+        .find(|prefix| input.starts_with(**prefix))
+        .map(|prefix| prefix.len())
+}
+
+#[cfg(feature = "directory")]
+fn redact_known_ledger_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if is_ledger_error_boundary(input, i) {
+            if let Some(prefix_len) = match_ledger_error_prefix(&input[i..]) {
+                let path_start = i + prefix_len;
+                if let Some(path_end) =
+                    ledger_path_error_separator(input, path_start).filter(|end| *end > path_start)
+                {
+                    out.push_str(&input[i..path_start]);
+                    out.push_str("<redacted>");
+                    i = path_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(feature = "directory")]
+fn is_ledger_error_boundary(input: &str, index: usize) -> bool {
+    if index == 0 {
+        return true;
+    }
+    let before = &input[..index];
+    before.ends_with('\n')
+        || before.ends_with('\r')
+        || before.ends_with(": ")
+        || before.ends_with(":\t")
+}
+
+#[cfg(feature = "directory")]
+fn ledger_line_end(input: &str, from: usize) -> usize {
+    input[from..]
+        .find(['\n', '\r'])
+        .map_or(input.len(), |offset| from + offset)
+}
+
+#[cfg(feature = "directory")]
+fn ledger_path_error_separator(input: &str, from: usize) -> Option<usize> {
+    let line_end = ledger_line_end(input, from);
+    let tail = &input[from..line_end];
+    let mut search = 0;
+    while let Some(offset) = tail[search..].find(": ") {
+        let separator = search + offset;
+        let after = separator + 2;
+        if match_ledger_error_prefix(&tail[after..]).is_some() {
+            return Some(from + separator);
+        }
+        search = after;
+        if search >= tail.len() {
+            break;
+        }
+    }
+    tail.rfind(": ").map(|offset| from + offset)
+}
+
+#[cfg(feature = "directory")]
+fn ledger_path_end(input: &str, from: usize) -> usize {
+    ledger_path_error_separator(input, from).unwrap_or_else(|| ledger_line_end(input, from))
+}
+
+#[cfg(feature = "directory")]
+fn fold_absolute_path_spans(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if starts_absolute_path(input, i) {
+            let end = absolute_path_end(input, i);
+            if end > i {
+                out.push_str("<redacted>");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(feature = "directory")]
+fn starts_absolute_path(input: &str, index: usize) -> bool {
+    let bytes = input.as_bytes();
+    if index > 0 {
+        let prev = input[..index].chars().next_back().unwrap();
+        if prev.is_alphanumeric() || matches!(prev, '_' | '>' | '/' | '\\') {
+            return false;
+        }
+    }
+    let byte = bytes[index];
+    if byte == b'/' || byte == b'\\' {
+        return bytes
+            .get(index + 1)
+            .is_some_and(|next| !next.is_ascii_whitespace() && *next != b':');
+    }
+    index + 2 < bytes.len()
+        && byte.is_ascii_alphabetic()
+        && bytes[index + 1] == b':'
+        && matches!(bytes[index + 2], b'/' | b'\\')
+}
+
+#[cfg(feature = "directory")]
+fn absolute_path_end(input: &str, index: usize) -> usize {
+    let bytes = input.as_bytes();
+    if bytes[index].is_ascii_alphabetic() && bytes.get(index + 1) == Some(&b':') {
+        let tail = index + 3;
+        if tail >= input.len()
+            || input[tail..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            return index + 2;
+        }
+        return ledger_path_end(input, tail);
+    }
+    ledger_path_end(input, index)
 }
 
 #[cfg(feature = "directory")]
@@ -1024,7 +1169,7 @@ fn fold_redacted_path_spans(input: &str) -> String {
         if let Some(token_len) = match_placeholder_token(&input[i..]) {
             let after = i + token_len;
             if matches!(input.as_bytes().get(after), Some(&b'\\') | Some(&b'/')) {
-                let end = scan_redacted_path_end(input, after);
+                let end = ledger_path_end(input, after);
                 out.push_str("<redacted>");
                 i = end;
             } else {
@@ -1051,40 +1196,6 @@ fn match_placeholder_token(input: &str) -> Option<usize> {
         }
     }
     None
-}
-
-#[cfg(feature = "directory")]
-fn scan_redacted_path_end(input: &str, from: usize) -> usize {
-    let bytes = input.as_bytes();
-    let mut i = from;
-    while i < input.len() {
-        if let Some(token_len) = match_placeholder_token(&input[i..]) {
-            i += token_len;
-            continue;
-        }
-        let ch = input[i..].chars().next().unwrap();
-        let next = i + ch.len_utf8();
-        if "\n\r\"'`()[]{}<>,;|\t".contains(ch) {
-            break;
-        }
-        if ch == ':' {
-            break;
-        }
-        if ch == ' ' && input[next..].starts_with(' ') {
-            break;
-        }
-        if ch == '-' && bytes.get(next) == Some(&b'-') {
-            let prev = input[..i].chars().next_back();
-            if i == from || matches!(prev, Some(' ') | Some('\t')) {
-                if prev == Some(' ') {
-                    i -= 1;
-                }
-                break;
-            }
-        }
-        i = next;
-    }
-    i
 }
 
 #[cfg(feature = "directory")]
@@ -2672,6 +2783,10 @@ fn run_quarantine(ctx: &P8aToolContext<'_>, params: &Value) -> Result<P8aToolOut
                         return Err((code, msg, data_opt));
                     }
                 };
+                let ledger_warning = receipt
+                    .ledger_warning
+                    .as_deref()
+                    .map(|warning| redact_ledger_warning(warning, redact_paths));
                 let mut payload = json!({
                     "read_only": false,
                     "mutated": true,
@@ -2679,6 +2794,12 @@ fn run_quarantine(ctx: &P8aToolContext<'_>, params: &Value) -> Result<P8aToolOut
                     "receipt": &receipt
                 });
                 sanitize_payload_paths(&mut payload, redact_paths);
+                if let (Some(warning), Some(receipt_obj)) = (
+                    ledger_warning.as_deref(),
+                    payload.get_mut("receipt").and_then(Value::as_object_mut),
+                ) {
+                    receipt_obj.insert("ledger_warning".to_string(), json!(warning));
+                }
                 let receipt_summary = json!({
                     "action": "purge",
                     "event_id": receipt.ledger_event_id,
@@ -2687,7 +2808,7 @@ fn run_quarantine(ctx: &P8aToolContext<'_>, params: &Value) -> Result<P8aToolOut
                     "deleted_logical_bytes": receipt.space_release_metrics.deleted_logical_bytes,
                     "freed_allocated_bytes": receipt.space_release_metrics.freed_allocated_bytes,
                     "volume_free_delta_bytes": receipt.space_release_metrics.volume_free_delta_bytes,
-                    "ledger_warning": receipt.ledger_warning.as_deref().map(redact_host_paths)
+                    "ledger_warning": ledger_warning
                 });
                 let compact_envelope = build_budgeted_compact_envelope(
                     ctx,
@@ -2705,10 +2826,7 @@ fn run_quarantine(ctx: &P8aToolContext<'_>, params: &Value) -> Result<P8aToolOut
                         "volume_free_delta_bytes": receipt
                             .space_release_metrics
                             .volume_free_delta_bytes,
-                        "ledger_warning": receipt
-                            .ledger_warning
-                            .as_deref()
-                            .map(redact_host_paths)
+                        "ledger_warning": ledger_warning
                     }),
                     "purged",
                     &receipt.purged,
@@ -3568,6 +3686,66 @@ mod p8a_ledger_redaction_tests {
         );
         assert!(out.contains("<HOME>"), "expected <HOME> in: {out}");
         assert!(!out.contains("alice"), "host user leaked in: {out}");
+    }
+
+    #[test]
+    fn generic_absolute_paths_are_redacted_in_both_modes() {
+        let input =
+            "read /tmp/secret-ledger-host/state/savings_ledger.json: Is a directory (os error 21)";
+        for redact_paths in [false, true] {
+            let out = redact_ledger_warning(input, redact_paths);
+            assert!(!out.contains("/tmp"), "path leaked: {out}");
+            assert!(out.contains("<redacted>"), "path not marked: {out}");
+            assert!(
+                out.contains("Is a directory (os error 21)"),
+                "OS error message lost: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_paths_with_delimiters_nested_and_relative_redact_in_both_modes() {
+        let cases = [
+            (
+                "read /tmp/private (team), data/state/savings_ledger.json: Is a directory (os error 21)",
+                "Is a directory (os error 21)",
+                &["/tmp", "private", "team", "data/state", "savings_ledger.json"][..],
+            ),
+            (
+                r"read C:\Program Files (x86)\private\savings_ledger.json: Access is denied (os error 5)",
+                "Access is denied (os error 5)",
+                &["Program Files", "x86", "private", "savings_ledger.json"][..],
+            ),
+            (
+                "write state[1]/team's files,archive:cache/savings_ledger.json: Permission denied (os error 13)",
+                "Permission denied (os error 13)",
+                &["state[1]", "team's", "archive", "cache", "savings_ledger.json"][..],
+            ),
+            (
+                "create savings ledger directory /tmp/outer (a): read /tmp/inner [b]/savings_ledger.json: Is a directory (os error 21)",
+                "Is a directory (os error 21)",
+                &["/tmp/outer", "outer (a)", "/tmp/inner", "inner [b]", "savings_ledger.json"][..],
+            ),
+        ];
+        for (input, error, leaks) in cases {
+            for redact_paths in [false, true] {
+                let out = redact_ledger_warning(input, redact_paths);
+                assert!(
+                    out.contains("<redacted>"),
+                    "path not redacted (redact_paths={redact_paths}): {out}"
+                );
+                assert!(
+                    out.contains(error),
+                    "underlying error lost (redact_paths={redact_paths}): {out}"
+                );
+                for leak in leaks {
+                    assert!(
+                        !out.contains(leak),
+                        "{leak} leaked (redact_paths={redact_paths}): {out}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
