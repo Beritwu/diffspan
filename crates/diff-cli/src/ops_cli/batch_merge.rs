@@ -679,7 +679,11 @@ fn run_text_merge(
         );
     }
 
-    let out_display = normalize_slash_path(Path::new(apply_out));
+    let out_display = if redact_paths {
+        "<redacted>".to_string()
+    } else {
+        normalize_slash_path(Path::new(apply_out))
+    };
     let value = json!({
         "ok": true,
         "command": "merge",
@@ -950,7 +954,11 @@ fn run_tree_merge(
         None,
     ) {
         Ok(receipt) => {
-            let out_display = normalize_slash_path(Path::new(apply_out));
+            let out_display = if redact_paths {
+                "<redacted>".to_string()
+            } else {
+                normalize_slash_path(Path::new(apply_out))
+            };
             let value = json!({
                 "ok": true,
                 "command": "merge",
