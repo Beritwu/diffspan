@@ -42,9 +42,9 @@ jobs:
       - name: Test all feature configurations
         shell: bash
         run: |
-          cargo test --workspace --no-default-features --locked
-          cargo test --workspace --locked
-          cargo test --workspace --all-features --locked
+          cargo test --workspace --no-default-features --locked --no-fail-fast
+          cargo test --workspace --locked --no-fail-fast
+          cargo test --workspace --all-features --locked --no-fail-fast
 
       - name: Run named regression suites
         shell: bash
@@ -715,9 +715,9 @@ jobs:
       - name: Run all three feature configurations
         shell: bash
         run: |
-          cargo test --workspace --no-default-features --locked
-          cargo test --workspace --locked
-          cargo test --workspace --all-features --locked
+          cargo test --workspace --no-default-features --locked --no-fail-fast
+          cargo test --workspace --locked --no-fail-fast
+          cargo test --workspace --all-features --locked --no-fail-fast
 
   license-and-policy:
     name: "License & Policy Gate"

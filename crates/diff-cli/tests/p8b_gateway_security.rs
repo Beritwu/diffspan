@@ -6407,14 +6407,25 @@ fn p8b_rework2d_b13_1000_level_deep_dir_graceful_and_health_200() {
     fs::write(node_modules.join("junk.tmp"), b"junk\n").expect("write junk.tmp");
 
     let mut deep = node_modules.clone();
+    let mut created_depth = 0usize;
     for _ in 0..DEPTH {
         deep.push("d");
         let target = extended(&deep);
-        fs::create_dir(&target).expect("create nested deep dir");
+        match fs::create_dir(&target) {
+            Ok(()) => created_depth += 1,
+            Err(err) if cfg!(target_os = "macos") && created_depth >= 128 => {
+                // macOS enforces PATH_MAX = 1024 bytes (~440 levels); >128 levels
+                // already far exceeds the gateway walk depth cap (64).
+                let _ = err;
+                deep.pop();
+                break;
+            }
+            Err(err) => panic!("create nested deep dir at depth {created_depth}: {err:?}"),
+        }
     }
     let guard = DeepDirGuard {
         base: node_modules,
-        depth: DEPTH,
+        depth: created_depth,
     };
 
     let gw = TestGateway::start(&workspace, &state);
