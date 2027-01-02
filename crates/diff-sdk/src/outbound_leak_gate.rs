@@ -2292,7 +2292,9 @@ fn validate_output_destination_ancestors(output_path: &Path) -> Result<(), (bool
         seen_normal = true;
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || is_reparse_point(&cur) {
+                if (meta.file_type().is_symlink() || is_reparse_point(&cur))
+                    && !crate::agent_context_guard::is_macos_system_root_symlink(&cur, output_path)
+                {
                     return Err((
                         true,
                         "refusing output path with symlink or reparse point in ancestor chain"

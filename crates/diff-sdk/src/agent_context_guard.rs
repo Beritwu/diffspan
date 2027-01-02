@@ -739,6 +739,27 @@ fn path_contains(root_norm: &str, target_norm: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_macos_system_root_symlink(ancestor: &Path, full_path: &Path) -> bool {
+    if ancestor == full_path {
+        return false;
+    }
+    let expected = match ancestor.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(ancestor)
+        .map(|target| target == Path::new(expected) || target == Path::new("/").join(expected))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_macos_system_root_symlink(_ancestor: &Path, _full_path: &Path) -> bool {
+    false
+}
+
 /// Validate that neither `path` nor any existing ancestor between `path` and
 /// `stop_at` is a symbolic link or Windows reparse point.
 ///
@@ -789,7 +810,10 @@ pub fn validate_no_symlink_or_reparse_in_chain(
         }
         if saw_normal {
             match fs::symlink_metadata(&cur) {
-                Ok(meta) if is_symlink_or_reparse_meta(&meta) => {
+                Ok(meta)
+                    if is_symlink_or_reparse_meta(&meta)
+                        && !is_macos_system_root_symlink(&cur, path) =>
+                {
                     return Err(AgentGuardError::new(
                         AgentGuardErrorCode::SymlinkOrNonRegular,
                         "path contains a symlink or reparse point in its ancestor chain",
