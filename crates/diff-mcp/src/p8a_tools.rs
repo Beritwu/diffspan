@@ -2083,9 +2083,29 @@ fn resolve_ocr_model_dir(ctx: &P8aToolContext<'_>, raw: &str) -> Result<PathBuf,
         return Err(reject());
     }
 
+    #[cfg(target_os = "macos")]
+    let is_macos_root_link = |ancestor: &Path| -> bool {
+        if ancestor == joined.as_path() {
+            return false;
+        }
+        let expected = match ancestor.to_str() {
+            Some("/var") => "private/var",
+            Some("/tmp") => "private/tmp",
+            Some("/etc") => "private/etc",
+            _ => return false,
+        };
+        fs::read_link(ancestor)
+            .map(|target| target == Path::new(expected) || target == Path::new("/").join(expected))
+            .unwrap_or(false)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let is_macos_root_link = |_ancestor: &Path| -> bool { false };
+
     for ancestor in joined.ancestors() {
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            if (meta.file_type().is_symlink() || is_reparse_point(&meta))
+                && !is_macos_root_link(ancestor)
+            {
                 return Err(reject());
             }
         }

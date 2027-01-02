@@ -469,6 +469,29 @@ pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(ancestor: &Path, target: &Path) -> bool {
+    if ancestor == target {
+        return false;
+    }
+    let expected = match ancestor.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(ancestor)
+        .map(|link_target| {
+            link_target == Path::new(expected) || link_target == Path::new("/").join(expected)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_ancestor: &Path, _target: &Path) -> bool {
+    false
+}
+
 /// Rejects symlinks or reparse points anywhere along `path`'s ancestors.
 #[allow(dead_code)]
 pub(crate) fn check_no_symlink_or_reparse_ancestors(path: &Path) -> Result<(), String> {
@@ -477,7 +500,7 @@ pub(crate) fn check_no_symlink_or_reparse_ancestors(path: &Path) -> Result<(), S
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 saw_existing = true;
-                if is_symlink_or_reparse(&meta) {
+                if is_symlink_or_reparse(&meta) && !is_macos_system_root_symlink(ancestor, path) {
                     return Err("symlink or reparse point detected in path ancestors".to_string());
                 }
             }
@@ -542,7 +565,14 @@ pub(crate) fn ensure_owner_only_dir(path: &Path) -> Result<(), String> {
             for ancestor in path.ancestors() {
                 match fs::symlink_metadata(ancestor) {
                     Ok(meta) => {
-                        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        let is_real_dir = if is_macos_system_root_symlink(ancestor, path) {
+                            fs::metadata(ancestor).map(|m| m.is_dir()).unwrap_or(false)
+                        } else if is_symlink_or_reparse(&meta) {
+                            false
+                        } else {
+                            meta.is_dir()
+                        };
+                        if !is_real_dir {
                             return Err("path must be a real directory".to_string());
                         }
                         base = Some(ancestor.to_path_buf());
@@ -614,6 +644,30 @@ fn create_verified_owner_only_dir(dir: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 #[allow(dead_code)]
+const WINDOWS_SET_OWNER_ONLY_ACL_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$p = $env:DIFFSPAN_ACL_PATH
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:DIFFSPAN_ACL_SID)
+$sec = [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+if ($sec.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) {
+    $sec.SetOwner($sid)
+}
+$sec.SetAccessRuleProtection($true, $false)
+foreach ($r in @($sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+    [void]$sec.RemoveAccessRuleSpecific($r)
+}
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$sec.SetAccessRule($rule)
+[System.IO.Directory]::SetAccessControl($p, $sec)
+"#;
+
+#[cfg(windows)]
+#[allow(dead_code)]
 fn verify_created_owner_only_dir(dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
@@ -622,12 +676,15 @@ fn verify_created_owner_only_dir(dir: &Path) -> Result<(), String> {
         return Err("path must be a real directory".to_string());
     }
     let sid = current_windows_sid()?;
-    let grant = format!("*{sid}:(OI)(CI)F");
-    let output = std::process::Command::new("icacls")
-        .arg(windows_path_arg(dir))
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(&grant)
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_SET_OWNER_ONLY_ACL_SCRIPT,
+        ])
+        .env("DIFFSPAN_ACL_PATH", windows_path_arg(dir))
+        .env("DIFFSPAN_ACL_SID", &sid)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|_| "unable to restrict directory permissions".to_string())?;

@@ -578,13 +578,38 @@ fn ensure_regular_or_absent(path: &Path, label: &str) -> Result<(), CanvasError>
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(ancestor: &Path, target: &Path) -> bool {
+    if ancestor == target {
+        return false;
+    }
+    let expected = match ancestor.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(ancestor)
+        .map(|link_target| {
+            link_target == Path::new(expected) || link_target == Path::new("/").join(expected)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_ancestor: &Path, _target: &Path) -> bool {
+    false
+}
+
 fn check_no_symlink_or_reparse_ancestors(path: &Path) -> Result<(), ()> {
     let mut found_existing = false;
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 found_existing = true;
-                if is_symlink_or_reparse_meta(&meta) {
+                if is_symlink_or_reparse_meta(&meta)
+                    && !is_macos_system_root_symlink(ancestor, path)
+                {
                     return Err(());
                 }
             }
@@ -777,19 +802,43 @@ fn ensure_owner_only_ticket_dir(dir: &Path) -> Result<(), ()> {
             verify_windows_dir_acl(dir, &sid, true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            const SET_OWNER_ONLY_ACL_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$p = $env:DIFFSPAN_ACL_PATH
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:DIFFSPAN_ACL_SID)
+$sec = [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+if ($sec.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) {
+    $sec.SetOwner($sid)
+}
+$sec.SetAccessRuleProtection($true, $false)
+foreach ($r in @($sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+    [void]$sec.RemoveAccessRuleSpecific($r)
+}
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$sec.SetAccessRule($rule)
+[System.IO.Directory]::SetAccessControl($p, $sec)
+"#;
             let sid = current_windows_sid_cached()?;
             fs::create_dir(dir).map_err(|_| ())?;
-            let grant = format!("*{sid}:(OI)(CI)F");
-            let icacls_ok = std::process::Command::new("icacls")
-                .arg(windows_path_arg(dir))
-                .arg("/inheritance:r")
-                .arg("/grant:r")
-                .arg(grant)
+            let acl_ok = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    SET_OWNER_ONLY_ACL_SCRIPT,
+                ])
+                .env("DIFFSPAN_ACL_PATH", windows_path_arg(dir))
+                .env("DIFFSPAN_ACL_SID", &sid)
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map(|output| output.status.success())
                 .unwrap_or(false);
-            if !icacls_ok {
+            if !acl_ok {
                 return Err(());
             }
             if verify_windows_dir_acl(dir, &sid, false).is_err() {
