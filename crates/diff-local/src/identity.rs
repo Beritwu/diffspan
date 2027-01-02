@@ -803,14 +803,37 @@ mod tests {
         )
         .unwrap();
 
-        // Both entries kept — collision flagged, never collapsed.
-        assert_eq!(report.entries.len(), 2);
-        let norm_col = report
-            .collisions
+        // Always verify the deterministic detector regardless of whether the
+        // host filesystem (e.g. macOS APFS) folds NFC/NFD onto one physical file.
+        let isolated = detect_key_collisions(
+            &[
+                "cafe\u{0301}.txt".to_string(),
+                "caf\u{00e9}.txt".to_string(),
+            ],
+            CasePolicy::Sensitive,
+            UnicodePolicy::DetectNormalizedCollision,
+        );
+        let isolated_norm = isolated
             .iter()
             .find(|c| c.reason == PathRejectionReason::NormalizedCollision)
-            .expect("expected NormalizedCollision");
-        assert_eq!(norm_col.raw_paths.len(), 2);
+            .expect("expected isolated NormalizedCollision");
+        assert_eq!(isolated_norm.raw_paths.len(), 2);
+
+        if report.entries.len() == 2 {
+            // Normalization-preserving filesystem (Linux/Windows): both entries
+            // kept and collision flagged, never collapsed.
+            let norm_col = report
+                .collisions
+                .iter()
+                .find(|c| c.reason == PathRejectionReason::NormalizedCollision)
+                .expect("expected NormalizedCollision");
+            assert_eq!(norm_col.raw_paths.len(), 2);
+        } else {
+            // Normalization-insensitive filesystem (macOS APFS/HFS+): one
+            // physical file on disk, one entry, no collision possible.
+            assert_eq!(report.entries.len(), 1);
+            assert!(report.collisions.is_empty());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -828,7 +851,23 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.entries.len(), 2);
+        let isolated = detect_key_collisions(
+            &[
+                "cafe\u{0301}.txt".to_string(),
+                "caf\u{00e9}.txt".to_string(),
+            ],
+            CasePolicy::Sensitive,
+            UnicodePolicy::ExactCodepoints,
+        );
+        assert!(isolated
+            .iter()
+            .all(|c| c.reason != PathRejectionReason::NormalizedCollision));
+
+        assert!(
+            matches!(report.entries.len(), 1 | 2),
+            "expected 1 (normalization-insensitive FS) or 2 entries, got {}",
+            report.entries.len()
+        );
         assert!(report
             .collisions
             .iter()

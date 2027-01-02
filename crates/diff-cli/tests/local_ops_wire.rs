@@ -822,6 +822,9 @@ mod directory_ops {
 
         std::fs::write(collision_dir.join("caf\u{00e9}.txt"), b"nfc").expect("write nfc");
         std::fs::write(collision_dir.join("cafe\u{0301}.txt"), b"nfd").expect("write nfd");
+        let on_disk_unicode_entries = std::fs::read_dir(&collision_dir)
+            .expect("read collision_dir")
+            .count();
         let (col_code, col_resp) = run_local_op_cli(&json!({
             "op": "identity_scan",
             "payload": {
@@ -832,13 +835,24 @@ mod directory_ops {
             }
         }));
         assert_ok_readonly_response(col_code, &col_resp, "identity_scan");
-        assert!(
-            !col_resp["result"]["report"]["collisions"]
-                .as_array()
-                .expect("collisions")
-                .is_empty(),
-            "{col_resp}"
-        );
+        if on_disk_unicode_entries == 2 {
+            assert!(
+                !col_resp["result"]["report"]["collisions"]
+                    .as_array()
+                    .expect("collisions")
+                    .is_empty(),
+                "{col_resp}"
+            );
+        } else {
+            assert_eq!(on_disk_unicode_entries, 1);
+            assert_eq!(
+                col_resp["result"]["report"]["entries"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(1),
+                "{col_resp}"
+            );
+        }
 
         // 2. manifest_snapshot: identical vs differing trees + window drift detection.
         let (man_same_code, man_same_resp) = run_local_op_cli(&json!({
