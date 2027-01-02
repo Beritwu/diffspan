@@ -35,6 +35,11 @@ fn main() -> ExitCode {
         }
     }
     if let Some(first) = args.first().map(String::as_str) {
+        if first == "ui" || first == "serve" {
+            return diff_cli::gateway::run_subcommand(first, &args[1..]);
+        }
+    }
+    if let Some(first) = args.first().map(String::as_str) {
         if first == "storage" || first == "clean" {
             return diff_cli::storage_cli::run_subcommand(first, &args[1..]);
         }

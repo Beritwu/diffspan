@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DiffSpan 审阅台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body class="app-shell">
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="brand">DiffSpan 审阅台</div>
+      <div class="workspace-picker">
+        <label for="workspace-select">工作区</label>
+        <select id="workspace-select" class="select-sm"></select>
+      </div>
+      <span id="conn-status" class="badge badge-muted">未连接</span>
+      <div id="auth-bar" class="auth-bar">
+        <label for="token-input" class="sr-only">会话令牌</label>
+        <input id="token-input" class="input-sm" type="password" autocomplete="off" placeholder="输入会话令牌">
+        <button id="btn-connect" class="btn btn-primary btn-sm" type="button">连接</button>
+        <span id="auth-hint" class="muted-text"></span>
+      </div>
+    </div>
+    <nav class="nav-tabs" aria-label="主视图导航">
+      <button id="nav-review" class="nav-tab is-active" data-view="review" type="button">审阅台</button>
+      <button id="nav-outbound" class="nav-tab" data-view="outbound" type="button">外发安检</button>
+      <button id="nav-search" class="nav-tab" data-view="search" type="button">搜索与时光机</button>
+      <button id="nav-storage" class="nav-tab" data-view="storage" type="button">空间清理</button>
+    </nav>
+    <div id="global-alert" class="alert-bar is-hidden" role="alert" aria-live="assertive"></div>
+  </header>
+
+  <main class="app-main">
+    <section id="view-review" class="view-panel" data-view-panel="review">
+      <div class="view-grid">
+        <article class="card">
+          <h2 class="card-title">双文件即时对比</h2>
+          <div class="form-grid">
+            <label for="cmp-left-rel">左侧文件路径</label>
+            <input id="cmp-left-rel" class="input" type="text" placeholder="例如 docs/左侧.csv">
+            <label for="cmp-right-rel">右侧文件路径</label>
+            <input id="cmp-right-rel" class="input" type="text" placeholder="例如 docs/右侧.csv">
+            <label for="cmp-mode">对比模式</label>
+            <select id="cmp-mode" class="select">
+              <option value="semantic">语义对比</option>
+              <option value="exact">精确对比</option>
+              <option value="quick">快速对比</option>
+            </select>
+          </div>
+          <div class="actions">
+            <button id="btn-compare" class="btn btn-primary" type="button">开始对比</button>
+          </div>
+          <div id="cmp-result" class="result-area"></div>
+        </article>
+
+        <article class="card card-wide">
+          <h2 class="card-title">审阅会话与红笔批注</h2>
+          <div class="actions">
+            <button id="btn-refresh-sessions" class="btn btn-secondary" type="button">刷新会话</button>
+          </div>
+          <div id="sessions-list" class="list-stack"></div>
+          <div id="session-detail-panel" class="subpanel">
+            <div id="session-meta" class="meta-bar"></div>
+            <div class="actions">
+              <button id="btn-issue-ticket" class="btn btn-secondary" type="button">生成一次性审阅链接</button>
+            </div>
+            <div id="ticket-output" class="ticket-box is-hidden">
+              <code id="ticket-url-text"></code>
+              <button id="btn-copy-ticket" class="btn btn-sm" type="button">复制链接</button>
+            </div>
+            <div id="session-scene" class="scene-box"></div>
+            <div id="annotations-list" class="list-stack"></div>
+            <div class="form-grid annotation-form">
+              <label for="ann-session-id">会话编号</label>
+              <input id="ann-session-id" class="input" type="text" placeholder="选择会话后自动填入">
+              <label for="ann-tool">批注工具</label>
+              <select id="ann-tool" class="select">
+                <option value="select">选区</option>
+                <option value="pin">定位标记</option>
+                <option value="highlight">高亮</option>
+                <option value="note">旁注</option>
+              </select>
+              <label for="ann-anchor">锚点位置</label>
+              <input id="ann-anchor" class="input" type="text" placeholder="例如 A2 或段落编号">
+              <label for="ann-decision">处理结论</label>
+              <select id="ann-decision" class="select">
+                <option value="keep">保留</option>
+                <option value="replace">替换</option>
+                <option value="reject">驳回</option>
+                <option value="note">仅记录</option>
+              </select>
+              <label for="ann-edited-value">修订取值</label>
+              <input id="ann-edited-value" class="input" type="text" placeholder="替换时填写新值">
+              <label for="ann-note">批注说明</label>
+              <textarea id="ann-note" class="textarea" rows="2" placeholder="补充判断依据"></textarea>
+              <label class="checkbox-label" for="ann-commit">
+                <input id="ann-commit" type="checkbox">
+                同时确认提交
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btn-submit-annotation" class="btn btn-primary" type="button">提交批注</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">受控写回拍板</h2>
+          <div class="form-grid">
+            <label for="wb-rel-path">目标文件路径</label>
+            <input id="wb-rel-path" class="input" type="text" placeholder="例如 tables/预算表.xlsx">
+            <label for="wb-sheet-name">工作表名</label>
+            <input id="wb-sheet-name" class="input" type="text" placeholder="留空则取首个工作表">
+            <label for="wb-cell-ref">单元格引用</label>
+            <input id="wb-cell-ref" class="input" type="text" placeholder="例如 B7">
+            <label for="wb-row">行号（纯文本从 1 起，表格首行为 0）</label>
+            <input id="wb-row" class="input" type="number" min="0" step="1" placeholder="纯文本从 1 起，表格首行为 0">
+            <label for="wb-col">列号（表格首列为 0，纯文本请留空）</label>
+            <input id="wb-col" class="input" type="number" min="0" step="1" placeholder="表格首列为 0，纯文本请留空">
+            <label for="wb-new-value">写入值</label>
+            <input id="wb-new-value" class="input" type="text" placeholder="新的单元格内容">
+            <label class="checkbox-label" for="wb-force-formula">
+              <input id="wb-force-formula" type="checkbox">
+              强制按公式写入
+            </label>
+            <label for="wb-clean-export-rel">纯净副本导出路径（可选）</label>
+            <input id="wb-clean-export-rel" class="input" type="text" placeholder="写回后导出的纯净副本">
+          </div>
+          <div class="actions">
+            <button id="btn-wb-preview" class="btn btn-secondary" type="button">预演写回</button>
+          </div>
+          <div id="wb-preview-box" class="preview-box is-hidden">
+            <p id="wb-preview-summary" class="preview-summary"></p>
+            <button id="btn-wb-apply" class="btn btn-danger" type="button">确认执行写回</button>
+          </div>
+          <div id="wb-apply-result" class="result-area"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-outbound" class="view-panel is-hidden" data-view-panel="outbound">
+      <div class="view-grid">
+        <article class="card">
+          <h2 class="card-title">外发风险扫描</h2>
+          <div class="form-grid">
+            <label for="ob-scan-rel">待检查文件路径</label>
+            <input id="ob-scan-rel" class="input" type="text" placeholder="例如 reports/对外材料.xlsx">
+          </div>
+          <div class="actions">
+            <button id="btn-ob-scan" class="btn btn-primary" type="button">开始安检</button>
+          </div>
+          <div id="ob-scan-result" class="result-area"></div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">纯净副本导出</h2>
+          <div class="form-grid">
+            <label for="ob-in-rel">源文件路径</label>
+            <input id="ob-in-rel" class="input" type="text" placeholder="例如 reports/对外材料.xlsx">
+            <label for="ob-out-rel">导出路径</label>
+            <input id="ob-out-rel" class="input" type="text" placeholder="例如 reports/对外材料-纯净.xlsx">
+            <label class="checkbox-label" for="ob-overwrite">
+              <input id="ob-overwrite" type="checkbox">
+              目标已存在时覆盖
+            </label>
+          </div>
+          <div class="actions">
+            <button id="btn-ob-preview" class="btn btn-secondary" type="button">预演净化导出</button>
+          </div>
+          <div id="ob-preview-box" class="preview-box is-hidden">
+            <p id="ob-preview-summary" class="preview-summary"></p>
+            <button id="btn-ob-apply" class="btn btn-primary" type="button">确认生成纯净副本</button>
+          </div>
+          <div id="ob-apply-result" class="result-area"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-search" class="view-panel is-hidden" data-view-panel="search">
+      <div id="search-disabled-banner" class="empty-banner is-hidden">当前版本未包含本地目录检索与时光机功能。</div>
+      <div id="search-view-body" class="view-grid">
+        <article class="card">
+          <h2 class="card-title">项目全文搜索</h2>
+          <div class="form-grid">
+            <label for="search-query">关键词</label>
+            <input id="search-query" class="input" type="search" placeholder="输入需要查找的词句">
+            <label class="checkbox-label" for="search-include-deleted">
+              <input id="search-include-deleted" type="checkbox">
+              包含已删除条目
+            </label>
+            <label class="checkbox-label" for="search-include-old">
+              <input id="search-include-old" type="checkbox">
+              包含历史版本
+            </label>
+          </div>
+          <div class="actions">
+            <button id="btn-search" class="btn btn-primary" type="button">搜索</button>
+          </div>
+          <div id="search-result" class="result-area"></div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">时光机历史锚点与恢复</h2>
+          <div class="actions">
+            <button id="btn-tm-refresh" class="btn btn-secondary" type="button">刷新历史锚点</button>
+          </div>
+          <div id="tm-anchors-list" class="list-stack"></div>
+          <div class="form-grid">
+            <label for="tm-anchor-id">历史锚点</label>
+            <input id="tm-anchor-id" class="input" type="text" placeholder="选择锚点后自动填入">
+            <label for="tm-dest-rel">恢复目标路径</label>
+            <input id="tm-dest-rel" class="input" type="text" placeholder="例如 docs/配置.yaml">
+            <label for="tm-scope">恢复范围</label>
+            <select id="tm-scope" class="select">
+              <option value="full">整个快照</option>
+              <option value="subtree">指定子树</option>
+              <option value="selected">仅选定条目</option>
+            </select>
+            <label for="tm-prefix">路径前缀</label>
+            <input id="tm-prefix" class="input" type="text" placeholder="限定目录前缀">
+            <label for="tm-paths">条目列表（每行一个）</label>
+            <textarea id="tm-paths" class="textarea" rows="2" placeholder="docs/配置.yaml"></textarea>
+          </div>
+          <div class="actions">
+            <button id="btn-tm-preview" class="btn btn-secondary" type="button">预演恢复</button>
+          </div>
+          <div id="tm-preview-box" class="preview-box is-hidden">
+            <p id="tm-preview-summary" class="preview-summary"></p>
+            <div id="tm-conflicts-list" class="list-stack"></div>
+            <div class="actions">
+              <button id="btn-tm-authorize-preview" class="btn btn-secondary is-hidden" type="button">授权已选覆盖并生成确认</button>
+              <button id="btn-tm-restore" class="btn btn-danger" type="button">确认执行恢复</button>
+            </div>
+          </div>
+          <div id="tm-restore-result" class="result-area"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-storage" class="view-panel is-hidden" data-view-panel="storage">
+      <div id="storage-disabled-banner" class="empty-banner is-hidden">当前版本未包含本地空间清理与隔离区功能。</div>
+      <div id="storage-view-body" class="view-grid">
+        <article class="card card-wide">
+          <h2 class="card-title">空间分析与完全相同副本</h2>
+          <div class="form-grid">
+            <label for="st-rel-dir">扫描目录</label>
+            <input id="st-rel-dir" class="input" type="text" placeholder="例如 workspace，留空表示根目录">
+          </div>
+          <div class="actions">
+            <button id="btn-st-scan" class="btn btn-secondary" type="button">扫描空间分布</button>
+            <button id="btn-st-dup" class="btn btn-secondary" type="button">查找完全相同副本</button>
+          </div>
+          <div id="st-scan-result" class="result-area"></div>
+          <div id="st-dup-result" class="result-area"></div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">移入隔离区</h2>
+          <div class="form-grid">
+            <label for="q-stage-paths">待移入条目（每行一个）</label>
+            <textarea id="q-stage-paths" class="textarea" rows="3" placeholder="每行填写一个相对路径"></textarea>
+          </div>
+          <div class="actions">
+            <button id="btn-q-stage-preview" class="btn btn-secondary" type="button">预演移入隔离区</button>
+          </div>
+          <div id="q-stage-preview-box" class="preview-box is-hidden">
+            <p id="q-stage-preview-summary" class="preview-summary"></p>
+            <button id="btn-q-stage-apply" class="btn btn-primary" type="button">确认移入</button>
+          </div>
+          <div id="q-stage-result" class="result-area"></div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">隔离区还原与清空</h2>
+          <div class="actions">
+            <button id="btn-q-refresh" class="btn btn-secondary" type="button">刷新隔离区</button>
+          </div>
+          <div id="q-summary" class="meta-bar"></div>
+          <div id="q-entries-list" class="list-stack"></div>
+          <div class="actions">
+            <button id="btn-q-restore-preview" class="btn btn-secondary" type="button">预演还原</button>
+            <button id="btn-q-purge-preview" class="btn btn-danger" type="button">预演清空</button>
+          </div>
+          <div id="q-restore-preview-box" class="preview-box is-hidden">
+            <p id="q-restore-preview-summary" class="preview-summary"></p>
+            <div id="q-restore-conflicts-list" class="list-stack"></div>
+            <div class="actions">
+              <button id="btn-q-restore-authorize-preview" class="btn btn-secondary is-hidden" type="button">授权已选覆盖并生成确认</button>
+              <button id="btn-q-restore-apply" class="btn btn-primary" type="button">确认还原</button>
+            </div>
+          </div>
+          <div id="q-purge-preview-box" class="preview-box is-hidden">
+            <p id="q-purge-preview-summary" class="preview-summary"></p>
+            <button id="btn-q-purge-apply" class="btn btn-danger" type="button">确认永久清空</button>
+          </div>
+          <div id="q-action-result" class="result-area"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

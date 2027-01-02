@@ -125,3 +125,11 @@ path = "examples/wire_evidence.rs"
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+[[test]]
+name = "p8b_gateway_security"
+path = "tests/p8b_gateway_security.rs"
+
+[[test]]
+name = "p8b_gateway_views"
+path = "tests/p8b_gateway_views.rs"

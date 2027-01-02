@@ -62,8 +62,10 @@ cd diffspan
 cargo build --locked -p diff-cli
 ```
 
-This produces `target/debug/diffspan` and `target/debug/diff-cli`
-(`diffspan.exe` / `diff-cli.exe` on Windows).
+This produces `./target/debug/diffspan` and `./target/debug/diff-cli`
+(`diffspan.exe` / `diff-cli.exe` on Windows). Release binaries under
+`./target/release/diffspan` (`diffspan.exe` on Windows) require
+`cargo build --release --locked -p diff-cli`.
 
 ### Positional compare (`diffspan`)
 
@@ -109,8 +111,35 @@ commands are strictly read-only previews.
 | `outbound` | Pre-share leak & hidden-content scan | `scan` is read-only (exits 1 fail-closed on findings); `sanitize` writes a separate clean copy and requires `--confirm` (never modifies input) |
 | `vault` / `run` / `--open` | Vault-backed execution / open helper | Local encrypted vault operations; `run` / `--open` unseal in memory without writing plaintext to disk |
 | `mcp` | Start MCP server (stdio) | Read-only tools by default |
+| `ui` / `serve` | Start Localhost Gateway web review workbench (4 fixed views: Review, Outbound Check, Search & Time Machine, Storage & Quarantine) | Loopback-only (`127.0.0.1`), 256-bit session token, strict `Host`/`Origin`/CSP, one-time digest-bound `confirm_token` for every write/delete/restore; Views 3 & 4 require `directory` |
 
 Commands that operate on directories require the `directory` Cargo feature.
+
+### Localhost Gateway web review workbench (`diffspan ui` / `diffspan serve`)
+
+```sh
+# Default interactive launch (auto-opens the browser unless --no-open or CI is truthy):
+./target/debug/diffspan ui --root . --state-dir "$HOME/.diffspan"
+
+# Explicit flags, no browser auto-open, single-line JSON handshake on stdout:
+./target/debug/diffspan ui --root . --state-dir "$HOME/.diffspan" --no-open --print-url-json
+# Alias with --no-open enabled by default:
+./target/debug/diffspan serve --root . --state-dir "$HOME/.diffspan" --print-url-json
+```
+
+Key startup flags:
+- `--port <u16>` — default `0` (ephemeral OS-assigned port; the actual port is reported in the handshake output).
+- `--session-ttl-secs <u64>` — default `1800`, valid range `60..=86400`; out-of-range values exit with code `2`.
+- `--review-session <id>` — optional validated review session ID; malformed values exit with code `2`.
+- `--no-open` — do not invoke the system browser (`serve` defaults to `true`; `ui` defaults to `false`).
+- `--print-url-json` — emit one compact JSON line on stdout (logs go to stderr); without it, stdout prints a human-readable listening URL and one-time open link.
+
+The server binds strictly to `127.0.0.1` (`--host 0.0.0.0` exits with code `2`), authenticates with a 256-bit session token, and serves zero-dependency static assets embedded in the single binary. It supports MCP one-time review links (`GET /review?ticket=...`) and requires a preview plus a one-time `confirm_token` for every mutating action.
+
+Default `diffspan ui` auth flow:
+1. Start `diffspan ui --root . --state-dir "$HOME/.diffspan"`. By default it tries to open the system browser to the one-time `bootstrap_url` (or `review_url`), unless `--no-open` is passed or `CI` is truthy (`1`/`true`/`yes`). Without `--print-url-json`, stdout prints the human-readable listening URL and the one-time open link.
+2. Visit `bootstrap_url`. It is redeemed exactly once, responding with `303 See Other` to `/` and setting the `HttpOnly; SameSite=Strict` `ds_session` cookie; replaying the same link returns `403`.
+3. The SPA hydrates its in-memory `session_token` via `GET /api/session/bootstrap` and sends `X-DiffSpan-Token` on every `POST` request.
 
 ### JSON protocol (`diff-cli`)
 
@@ -250,7 +279,7 @@ Safety rules that callers can rely on:
 | --- | --- |
 | Core engine | `diff-core`, `diff-formats`, `diff-local`, `diff-plan`, `diff-mcp` |
 | Workflow / host integration | `diff-sdk` modules such as `ai_draft_groups`, `multi_draft_composer`, `desktop_organizer_flows`, `git_style_organizer`, `work_product_guard`, `app_residual`, `storage_scan`, `cleanup_quarantine`, vault/sync helpers, workbench/pilot |
-| Front ends | `diffspan` (`compare`, `storage`, `clean --preview`, `dup`, `drafts`, `batch`, `merge`, `search`, `watch`, `backup`, `restore`, `quarantine`, `outbound`, `vault`/`run`/`--open`, `mcp`), protocol frontend `diff-cli`, `diff-plan-cli` |
+| Front ends | `diffspan` (`compare`, `storage`, `clean --preview`, `dup`, `drafts`, `batch`, `merge`, `search`, `watch`, `backup`, `restore`, `quarantine`, `outbound`, `vault`/`run`/`--open`, `mcp`, `ui`/`serve`), protocol frontend `diff-cli`, `diff-plan-cli` |
 | Agent companions | `skills/` (`diffspan-storage-cleanup`, `diffspan-verify`, pre-delete hook, client setup snippets) |
 
 Details, feature flags, and the write/read split are in [ARCHITECTURE.md](ARCHITECTURE.md).

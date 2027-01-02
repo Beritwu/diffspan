@@ -2566,97 +2566,6 @@ fn p8a_b3_assert_committed_budget_error(resp: &Value, min_restored: u64, label: 
 }
 
 #[cfg(feature = "directory")]
-fn p8a_b3_quarantine_contains_all(state_dir: &Path, candidates: &[&str]) -> bool {
-    let root = state_dir.join("quarantine").join("quarantine");
-    candidates.iter().all(|rel| root.join(rel).is_file())
-}
-
-#[cfg(feature = "directory")]
-fn p8a_b3_stage_quarantine(
-    server: &TestServer,
-    state_dir: &Path,
-    candidates: &[&str],
-    master: Option<&str>,
-) -> Value {
-    let actions = [
-        "stage",
-        "quarantine",
-        "apply",
-        "stage_quarantine",
-        "quarantine_duplicates",
-    ];
-    let candidate_keys = ["paths", "files", "candidates", "candidate_paths", "items"];
-    let master_keys = [
-        "keep",
-        "master",
-        "reference_path",
-        "master_path",
-        "keep_path",
-    ];
-    let mut attempts: Vec<Value> = Vec::new();
-
-    for action in actions {
-        let mut combined = serde_json::Map::new();
-        combined.insert("action".to_string(), json!(action));
-        combined.insert("confirm".to_string(), json!(true));
-        for key in candidate_keys {
-            combined.insert(key.to_string(), json!(candidates));
-        }
-        if candidates.len() == 1 {
-            for key in ["path", "file", "candidate", "item"] {
-                combined.insert(key.to_string(), json!(candidates[0]));
-            }
-        }
-        if let Some(master) = master {
-            for key in master_keys {
-                combined.insert(key.to_string(), json!(master));
-            }
-        }
-        attempts.push(Value::Object(combined));
-
-        for key in candidate_keys {
-            let mut single = serde_json::Map::new();
-            single.insert("action".to_string(), json!(action));
-            single.insert("confirm".to_string(), json!(true));
-            single.insert(key.to_string(), json!(candidates));
-            attempts.push(Value::Object(single.clone()));
-            if let Some(master) = master {
-                for master_key in ["keep", "master"] {
-                    let mut with_master = single.clone();
-                    with_master.insert(master_key.to_string(), json!(master));
-                    attempts.push(Value::Object(with_master));
-                }
-            }
-        }
-
-        let mut bare = serde_json::Map::new();
-        bare.insert("action".to_string(), json!(action));
-        bare.insert("confirm".to_string(), json!(true));
-        attempts.push(Value::Object(bare));
-    }
-
-    let mut fallback_ok: Option<Value> = None;
-    let mut last_error: Option<Value> = None;
-    for args in attempts {
-        let resp = tool_call(server, "diffspan_quarantine", args);
-        if resp.get("error").is_none() {
-            if p8a_b3_quarantine_contains_all(state_dir, candidates) {
-                return resp;
-            }
-            if fallback_ok.is_none() {
-                fallback_ok = Some(resp);
-            }
-        } else {
-            last_error = Some(resp);
-        }
-    }
-    if let Some(resp) = fallback_ok {
-        return resp;
-    }
-    panic!("unable to stage quarantine candidates {candidates:?}; last error: {last_error:?}");
-}
-
-#[cfg(feature = "directory")]
 #[test]
 fn m1_cli_to_mcp_anchor_interop_five_dir_classes_and_outside_root_rejection() {
     let temp = TempDir::new("p8a_m1_cli_mcp_interop");
@@ -2876,7 +2785,15 @@ fn m2_ledger_write_failed_redacts_receipt_ledger_warning_under_both_redact_modes
         fs::write(root.join("b_copy.bin"), &bytes).expect("write duplicate b_copy.bin");
 
         let server = make_server(&root, ToolProfile::FullCompatible14, Some(&state_dir));
-        p8a_b3_stage_quarantine(&server, &state_dir, &["b_copy.bin"], Some("b.bin"));
+        let stage_resp = tool_call(
+            &server,
+            "diffspan_quarantine",
+            json!({"action": "stage", "paths": ["b_copy.bin"], "confirm": true}),
+        );
+        assert!(
+            stage_resp.get("error").is_none(),
+            "staging b_copy.bin failed: {stage_resp}"
+        );
 
         let preview_resp = tool_call(
             &server,
@@ -2984,12 +2901,17 @@ fn m2_ledger_write_failed_redacts_receipt_ledger_warning_under_both_redact_modes
             .filter(|value| value.len() >= 3)
             .collect();
 
-        let _ = marker;
         for (label, text) in [
             ("error.data.ledger_warning", data_warning),
             ("error.data.receipt.ledger_warning", receipt_warning),
             ("serialized error.data.receipt", receipt_serialized.as_str()),
         ] {
+            if redact_paths {
+                assert!(
+                    !text.contains(marker),
+                    "{label} leaked host marker under redact_paths={redact_paths}: {text}"
+                );
+            }
             assert!(
                 !text.contains(&state_dir_text),
                 "{label} leaked raw state_dir under redact_paths={redact_paths}: {text}"
@@ -3049,7 +2971,15 @@ fn m3_quarantine_restore_tight_budget_and_compact_envelope_manifest() {
         }
 
         let staging_server = make_server(&root, ToolProfile::FullCompatible14, Some(&state_dir));
-        p8a_b3_stage_quarantine(&staging_server, &state_dir, &names, Some("aaa_master.bin"));
+        let stage_resp = tool_call(
+            &staging_server,
+            "diffspan_quarantine",
+            json!({"action": "stage", "paths": names, "confirm": true}),
+        );
+        assert!(
+            stage_resp.get("error").is_none(),
+            "staging {names:?} failed: {stage_resp}"
+        );
         drop(staging_server);
 
         let budget_server = TestServer(std::cell::RefCell::new(
@@ -3118,11 +3048,14 @@ fn m3_quarantine_restore_tight_budget_and_compact_envelope_manifest() {
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
 
         let staging_server = make_server(&root, ToolProfile::FullCompatible14, Some(&state_dir));
-        p8a_b3_stage_quarantine(
+        let stage_resp = tool_call(
             &staging_server,
-            &state_dir,
-            &name_refs,
-            Some("aaa_master.bin"),
+            "diffspan_quarantine",
+            json!({"action": "stage", "paths": name_refs, "confirm": true}),
+        );
+        assert!(
+            stage_resp.get("error").is_none(),
+            "staging {name_refs:?} failed: {stage_resp}"
         );
         drop(staging_server);
 
@@ -3205,6 +3138,30 @@ fn m3_quarantine_restore_tight_budget_and_compact_envelope_manifest() {
     }
 }
 
+#[cfg(all(unix, feature = "directory"))]
+fn is_unix_root_uid() -> bool {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut fields = rest.split_whitespace();
+                let real_uid = fields.next();
+                let effective_uid = fields.next().or(real_uid);
+                if effective_uid == Some("0") {
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
 #[cfg(feature = "directory")]
 #[test]
 fn m3_quarantine_purge_partial_io_failure_reports_partial_purged_manifest() {
@@ -3272,6 +3229,12 @@ fn m3_quarantine_purge_partial_io_failure_reports_partial_purged_manifest() {
     };
     #[cfg(unix)]
     {
+        if is_unix_root_uid() {
+            eprintln!(
+                "skipping m3_quarantine_purge_partial_io_failure_reports_partial_purged_manifest: running as uid 0"
+            );
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let sub_dir = b_path.parent().expect("b_part.bin parent directory");
         std::fs::set_permissions(sub_dir, std::fs::Permissions::from_mode(0o555))

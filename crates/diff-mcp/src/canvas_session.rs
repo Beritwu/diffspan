@@ -254,6 +254,9 @@ pub struct SceneWriteSummaryV1 {
     pub truncated: bool,
     /// Brief instruction guiding the agent on next visual review step.
     pub canvas_hint: String,
+    /// Optional one-time localhost review link issued when a local gateway is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_url: Option<String>,
 }
 
 /// Validate a canvas `session_id` strictly against ASCII `[A-Za-z0-9_-]{4,64}`.
@@ -480,9 +483,21 @@ fn resolve_authorized_project_root(
     Ok(canonical)
 }
 
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
+        .map(|meta| is_symlink_or_reparse_meta(&meta))
         .unwrap_or(false)
 }
 
@@ -546,7 +561,7 @@ pub fn resolve_session_dir(sessions_root: &Path, session_id: &str) -> Result<Pat
 fn ensure_regular_or_absent(path: &Path, label: &str) -> Result<(), CanvasError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_meta(&meta) {
                 return Err(CanvasError::invalid(format!("refusing symlinked {label}")));
             }
             if !meta.file_type().is_file() {
@@ -560,6 +575,274 @@ fn ensure_regular_or_absent(path: &Path, label: &str) -> Result<(), CanvasError>
         Err(err) => Err(CanvasError::internal(format!(
             "failed to inspect {label}: {err}"
         ))),
+    }
+}
+
+fn check_no_symlink_or_reparse_ancestors(path: &Path) -> Result<(), ()> {
+    let mut found_existing = false;
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                found_existing = true;
+                if is_symlink_or_reparse_meta(&meta) {
+                    return Err(());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    if found_existing {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+#[cfg(unix)]
+fn current_uid_cached() -> Result<u32, ()> {
+    static CACHED_UID: std::sync::OnceLock<Result<u32, ()>> = std::sync::OnceLock::new();
+    *CACHED_UID.get_or_init(|| {
+        let output = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map_err(|_| ())?;
+        if !output.status.success() {
+            return Err(());
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| ())?;
+        text.trim().parse::<u32>().map_err(|_| ())
+    })
+}
+
+#[cfg(windows)]
+fn windows_path_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let text = raw.as_ref();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn current_windows_sid_cached() -> Result<String, ()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static CACHED_SID: std::sync::OnceLock<Result<String, ()>> = std::sync::OnceLock::new();
+    CACHED_SID
+        .get_or_init(|| {
+            let output = std::process::Command::new("whoami")
+                .args(["/user", "/fo", "csv", "/nh"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|_| ())?;
+            if !output.status.success() {
+                return Err(());
+            }
+            let text = String::from_utf8(output.stdout).map_err(|_| ())?;
+            let line = text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .ok_or(())?;
+            let (_, sid_raw) = line.rsplit_once(',').ok_or(())?;
+            let sid = sid_raw.trim().trim_matches('"').trim();
+            if sid.len() < 6
+                || !sid.starts_with("S-1-")
+                || !sid.chars().all(|c| matches!(c, 'S' | '-' | '0'..='9'))
+            {
+                return Err(());
+            }
+            Ok(sid.to_string())
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn verify_windows_dir_acl(
+    dir: &Path,
+    current_sid: &str,
+    allow_system_admins: bool,
+) -> Result<(), ()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ACL_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$p = $env:DIFFSPAN_ACL_PATH
+$sec = [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+Write-Output ('OWNER=' + $sec.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)
+foreach ($r in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+    if ($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
+        Write-Output ('ALLOW=' + $r.IdentityReference.Value)
+    }
+}
+"#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ACL_SCRIPT])
+        .env("DIFFSPAN_ACL_PATH", windows_path_arg(dir))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| ())?;
+    let mut owner: Option<&str> = None;
+    let mut current_allowed = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(value) = line.strip_prefix("OWNER=") {
+            owner = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("ALLOW=") {
+            let sid = value.trim();
+            let is_current = sid.eq_ignore_ascii_case(current_sid);
+            if is_current {
+                current_allowed = true;
+            }
+            let permitted = is_current
+                || (allow_system_admins
+                    && (sid.eq_ignore_ascii_case("S-1-5-18")
+                        || sid.eq_ignore_ascii_case("S-1-5-32-544")));
+            if !permitted {
+                return Err(());
+            }
+        }
+    }
+    let Some(owner) = owner else {
+        return Err(());
+    };
+    if !owner.eq_ignore_ascii_case(current_sid) || !current_allowed {
+        return Err(());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_owner_only_ticket_dir(dir: &Path) -> Result<(), ()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    check_no_symlink_or_reparse_ancestors(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                return Err(());
+            }
+            let current_uid = current_uid_cached()?;
+            if meta.uid() != current_uid || (meta.mode() & 0o077) != 0 {
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let current_uid = current_uid_cached()?;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(dir).map_err(|_| ())?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| ())?;
+            let post = fs::symlink_metadata(dir).map_err(|_| ())?;
+            if is_symlink_or_reparse_meta(&post)
+                || !post.is_dir()
+                || post.uid() != current_uid
+                || (post.mode() & 0o777) != 0o700
+            {
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(windows)]
+fn ensure_owner_only_ticket_dir(dir: &Path) -> Result<(), ()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    check_no_symlink_or_reparse_ancestors(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                return Err(());
+            }
+            let sid = current_windows_sid_cached()?;
+            verify_windows_dir_acl(dir, &sid, true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let sid = current_windows_sid_cached()?;
+            fs::create_dir(dir).map_err(|_| ())?;
+            let grant = format!("*{sid}:(OI)(CI)F");
+            let icacls_ok = std::process::Command::new("icacls")
+                .arg(windows_path_arg(dir))
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(grant)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !icacls_ok {
+                return Err(());
+            }
+            if verify_windows_dir_acl(dir, &sid, false).is_err() {
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ensure_owner_only_ticket_dir(dir: &Path) -> Result<(), ()> {
+    check_no_symlink_or_reparse_ancestors(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                return Err(());
+            }
+            Err(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn sweep_expired_tickets(ticket_dir: &Path, now_secs: u64) {
+    let Ok(entries) = fs::read_dir(ticket_dir) else {
+        return;
+    };
+    for entry in entries.take(512).flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("ticket_") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_meta(&meta) || !meta.is_file() || meta.len() > 65_536 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let expires = parsed.get("expires_at_unix_secs").and_then(Value::as_u64);
+        if expires.is_some_and(|exp| now_secs > exp) {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -981,6 +1264,112 @@ pub fn write_scene(
         session.redaction_mode,
     )?;
 
+    fn maybe_issue_gateway_review_url(
+        sessions_root: &std::path::Path,
+        session_id: &str,
+    ) -> Option<String> {
+        let state_dir = sessions_root.parent()?;
+        check_no_symlink_or_reparse_ancestors(state_dir).ok()?;
+        let state_meta = fs::symlink_metadata(state_dir).ok()?;
+        if is_symlink_or_reparse_meta(&state_meta) || !state_meta.is_dir() {
+            return None;
+        }
+        let runtime_path = state_dir.join("gateway_runtime.json");
+        let runtime_meta = fs::symlink_metadata(&runtime_path).ok()?;
+        if is_symlink_or_reparse_meta(&runtime_meta) || !runtime_meta.is_file() {
+            return None;
+        }
+        let raw = fs::read_to_string(&runtime_path).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if parsed.get("schema_version")?.as_str()? != "diffspan-gateway-runtime/1" {
+            return None;
+        }
+        if parsed.get("ticket_dir")?.as_str()? != "gateway_tickets" {
+            return None;
+        }
+        let port_u64 = parsed.get("port")?.as_u64()?;
+        if port_u64 == 0 || port_u64 > u16::MAX as u64 {
+            return None;
+        }
+        let port = port_u64 as u16;
+        let ticket_dir = state_dir.join("gateway_tickets");
+        check_no_symlink_or_reparse_ancestors(&ticket_dir).ok()?;
+        let ticket_meta = fs::symlink_metadata(&ticket_dir).ok()?;
+        if is_symlink_or_reparse_meta(&ticket_meta) || !ticket_meta.is_dir() {
+            return None;
+        }
+        ensure_owner_only_ticket_dir(&ticket_dir).ok()?;
+        let ticket = diff_sdk::dsvault_container::generate_random_token_hex();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        sweep_expired_tickets(&ticket_dir, now_secs);
+        let expires = now_secs.saturating_add(300);
+        let ticket_json = serde_json::json!({
+            "session_id": session_id,
+            "expires_at_unix_secs": expires,
+        });
+        let final_path = ticket_dir.join(format!("ticket_{ticket}.json"));
+        let tmp_path = ticket_dir.join(format!(".ticket_{ticket}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let Ok(sid) = current_windows_sid_cached() else {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return None;
+            };
+            let grant = format!("*{sid}:F");
+            let icacls_ok = std::process::Command::new("icacls")
+                .arg(windows_path_arg(&tmp_path))
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(grant)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !icacls_ok {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return None;
+            }
+        }
+        let write_res = file
+            .write_all(ticket_json.to_string().as_bytes())
+            .and_then(|()| {
+                restrict_owner_only_permissions(&tmp_path).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("restrict ticket permissions: {e}"))
+                })
+            })
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        if fs::symlink_metadata(&final_path).is_ok() {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        if fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        Some(format!("http://127.0.0.1:{port}/review?ticket={ticket}"))
+    }
+
     Ok(SceneWriteSummaryV1 {
         session_id: session_id.to_string(),
         scene_version: scene.scene_version,
@@ -989,6 +1378,7 @@ pub fn write_scene(
         sanitized_removed_attrs: removed_attrs,
         truncated,
         canvas_hint: "Scene updated in desktop canvas. Call diffspan_canvas_read_annotations to check whether the human has committed annotations.".to_string(),
+        review_url: maybe_issue_gateway_review_url(sessions_root, session_id),
     })
 }
 
@@ -1417,5 +1807,63 @@ pub fn dispatch_canvas_tool_with_roots(
             })
         }
         _ => Err((-32601, format!("Method not found: `{name}`"), None)),
+    }
+}
+
+#[cfg(test)]
+mod ticket_dir_tests {
+    use super::ensure_owner_only_ticket_dir;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn unique_temp_root(label: &str) -> PathBuf {
+        let mut root = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        root.push(format!("diffspan-{label}-{}-{nanos}", std::process::id()));
+        root
+    }
+
+    fn assert_region_has_no_remove_dir(source: &str, signature: &str) {
+        let mut offset = 0usize;
+        let mut found = false;
+        while let Some(rel) = source[offset..].find(signature) {
+            found = true;
+            let start = offset + rel;
+            let rest = &source[start..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            assert!(
+                !rest[..end].contains("remove_dir"),
+                "{signature} must not remove directories"
+            );
+            offset = start + signature.len();
+        }
+        assert!(found, "{signature} must exist");
+    }
+
+    #[test]
+    fn ensure_owner_only_ticket_dir_fails_closed_on_regular_file() {
+        let root = unique_temp_root("ticket-dir");
+        fs::create_dir_all(&root).expect("create temp root");
+        let target = root.join("ticket");
+        fs::write(&target, b"not a directory").expect("create target file");
+
+        assert!(ensure_owner_only_ticket_dir(&target).is_err());
+        assert!(target.is_file());
+
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn ticket_dir_creation_does_not_call_remove_dir() {
+        let source = include_str!("canvas_session.rs");
+        let code = source
+            .split("mod ticket_dir_tests")
+            .next()
+            .unwrap_or(source);
+        assert_region_has_no_remove_dir(code, "fn ensure_owner_only_ticket_dir");
     }
 }

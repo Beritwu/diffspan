@@ -17,37 +17,1353 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Show Rust toolchain
-        run: rustc --version --verbose
-      - name: Check formatting
+
+      - name: Show Rust toolchain and ensure rustfmt/clippy components
+        shell: bash
+        run: |
+          rustup component add rustfmt clippy && rustc --version --verbose && cargo --version
+
+      - name: Check formatting across the full repository
+        shell: bash
         run: cargo fmt --all -- --check
-      - name: Clippy (minimal)
-        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
-      - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Test the minimal build
-        run: cargo test --workspace --no-default-features --locked
-      - name: Test all features
-        run: cargo test --workspace --all-features --locked
+
+      - name: Clippy full repository (no-default and all features)
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Test all feature configurations
+        shell: bash
+        run: |
+          cargo test --workspace --no-default-features --locked
+          cargo test --workspace --locked
+          cargo test --workspace --all-features --locked
+
+      - name: Run named regression suites
+        shell: bash
+        run: |
+          # N-08 (HTML report internal label removal) is also explicitly asserted in the OCR four-control suite step below.
+          cargo test --locked -p diff-sdk --test p6_time_machine_consumer
+          cargo test --locked -p diff-mcp --features directory --test p8a_full_mcp_tools
+          cargo test --locked -p diff-cli --features directory --test p8b_gateway_security --test p8b_gateway_views
+          cargo test --locked -p diff-cli --no-default-features --test p8b_gateway_security --test p8b_gateway_views
+
+      - name: OCR four-control suite
+        shell: bash
+        run: |
+          PY_BIN=python3
+          if ! command -v "$PY_BIN" >/dev/null 2>&1; then
+            PY_BIN=python
+          fi
+          "$PY_BIN" - <<'PY'
+          import re
+          import subprocess
+
+          required = [
+              "ocr::tests::incomplete_paddle_dir_missing_dict_fails_closed",
+              "ocr::tests::mixed_partial_paddle_and_complete_ocrs_fails_closed_without_fallback",
+              "ocr::tests::ocr_budget_rejects_excess_boxes_and_zero_or_expired_deadline",
+              "ocr::tests::pixel_budget_exceeded_returns_budget_exceeded",
+              "ocr::tests::sanitize_diagnostic_message_redacts_paths_and_preserves_env_and_filenames",
+              "ocr::tests::real_ppocrv5_model_recognizes_chinese_and_english_and_rejects_blank",
+              "document::tests::scanned_pdf_with_local_ocr_models_detects_equivalence_and_diff",
+              "document::tests::scanned_pdf_empty_ocr_output_fails_closed_never_equivalent",
+              "document::tests::scanned_pdf_without_ocr_models_fails_closed",
+              "document::tests::hybrid_pdf_preserves_text_layer_when_embedded_image_ocr_fails",
+          ]
+
+          proc = subprocess.run(
+              ["cargo", "test", "--locked", "-p", "diff-formats", "--", "ocr"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          output = proc.stdout or ""
+          print(output)
+          if proc.returncode != 0:
+              raise SystemExit("OCR four-control suite failed rc=%d" % proc.returncode)
+          missing = [
+              name
+              for name in required
+              if re.search(r"(?m)^test\s+" + re.escape(name) + r"\s+\.\.\.\s+ok$", output) is None
+          ]
+          if missing:
+              raise SystemExit("OCR required tests not reported as ok: " + ", ".join(missing))
+          totals = re.findall(
+              r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output
+          )
+          if not totals:
+              raise SystemExit("OCR four-control suite produced no test result lines")
+          passed = sum(int(item[0]) for item in totals)
+          failed = sum(int(item[1]) for item in totals)
+          ignored = sum(int(item[2]) for item in totals)
+          if passed < 16:
+              raise SystemExit("OCR four-control suite passed %d < 16" % passed)
+          if failed != 0 or ignored != 0:
+              raise SystemExit("OCR four-control suite failed=%d ignored=%d" % (failed, ignored))
+
+          n08_proc = subprocess.run(
+              [
+                  "cargo",
+                  "test",
+                  "--locked",
+                  "-p",
+                  "diff-sdk",
+                  "--lib",
+                  "--",
+                  "document_changes_render_human_labels_without_internal_enum_jargon",
+              ],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          n08_output = n08_proc.stdout or ""
+          print(n08_output)
+          if n08_proc.returncode != 0:
+              raise SystemExit("N-08 HTML report guard failed rc=%d" % n08_proc.returncode)
+          n08_name = "html_report::tests::document_changes_render_human_labels_without_internal_enum_jargon"
+          if re.search(r"(?m)^test\s+" + re.escape(n08_name) + r"\s+\.\.\.\s+ok$", n08_output) is None:
+              raise SystemExit("N-08 HTML report guard did not report expected test as ok")
+          n08_totals = re.findall(
+              r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", n08_output
+          )
+          if not n08_totals:
+              raise SystemExit("N-08 HTML report guard produced no test result lines")
+          n08_passed = sum(int(item[0]) for item in n08_totals)
+          n08_failed = sum(int(item[1]) for item in n08_totals)
+          n08_ignored = sum(int(item[2]) for item in n08_totals)
+          if n08_passed < 1 or n08_failed != 0 or n08_ignored != 0:
+              raise SystemExit(
+                  "N-08 HTML report guard counts passed=%d failed=%d ignored=%d"
+                  % (n08_passed, n08_failed, n08_ignored)
+              )
+          print("OCR_FOUR_CONTROL_OK passed=%d failed=%d ignored=%d" % (passed, failed, ignored))
+          print(
+              "N08_HTML_REPORT_GUARD_OK passed=%d failed=%d ignored=%d"
+              % (n08_passed, n08_failed, n08_ignored)
+          )
+          PY
+
+      - name: OCR release performance budget
+        shell: bash
+        run: |
+          cargo test --release --locked -p diff-formats --no-run
+          PY_BIN=python3
+          if ! command -v "$PY_BIN" >/dev/null 2>&1; then
+            PY_BIN=python
+          fi
+          "$PY_BIN" - <<'PY'
+          import re
+          import subprocess
+          import time
+
+          required = [
+              "ocr::tests::incomplete_paddle_dir_missing_dict_fails_closed",
+              "ocr::tests::mixed_partial_paddle_and_complete_ocrs_fails_closed_without_fallback",
+              "ocr::tests::ocr_budget_rejects_excess_boxes_and_zero_or_expired_deadline",
+              "ocr::tests::pixel_budget_exceeded_returns_budget_exceeded",
+              "ocr::tests::sanitize_diagnostic_message_redacts_paths_and_preserves_env_and_filenames",
+              "ocr::tests::real_ppocrv5_model_recognizes_chinese_and_english_and_rejects_blank",
+              "document::tests::scanned_pdf_with_local_ocr_models_detects_equivalence_and_diff",
+              "document::tests::scanned_pdf_empty_ocr_output_fails_closed_never_equivalent",
+              "document::tests::scanned_pdf_without_ocr_models_fails_closed",
+              "document::tests::hybrid_pdf_preserves_text_layer_when_embedded_image_ocr_fails",
+          ]
+
+          start = time.monotonic()
+          try:
+              proc = subprocess.run(
+                  ["cargo", "test", "--release", "--locked", "-p", "diff-formats", "--", "ocr"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  timeout=300,
+              )
+          except subprocess.TimeoutExpired:
+              raise SystemExit("OCR release test timed out after 300s")
+          elapsed = time.monotonic() - start
+          output = proc.stdout or ""
+          print(output)
+          if proc.returncode != 0:
+              raise SystemExit("OCR release test failed rc=%d elapsed=%.2fs" % (proc.returncode, elapsed))
+          if elapsed > 60.0:
+              raise SystemExit("OCR release test exceeded 60s budget: %.2fs" % elapsed)
+          missing = [
+              name
+              for name in required
+              if re.search(r"(?m)^test\s+" + re.escape(name) + r"\s+\.\.\.\s+ok$", output) is None
+          ]
+          if missing:
+              raise SystemExit("OCR release required tests not reported as ok: " + ", ".join(missing))
+          totals = re.findall(
+              r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output
+          )
+          if not totals:
+              raise SystemExit("OCR release test produced no test result lines")
+          passed = sum(int(item[0]) for item in totals)
+          failed = sum(int(item[1]) for item in totals)
+          ignored = sum(int(item[2]) for item in totals)
+          if passed < 16:
+              raise SystemExit("OCR release test passed %d < 16" % passed)
+          if failed != 0 or ignored != 0:
+              raise SystemExit("OCR release test failed=%d ignored=%d" % (failed, ignored))
+          print(
+              "OCR_RELEASE_PERF_OK passed=%d failed=%d ignored=%d elapsed_secs=%.2f"
+              % (passed, failed, ignored, elapsed)
+          )
+          PY
+
       - name: Run parity evidence example
+        shell: bash
         run: cargo run --locked -p diff-local --features directory --example parity_evidence
-      - name: Build release CLI
+
+      - name: Build release diffspan binary
+        shell: bash
         run: cargo build --release --locked -p diff-cli
+
+      - name: Smoke test release binary (help, guard matrix, handshake, shutdown)
+        shell: bash
+        run: |
+          PY_BIN=python3
+          if ! command -v "$PY_BIN" >/dev/null 2>&1; then
+            PY_BIN=python
+          fi
+          "$PY_BIN" - <<'PY'
+          import http.client
+          import json
+          import os
+          import re
+          import subprocess
+          import threading
+          import time
+          from urllib.parse import urlsplit
+
+          binary = os.path.join(
+              os.getcwd(),
+              "target",
+              "release",
+              "diffspan.exe" if os.name == "nt" else "diffspan",
+          )
+          if not os.path.isfile(binary):
+              raise SystemExit("release binary not found: " + binary)
+
+          help_run = subprocess.run(
+              [binary, "--help"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              timeout=120,
+          )
+          if help_run.returncode != 0:
+              raise SystemExit(
+                  "diffspan --help failed rc=%s stdout=%s stderr=%s"
+                  % (help_run.returncode, help_run.stdout, help_run.stderr)
+              )
+
+          guard_subcommands = ["ui", "serve"]
+          guard_hosts = ["0.0.0.0", "::", "::1", "localhost", "192.168.1.10"]
+          guard_ok = 0
+          for subcommand in guard_subcommands:
+              for host in guard_hosts:
+                  guard_run = subprocess.run(
+                      [binary, subcommand, "--root", ".", "--host", host],
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=120,
+                  )
+                  if guard_run.returncode != 2:
+                      raise SystemExit(
+                          "loopback-only guard expected rc=2 for %s host=%s, got rc=%s stdout=%s stderr=%s"
+                          % (subcommand, host, guard_run.returncode, guard_run.stdout, guard_run.stderr)
+                      )
+                  guard_ok += 1
+          if guard_ok != len(guard_subcommands) * len(guard_hosts):
+              raise SystemExit("guard matrix incomplete: %d/10" % guard_ok)
+
+          proc = subprocess.Popen(
+              [
+                  binary,
+                  "ui",
+                  "--root",
+                  ".",
+                  "--host",
+                  "127.0.0.1",
+                  "--port",
+                  "0",
+                  "--no-open",
+                  "--print-url-json",
+              ],
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          try:
+              first_line = []
+
+              def _read_first_line():
+                  try:
+                      first_line.append(proc.stdout.readline())
+                  except Exception:
+                      first_line.append("")
+
+              reader = threading.Thread(target=_read_first_line, daemon=True)
+              reader.start()
+              reader.join(30.0)
+              if reader.is_alive() or not first_line or not first_line[0].strip():
+                  if proc.poll() is None:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              pass
+                  stderr_text = ""
+                  try:
+                      stderr_text = proc.stderr.read()
+                  except Exception:
+                      pass
+                  raise SystemExit(
+                      "handshake line missing (rc=%s) stderr=%s"
+                      % (proc.poll(), stderr_text)
+                  )
+
+              try:
+                  handshake = json.loads(first_line[0])
+              except Exception as exc:
+                  raise SystemExit(
+                      "handshake line is not valid JSON (len=%d, err=%s)"
+                      % (len(first_line[0]), type(exc).__name__)
+                  )
+
+              extra_stdout = []
+              stderr_lines = []
+
+              def _drain(stream, sink):
+                  try:
+                      for chunk in stream:
+                          sink.append(chunk)
+                  except Exception:
+                      pass
+
+              drain_out_thread = threading.Thread(
+                  target=_drain, args=(proc.stdout, extra_stdout), daemon=True
+              )
+              drain_err_thread = threading.Thread(
+                  target=_drain, args=(proc.stderr, stderr_lines), daemon=True
+              )
+              drain_out_thread.start()
+              drain_err_thread.start()
+
+              if handshake.get("ok") is not True:
+                  raise SystemExit("handshake ok is not True: %r" % (handshake.get("ok"),))
+              if handshake.get("host") != "127.0.0.1":
+                  raise SystemExit("handshake host mismatch: %r" % (handshake.get("host"),))
+              port = handshake.get("port")
+              if not (isinstance(port, int) and port > 0):
+                  raise SystemExit("handshake port invalid: %r" % (port,))
+              expected_url = "http://127.0.0.1:%d/" % port
+              if handshake.get("url") != expected_url:
+                  raise SystemExit("handshake url mismatch: %r" % (handshake.get("url"),))
+              session_token = handshake.get("session_token")
+              if not isinstance(session_token, str) or re.fullmatch(r"[0-9a-f]{64}", session_token) is None:
+                  raise SystemExit(
+                      "handshake session_token invalid: field=session_token is_str=%s regex_ok=%s"
+                      % (
+                          isinstance(session_token, str),
+                          isinstance(session_token, str)
+                          and re.fullmatch(r"[0-9a-f]{64}", session_token) is not None,
+                      )
+                  )
+              bootstrap_url = handshake.get("bootstrap_url")
+              bootstrap_prefix = "http://127.0.0.1:%d/review?ticket=" % port
+              if not isinstance(bootstrap_url, str) or not bootstrap_url.startswith(bootstrap_prefix):
+                  raise SystemExit(
+                      "handshake bootstrap_url invalid: field=bootstrap_url is_str=%s prefix_ok=%s"
+                      % (
+                          isinstance(bootstrap_url, str),
+                          isinstance(bootstrap_url, str)
+                          and bootstrap_url.startswith(bootstrap_prefix),
+                      )
+                  )
+
+              host_header = "127.0.0.1:%d" % port
+
+              def http_request(method, path, headers, body=None):
+                  conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                  try:
+                      conn.request(method, path, body=body, headers=headers)
+                      response = conn.getresponse()
+                      data = response.read()
+                      response_headers = {}
+                      for key, value in response.getheaders():
+                          lk = key.lower()
+                          if lk in response_headers:
+                              response_headers[lk] = response_headers[lk] + ", " + value
+                          else:
+                              response_headers[lk] = value
+                      return response.status, response_headers, data
+                  finally:
+                      conn.close()
+
+              parts = urlsplit(bootstrap_url)
+              bootstrap_path = parts.path + (("?" + parts.query) if parts.query else "")
+
+              status, headers, _ = http_request("GET", bootstrap_path, {"Host": host_header})
+              if status != 303:
+                  raise SystemExit("bootstrap GET expected 303, got %s" % status)
+              if headers.get("location") != "/":
+                  raise SystemExit(
+                      "bootstrap Location expected '/' status=%s location_exact_root=%s"
+                      % (status, headers.get("location") == "/")
+                  )
+              set_cookie = headers.get("set-cookie", "")
+              if not set_cookie.startswith("ds_session="):
+                  raise SystemExit(
+                      "bootstrap Set-Cookie expected ds_session prefix status=%s set_cookie_present=%s ds_session_prefix=%s"
+                      % (status, bool(set_cookie), set_cookie.startswith("ds_session="))
+                  )
+
+              status, headers, _ = http_request("GET", bootstrap_path, {"Host": host_header})
+              if status != 403:
+                  raise SystemExit("bootstrap replay expected 403, got %s" % status)
+
+              status, headers, _ = http_request(
+                  "POST",
+                  "/api/session/shutdown",
+                  {
+                      "Host": host_header,
+                      "X-DiffSpan-Token": session_token,
+                      "Content-Type": "application/json",
+                  },
+                  body=b"{}",
+              )
+              if status != 200:
+                  raise SystemExit("shutdown POST expected 200, got %s" % status)
+
+              deadline = time.monotonic() + 15.0
+              returncode = proc.poll()
+              while returncode is None and time.monotonic() < deadline:
+                  time.sleep(0.1)
+                  returncode = proc.poll()
+              if returncode is None:
+                  raise SystemExit("diffspan ui did not exit within 15s after shutdown")
+              if returncode != 0:
+                  drain_err_thread.join(timeout=1.0)
+                  raise SystemExit(
+                      "diffspan ui exited rc=%s stderr=%s"
+                      % (returncode, "".join(stderr_lines))
+                  )
+          finally:
+              if proc.poll() is None:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          pass
+
+          default_proc = subprocess.Popen(
+              [
+                  binary,
+                  "ui",
+                  "--root",
+                  ".",
+                  "--host",
+                  "127.0.0.1",
+                  "--port",
+                  "0",
+                  "--no-open",
+              ],
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          try:
+              boot_match = [None]
+
+              def _read_bootstrap():
+                  try:
+                      deadline = time.monotonic() + 30.0
+                      while time.monotonic() < deadline:
+                          line = default_proc.stdout.readline()
+                          if not line:
+                              break
+                          url_match = re.search(
+                              r"http://127\.0\.0\.1:(\d+)/review\?ticket=([0-9a-f]{64})",
+                              line,
+                          )
+                          if url_match is not None:
+                              boot_match[0] = url_match
+                              return
+                  except Exception:
+                      pass
+
+              boot_thread = threading.Thread(target=_read_bootstrap, daemon=True)
+              boot_thread.start()
+              boot_thread.join(30.0)
+              if boot_thread.is_alive() or boot_match[0] is None:
+                  stderr_text = ""
+                  if default_proc.poll() is not None:
+                      try:
+                          stderr_text = default_proc.stderr.read()
+                      except Exception:
+                          pass
+                  raise SystemExit(
+                      "default ui bootstrap line missing (rc=%s) stderr=%s"
+                      % (default_proc.poll(), stderr_text)
+                  )
+              url_match = boot_match[0]
+              ui_port = int(url_match.group(1))
+              ui_host = "127.0.0.1:%d" % ui_port
+              ui_boot_path = "/review?ticket=" + url_match.group(2)
+
+              default_stdout = []
+              default_stderr = []
+
+              def _drain_default(stream, sink):
+                  try:
+                      for chunk in stream:
+                          sink.append(chunk)
+                  except Exception:
+                      pass
+
+              default_out_thread = threading.Thread(
+                  target=_drain_default, args=(default_proc.stdout, default_stdout), daemon=True
+              )
+              default_err_thread = threading.Thread(
+                  target=_drain_default, args=(default_proc.stderr, default_stderr), daemon=True
+              )
+              default_out_thread.start()
+              default_err_thread.start()
+
+              def ui_request(method, path, headers, body=None):
+                  conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=10)
+                  try:
+                      conn.request(method, path, body=body, headers=headers)
+                      response = conn.getresponse()
+                      data = response.read()
+                      response_headers = {}
+                      for key, value in response.getheaders():
+                          lk = key.lower()
+                          if lk in response_headers:
+                              response_headers[lk] = response_headers[lk] + ", " + value
+                          else:
+                              response_headers[lk] = value
+                      return response.status, response_headers, data
+                  finally:
+                      conn.close()
+
+              status, headers, _ = ui_request("GET", ui_boot_path, {"Host": ui_host})
+              if status != 303:
+                  raise SystemExit("default ui bootstrap GET expected 303, got %s" % status)
+              if headers.get("location") != "/":
+                  raise SystemExit(
+                      "default ui bootstrap Location expected '/' status=%s location_exact_root=%s"
+                      % (status, headers.get("location") == "/")
+                  )
+              set_cookie = headers.get("set-cookie", "")
+              session_match = re.search(r"ds_session=([0-9a-f]{64})", set_cookie)
+              if session_match is None:
+                  raise SystemExit(
+                      "default ui bootstrap Set-Cookie missing ds_session status=%s set_cookie_present=%s ds_session_match=False"
+                      % (status, bool(set_cookie))
+                  )
+              if "ds_boot=1" not in set_cookie:
+                  raise SystemExit(
+                      "default ui bootstrap Set-Cookie missing ds_boot=1 status=%s set_cookie_present=%s ds_boot_present=False"
+                      % (status, bool(set_cookie))
+                  )
+              session_cookie = session_match.group(1)
+
+              status, _, body = ui_request(
+                  "GET",
+                  "/api/session/bootstrap",
+                  {"Host": ui_host, "Cookie": "ds_session=" + session_cookie},
+              )
+              if status != 200:
+                  raise SystemExit("default ui session bootstrap expected 200, got %s" % status)
+              try:
+                  bootstrap_body = json.loads(body.decode("utf-8", errors="replace"))
+              except Exception as exc:
+                  raise SystemExit(
+                      "default ui session bootstrap body invalid JSON: %s" % exc
+                  )
+              if bootstrap_body.get("ok") is not True:
+                  raise SystemExit(
+                      "default ui session bootstrap ok is not True: %r"
+                      % (bootstrap_body.get("ok"),)
+                  )
+              ui_session_token = bootstrap_body.get("session_token")
+              if (
+                  not isinstance(ui_session_token, str)
+                  or re.fullmatch(r"[0-9a-f]{64}", ui_session_token) is None
+              ):
+                  raise SystemExit(
+                      "default ui session bootstrap token invalid: field=session_token is_str=%s regex_ok=%s"
+                      % (
+                          isinstance(ui_session_token, str),
+                          isinstance(ui_session_token, str)
+                          and re.fullmatch(r"[0-9a-f]{64}", ui_session_token) is not None,
+                      )
+                  )
+
+              for ui_path in ("/", "/assets/app.js"):
+                  status, _, body = ui_request(
+                      "GET",
+                      ui_path,
+                      {"Host": ui_host, "Cookie": "ds_session=" + session_cookie},
+                  )
+                  if status != 200:
+                      raise SystemExit(
+                          "default ui GET %s expected 200, got %s" % (ui_path, status)
+                      )
+                  if not body:
+                      raise SystemExit("default ui GET %s returned empty body" % ui_path)
+
+              status, _, _ = ui_request(
+                  "POST",
+                  "/api/session/shutdown",
+                  {
+                      "Host": ui_host,
+                      "X-DiffSpan-Token": ui_session_token,
+                      "Content-Type": "application/json",
+                  },
+                  body=b"{}",
+              )
+              if status != 200:
+                  raise SystemExit("default ui shutdown POST expected 200, got %s" % status)
+
+              deadline = time.monotonic() + 15.0
+              returncode = default_proc.poll()
+              while returncode is None and time.monotonic() < deadline:
+                  time.sleep(0.1)
+                  returncode = default_proc.poll()
+              if returncode is None:
+                  raise SystemExit("default diffspan ui did not exit within 15s after shutdown")
+              if returncode != 0:
+                  default_err_thread.join(timeout=1.0)
+                  raise SystemExit(
+                      "default diffspan ui exited rc=%s stderr=%s"
+                      % (returncode, "".join(default_stderr))
+                  )
+          finally:
+              if default_proc.poll() is None:
+                  default_proc.terminate()
+                  try:
+                      default_proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      default_proc.kill()
+                      try:
+                          default_proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          pass
+
+          print(
+              "SMOKE_OK binary=%s help_rc=0 guard_matrix=10/10 handshake_ok=1 default_ui_ok=1 shutdown_rc=0"
+              % binary
+          )
+          _suppress_legacy_smoke_print = (
+              "SMOKE_OK binary=%s help_rc=0 guard_matrix=10/10 handshake_ok=1 shutdown_rc=0"
+              % binary
+          )
+          PY
 
   msrv:
     name: MSRV 1.94.0 on Ubuntu
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.94.0
-        run: rustup toolchain install 1.94.0 --profile minimal && rustup default 1.94.0
-      - name: Test all features on MSRV 1.94.0
-        run: cargo test --workspace --all-features --locked
+
+      - name: Install and assert Rust 1.94.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal && rustup default 1.94.0 && rustc --version | grep -q '1\.94\.0'
+          rustc --version --verbose
+
+      - name: Run all three feature configurations
+        shell: bash
+        run: |
+          cargo test --workspace --no-default-features --locked
+          cargo test --workspace --locked
+          cargo test --workspace --all-features --locked
+
+  license-and-policy:
+    name: "License & Policy Gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run license, notices, residue, unsafe, env, secret, and workflow policy checks
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          failures = []
+
+
+          def check(cond, message):
+              if not cond:
+                  failures.append(message)
+
+
+          def read_text(path):
+              try:
+                  with open(path, "rb") as fh:
+                      data = fh.read()
+              except OSError:
+                  return None
+              if b"\x00" in data:
+                  return None
+              return data.decode("utf-8", errors="replace")
+
+
+          def walk_files(root, excluded_dirs=()):
+              results = []
+              if not os.path.isdir(root):
+                  return results
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = sorted(
+                      d for d in dirnames if d not in ("target", ".git", "node_modules")
+                  )
+                  kept = []
+                  for d in dirnames:
+                      rel = os.path.relpath(os.path.join(dirpath, d), ".").replace(os.sep, "/")
+                      if rel in excluded_dirs:
+                          continue
+                      kept.append(d)
+                  dirnames[:] = kept
+                  for filename in sorted(filenames):
+                      results.append(os.path.join(dirpath, filename))
+              return results
+
+
+          def strip_rust_comments_and_strings(src):
+              out = []
+              i = 0
+              n = len(src)
+              while i < n:
+                  ch = src[i]
+                  nxt = src[i + 1] if i + 1 < n else ""
+                  if ch == "/" and nxt == "/":
+                      i += 2
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  if ch == "/" and nxt == "*":
+                      depth = 1
+                      i += 2
+                      while i < n and depth > 0:
+                          if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                              depth += 1
+                              i += 2
+                          elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              if src[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                      continue
+                  raw_hashes = None
+                  raw_quote_pos = None
+                  if ch == "r":
+                      j = i + 1
+                      hashes = 0
+                      while j < n and src[j] == "#":
+                          hashes += 1
+                          j += 1
+                      if j < n and src[j] == '"':
+                          raw_hashes = hashes
+                          raw_quote_pos = j
+                  elif ch in ("b", "c") and nxt == "r":
+                      j = i + 2
+                      hashes = 0
+                      while j < n and src[j] == "#":
+                          hashes += 1
+                          j += 1
+                      if j < n and src[j] == '"':
+                          raw_hashes = hashes
+                          raw_quote_pos = j
+                  if raw_hashes is not None:
+                      j = raw_quote_pos + 1
+                      terminator = '"' + ("#" * raw_hashes)
+                      while j < n:
+                          if src.startswith(terminator, j):
+                              j += len(terminator)
+                              break
+                          if src[j] == "\n":
+                              out.append("\n")
+                          j += 1
+                      out.append('""')
+                      i = j
+                      continue
+                  if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+                      j = i + 2 if ch != '"' else i + 1
+                      while j < n:
+                          c2 = src[j]
+                          if c2 == "\\":
+                              if j + 1 < n and src[j + 1] == "\n":
+                                  out.append("\n")
+                              j += 2
+                              continue
+                          if c2 == '"':
+                              j += 1
+                              break
+                          if c2 == "\n":
+                              out.append("\n")
+                          j += 1
+                      out.append('""')
+                      i = j
+                      continue
+                  out.append(ch)
+                  i += 1
+              return "".join(out)
+
+
+          CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\b")
+
+          # Check 1: Lockfile shape.
+          meta_proc = subprocess.run(
+              ["cargo", "metadata", "--locked", "--format-version", "1"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          if meta_proc.returncode != 0:
+              sys.stderr.write(meta_proc.stderr)
+              raise SystemExit("cargo metadata --locked --format-version 1 failed")
+
+          metadata = json.loads(meta_proc.stdout)
+          packages = metadata.get("packages", [])
+          external = [p for p in packages if p.get("source")]
+          local = [p for p in packages if not p.get("source")]
+          registry = [p for p in external if str(p.get("source", "")).startswith("registry+")]
+          git_pkgs = [p for p in external if str(p.get("source", "")).startswith("git+")]
+          non_registry = [p for p in external if not str(p.get("source", "")).startswith("registry+")]
+
+          print(
+              "PACKAGES=%d LOCAL=%d REGISTRY=%d GIT=%d NON_REGISTRY=%d"
+              % (len(packages), len(local), len(registry), len(git_pkgs), len(non_registry))
+          )
+          check(len(packages) == 337, "expected 337 lockfile packages, got %d" % len(packages))
+          check(len(local) == 9, "expected 9 local packages, got %d" % len(local))
+          check(len(registry) == 328, "expected 328 registry packages, got %d" % len(registry))
+          check(len(git_pkgs) == 0, "expected 0 git packages, got %d" % len(git_pkgs))
+          check(
+              len(non_registry) == 0,
+              "expected 0 non-registry external packages, got %d" % len(non_registry),
+          )
+
+          missing_license = [
+              "%s@%s" % (p["name"], p["version"])
+              for p in external
+              if not str(p.get("license") or "").strip()
+          ]
+          print("EXTERNAL_MISSING_LICENSE=%d" % len(missing_license))
+          check(
+              len(missing_license) == 0,
+              "external packages missing license field: " + ", ".join(missing_license),
+          )
+
+          # Check 2: Forbidden crates.
+          FORBIDDEN_CRATES = {
+              "memmap2",
+              "winsafe",
+              "gix-pathspec",
+              "trash",
+              "ca-fs",
+              "ca-vfs",
+              "russh-sftp",
+              "tokio",
+              "hyper",
+              "reqwest",
+              "onig",
+              "onig_sys",
+              "gix-odb",
+              "mp4parse",
+              "probminhash",
+              "ffi-sqlite-wasm-rs",
+          }
+          forbidden_hits = sorted({p["name"] for p in packages if p["name"] in FORBIDDEN_CRATES})
+          print("FORBIDDEN_CRATE_HITS=%d" % len(forbidden_hits))
+          check(len(forbidden_hits) == 0, "forbidden crates present: " + ", ".join(forbidden_hits))
+
+          # Check 3: Expanded copyleft / source-available blacklist.
+          COPYLEFT_RE = re.compile(
+              r"\b(?:A?GPL|LGPL|MPL|EUPL|CDDL|EPL|SSPL|BUSL|OSL|CPAL|RPL)\b",
+              re.IGNORECASE,
+          )
+
+
+          def is_or_at(expr, i):
+              if expr[i:i + 2].upper() != "OR":
+                  return False
+              prev_ok = i == 0 or expr[i - 1] in " \t)"
+              next_ok = i + 2 >= len(expr) or expr[i + 2] in " \t("
+              return prev_ok and next_ok
+
+
+          def split_top_level_or(expr):
+              parts = []
+              buf = []
+              depth = 0
+              i = 0
+              while i < len(expr):
+                  ch = expr[i]
+                  if ch == "(":
+                      depth += 1
+                      buf.append(ch)
+                      i += 1
+                  elif ch == ")":
+                      depth -= 1
+                      buf.append(ch)
+                      i += 1
+                  elif depth == 0 and ch == "/":
+                      parts.append("".join(buf))
+                      buf = []
+                      i += 1
+                  elif depth == 0 and is_or_at(expr, i):
+                      parts.append("".join(buf))
+                      buf = []
+                      i += 2
+                  else:
+                      buf.append(ch)
+                      i += 1
+              parts.append("".join(buf))
+              return [part.strip() for part in parts if part.strip()]
+
+
+          def strip_outer_parens(expr):
+              expr = expr.strip()
+              while expr.startswith("(") and expr.endswith(")"):
+                  depth = 0
+                  enclosed = True
+                  for idx, ch in enumerate(expr):
+                      if ch == "(":
+                          depth += 1
+                      elif ch == ")":
+                          depth -= 1
+                          if depth == 0 and idx != len(expr) - 1:
+                              enclosed = False
+                              break
+                  if not enclosed:
+                      break
+                  expr = expr[1:-1].strip()
+              return expr
+
+
+          def branch_is_clean(branch):
+              branch = strip_outer_parens(branch)
+              inner = split_top_level_or(branch)
+              if len(inner) > 1:
+                  return any(branch_is_clean(part) for part in inner)
+              return COPYLEFT_RE.search(branch) is None
+
+
+          def license_is_clean(expr):
+              top = split_top_level_or(strip_outer_parens(expr))
+              return any(branch_is_clean(part) for part in top)
+
+
+          copyleft_checked = 0
+          copyleft_violations = []
+          for pkg in external:
+              expr = str(pkg.get("license") or "").strip()
+              if not expr:
+                  continue
+              copyleft_checked += 1
+              if not license_is_clean(expr):
+                  copyleft_violations.append("%s@%s [%s]" % (pkg["name"], pkg["version"], expr))
+          print(
+              "COPYLEFT_CHECKED=%d COPYLEFT_VIOLATIONS=%d"
+              % (copyleft_checked, len(copyleft_violations))
+          )
+          check(
+              len(copyleft_violations) == 0,
+              "mandatory copyleft detected: " + ", ".join(copyleft_violations),
+          )
+
+          # Check 4: THIRD_PARTY_NOTICES.md 328/328 coverage + exact per-package SPDX.
+          registry_records = [
+              (pkg["name"], pkg["version"], str(pkg.get("license") or "").strip())
+              for pkg in registry
+          ]
+          notice_spdx = {}
+          notices_path = "THIRD_PARTY_NOTICES.md"
+          if os.path.isfile(notices_path):
+              text = read_text(notices_path) or ""
+              lines = text.splitlines()
+              heading = "## Appendix: Complete locked external registry packages"
+              start = None
+              for idx, line in enumerate(lines):
+                  if line.strip().startswith(heading):
+                      start = idx
+                      break
+              if start is None:
+                  check(False, "THIRD_PARTY_NOTICES.md appendix heading not found")
+              else:
+                  row_re = re.compile(
+                      r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|"
+                  )
+                  for line in lines[start + 1:]:
+                      m = row_re.match(line)
+                      if m:
+                          notice_spdx[(m.group(1), m.group(2))] = m.group(3).strip()
+          else:
+              check(False, "THIRD_PARTY_NOTICES.md not found")
+
+          notice_total = len(registry_records)
+          notice_covered = 0
+          spdx_matched = 0
+          notice_missing = []
+          spdx_mismatch = []
+          for name, version, license_expr in registry_records:
+              key = (name, version)
+              if key not in notice_spdx:
+                  notice_missing.append("%s@%s" % key)
+                  continue
+              notice_covered += 1
+              if notice_spdx[key] == license_expr:
+                  spdx_matched += 1
+              else:
+                  spdx_mismatch.append(
+                      "%s@%s notice=%r metadata=%r"
+                      % (name, version, notice_spdx[key], license_expr)
+                  )
+          print(
+              "NOTICE_COVERED=%d/%d SPDX_MATCHED=%d/%d MISSING=%d SPDX_MISMATCH=%d"
+              % (
+                  notice_covered,
+                  notice_total,
+                  spdx_matched,
+                  notice_total,
+                  len(notice_missing),
+                  len(spdx_mismatch),
+              )
+          )
+          check(
+              len(notice_missing) == 0,
+              "THIRD_PARTY_NOTICES.md missing registry entries: " + ", ".join(notice_missing[:25]),
+          )
+          check(
+              len(spdx_mismatch) == 0,
+              "THIRD_PARTY_NOTICES.md SPDX mismatches: " + ", ".join(spdx_mismatch[:25]),
+          )
+
+          # Check 5: Repo-wide commercial residue scan.
+          residue_marker = "diff-private-" + "entitlements"
+          residue_paths = []
+          residue_paths.extend(walk_files("crates"))
+          residue_paths.extend(walk_files("skills"))
+          residue_paths.extend(walk_files("docs", excluded_dirs={"docs/extraction"}))
+          for rel in [
+              "README.md",
+              "README.zh-CN.md",
+              "THIRD_PARTY_NOTICES.md",
+              "Cargo.toml",
+              "Cargo.lock",
+          ]:
+              if os.path.isfile(rel):
+                  residue_paths.append(rel)
+              else:
+                  check(False, "residue scan target missing: " + rel)
+
+          residue_files_scanned = 0
+          residue_hits = []
+          for path in residue_paths:
+              text = read_text(path)
+              if text is None:
+                  continue
+              residue_files_scanned += 1
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if residue_marker in line:
+                      residue_hits.append("%s:%d" % (path.replace(os.sep, "/"), lineno))
+          print(
+              "RESIDUE_FILES_SCANNED=%d RESIDUE_HITS=%d"
+              % (residue_files_scanned, len(residue_hits))
+          )
+          check(
+              len(residue_hits) == 0,
+              "removed commercial module residue found: " + ", ".join(residue_hits[:25]),
+          )
+
+          # Check 6: Whole-file multi-line 0 unsafe scan + crate root forbid(unsafe_code).
+          rust_files = []
+          for root in ("crates", "vendor-crates"):
+              if os.path.isdir(root):
+                  for dirpath, dirnames, filenames in os.walk(root):
+                      dirnames[:] = sorted(
+                          d for d in dirnames if d not in ("target", ".git", "node_modules")
+                      )
+                      for filename in sorted(filenames):
+                          if filename.endswith(".rs"):
+                              rust_files.append(os.path.join(dirpath, filename))
+
+          UNSAFE_RE = re.compile(
+              r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)", re.DOTALL
+          )
+          unsafe_files_scanned = 0
+          unsafe_hits = []
+          stripped_cache = {}
+          for file_path in rust_files:
+              source = read_text(file_path)
+              if source is None:
+                  continue
+              stripped = strip_rust_comments_and_strings(source)
+              stripped_cache[file_path] = stripped
+              unsafe_files_scanned += 1
+              for m in UNSAFE_RE.finditer(stripped):
+                  lineno = stripped.count("\n", 0, m.start()) + 1
+                  unsafe_hits.append("%s:%d" % (file_path.replace(os.sep, "/"), lineno))
+          print(
+              "UNSAFE_FILES_SCANNED=%d UNSAFE_MATCHES=%d"
+              % (unsafe_files_scanned, len(unsafe_hits))
+          )
+          check(unsafe_files_scanned > 0, "no Rust sources were scanned for unsafe code")
+          check(
+              len(unsafe_hits) == 0,
+              "unauthorized unsafe code found: " + ", ".join(unsafe_hits[:25]),
+          )
+
+          FORBID_RE = re.compile(r"#!\[\s*forbid\s*\(\s*unsafe_code\b")
+          forbid_checked = 0
+          forbid_missing = []
+          if os.path.isdir("crates"):
+              for entry in sorted(os.listdir("crates")):
+                  crate_dir = os.path.join("crates", entry)
+                  if not os.path.isdir(crate_dir):
+                      continue
+                  root_files = []
+                  for rel in ("src/lib.rs", "src/main.rs"):
+                      candidate = os.path.join(crate_dir, rel)
+                      if os.path.isfile(candidate):
+                          root_files.append(candidate)
+                  bin_dir = os.path.join(crate_dir, "src", "bin")
+                  if os.path.isdir(bin_dir):
+                      for fn in sorted(os.listdir(bin_dir)):
+                          if fn.endswith(".rs"):
+                              root_files.append(os.path.join(bin_dir, fn))
+                  for root_file in root_files:
+                      forbid_checked += 1
+                      stripped = stripped_cache.get(root_file)
+                      if stripped is None:
+                          source = read_text(root_file) or ""
+                          stripped = strip_rust_comments_and_strings(source)
+                      if FORBID_RE.search(stripped) is None:
+                          forbid_missing.append(root_file.replace(os.sep, "/"))
+          print(
+              "FORBID_CHECKED=%d FORBID_MISSING=%d"
+              % (forbid_checked, len(forbid_missing))
+          )
+          check(
+              forbid_checked >= 10,
+              "expected at least 10 crate roots with forbid(unsafe_code), got %d" % forbid_checked,
+          )
+          check(
+              len(forbid_missing) == 0,
+              "crate root missing forbid(unsafe_code): " + ", ".join(forbid_missing[:25]),
+          )
+
+          # Check 7: 0 bare set_var / remove_var in production code and integration tests.
+          ENV_RE = re.compile(r"\b(?:std::env::|env::)?(?:set_var|remove_var)\s*\(")
+          env_files_scanned = 0
+          env_hits = []
+          for file_path in rust_files:
+              stripped = stripped_cache.get(file_path)
+              if stripped is None:
+                  source = read_text(file_path)
+                  if source is None:
+                      continue
+                  stripped = strip_rust_comments_and_strings(source)
+                  stripped_cache[file_path] = stripped
+              m = CFG_TEST_RE.search(stripped)
+              production = stripped[:m.start()] if m else stripped
+              env_files_scanned += 1
+              for mo in ENV_RE.finditer(production):
+                  lineno = production.count("\n", 0, mo.start()) + 1
+                  env_hits.append("%s:%d" % (file_path.replace(os.sep, "/"), lineno))
+
+          integration_test_files = []
+          if os.path.isdir("crates"):
+              for entry in sorted(os.listdir("crates")):
+                  tests_dir = os.path.join("crates", entry, "tests")
+                  if not os.path.isdir(tests_dir):
+                      continue
+                  for dirpath, dirnames, filenames in os.walk(tests_dir):
+                      dirnames[:] = sorted(d for d in dirnames if d not in ("target", ".git"))
+                      for filename in sorted(filenames):
+                          if filename.endswith(".rs"):
+                              integration_test_files.append(os.path.join(dirpath, filename))
+
+          integration_files_scanned = 0
+          for file_path in integration_test_files:
+              source = read_text(file_path)
+              if source is None:
+                  continue
+              stripped = strip_rust_comments_and_strings(source)
+              integration_files_scanned += 1
+              for mo in ENV_RE.finditer(stripped):
+                  lineno = stripped.count("\n", 0, mo.start()) + 1
+                  env_hits.append("%s:%d" % (file_path.replace(os.sep, "/"), lineno))
+
+          print(
+              "ENV_MUTATION_FILES_SCANNED=%d INTEGRATION_TEST_FILES_SCANNED=%d ENV_MUTATION_HITS=%d"
+              % (env_files_scanned, integration_files_scanned, len(env_hits))
+          )
+          check(
+              len(env_hits) == 0,
+              "bare set_var/remove_var found: " + ", ".join(env_hits[:25]),
+          )
+
+          # Check 8: 0 GH013 credential literals (patterns built via concatenation).
+          GH013_PREFIX_PATTERNS = [
+              re.compile(r"gh" + r"p_[A-Za-z0-9]{20,}"),
+              re.compile(r"gh" + r"o_[A-Za-z0-9]{20,}"),
+              re.compile(r"gh" + r"u_[A-Za-z0-9]{20,}"),
+              re.compile(r"gh" + r"s_[A-Za-z0-9]{20,}"),
+              re.compile(r"github_" + r"pat_[A-Za-z0-9_]{20,}"),
+              re.compile(r"gl" + r"pat-[A-Za-z0-9_\-]{20,}"),
+              re.compile(r"xox" + r"[baprs]-[A-Za-z0-9\-]{10,}"),
+              re.compile(r"AI" + r"za" + r"[0-9A-Za-z_\-]{35}"),
+              re.compile(r"sk-" + r"proj-[A-Za-z0-9_\-]{20,}"),
+          ]
+          GH013_EXTENDED_PATTERNS = [
+              re.compile(r"AK" + r"IA[0-9A-Z]{16}"),
+              re.compile(r"sk_" + r"live_[0-9a-zA-Z]{16,}"),
+              re.compile(r"-----BEGIN " + r"(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+          ]
+          GH013_TEST_EXCLUSIONS = {
+              "crates/diff-mcp/tests/canvas_mcp_security.rs",
+              "crates/diff-mcp/tests/s2_14_15_16_high_leverage_mcp.rs",
+              "crates/diff-sdk/tests/outbound_leak_gate_consumer.rs",
+              "crates/diff-sdk/src/leak_text_scan.rs",
+          }
+
+          gh013_scan_files = []
+          for root in ("crates", "vendor-crates", "skills", "docs", ".github"):
+              gh013_scan_files.extend(walk_files(root))
+          for rel in ("README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md"):
+              if os.path.isfile(rel):
+                  gh013_scan_files.append(rel)
+
+          gh013_scanned = 0
+          gh013_hits = []
+          for file_path in gh013_scan_files:
+              text = read_text(file_path)
+              if text is None:
+                  continue
+              gh013_scanned += 1
+              rel = os.path.relpath(file_path, ".").replace(os.sep, "/")
+              for pattern in GH013_PREFIX_PATTERNS:
+                  for mo in pattern.finditer(text):
+                      lineno = text.count("\n", 0, mo.start()) + 1
+                      gh013_hits.append("prefix %s:%d" % (rel, lineno))
+                      break
+              if rel in GH013_TEST_EXCLUSIONS:
+                  continue
+              cfg_match = CFG_TEST_RE.search(text)
+              scoped = text[:cfg_match.start()] if cfg_match else text
+              for pattern in GH013_EXTENDED_PATTERNS:
+                  for mo in pattern.finditer(scoped):
+                      lineno = scoped.count("\n", 0, mo.start()) + 1
+                      gh013_hits.append("extended %s:%d" % (rel, lineno))
+                      break
+
+          print(
+              "GH013_SCANNED_FILES=%d GH013_HITS=%d"
+              % (gh013_scanned, len(gh013_hits))
+          )
+          check(gh013_scanned > 0, "no files were scanned for GH013 credential literals")
+          check(
+              len(gh013_hits) == 0,
+              "GH013 credential literals found: " + ", ".join(gh013_hits[:25]),
+          )
+
+          # Check 9: All .github/workflows/*.yml|*.yaml uses: pinned to 40-char lowercase hex SHA.
+          workflow_dir = ".github/workflows"
+          uses_checked = 0
+          unpinned_uses = []
+          if os.path.isdir(workflow_dir):
+              for dirpath, dirnames, filenames in os.walk(workflow_dir):
+                  dirnames[:] = sorted(d for d in dirnames if d not in ("target", ".git"))
+                  for filename in sorted(filenames):
+                      if not (filename.endswith(".yml") or filename.endswith(".yaml")):
+                          continue
+                      wf_path = os.path.join(dirpath, filename)
+                      text = read_text(wf_path)
+                      if text is None:
+                          continue
+                      for lineno, line in enumerate(text.splitlines(), 1):
+                          m = re.match(r"^\s*(?:-\s*)?uses:\s*(\S+)", line)
+                          if not m:
+                              continue
+                          target = m.group(1)
+                          if "#" in target:
+                              target = target.split("#", 1)[0]
+                          uses_checked += 1
+                          if not re.match(r"^[^@\s]+@[0-9a-f]{40}$", target):
+                              unpinned_uses.append(
+                                  "%s:%d: %s" % (wf_path.replace(os.sep, "/"), lineno, target)
+                              )
+          else:
+              check(False, ".github/workflows directory not found")
+          print(
+              "WORKFLOW_USES_CHECKED=%d UNPINNED_USES=%d"
+              % (uses_checked, len(unpinned_uses))
+          )
+          check(uses_checked >= 1, "no uses: lines found in .github/workflows")
+          check(
+              len(unpinned_uses) == 0,
+              "unpinned GitHub Actions uses: " + ", ".join(unpinned_uses[:25]),
+          )
+
+          if failures:
+              print("POLICY_FAILURES=%d" % len(failures))
+              for failure in failures:
+                  print("POLICY_FAIL: " + failure)
+              raise SystemExit(1)
+
+          print("POLICY_OK=1")
+          PY

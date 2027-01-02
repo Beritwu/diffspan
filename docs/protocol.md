@@ -459,6 +459,7 @@ $request = Get-Content -Raw fixtures/request.json | ConvertFrom-Json
 | `backup` | `diffspan backup <create/list/verify/prune> --state-dir <dir> [--root <dir>] [--anchor-id <id>] [--project <id>] [--label <text>] [--quota-mb <n>] [--confirm] [--json] [--redact-paths]` | `list` / `verify` 只读；`create` / `prune` 需 `--confirm`；永不删除唯一可用恢复锚点 | 需 `directory` |
 | `restore` | `diffspan restore <preview/apply> --state-dir <dir> --anchor-id <id> --dest <dir> [--scope full/subtree/selected] [--prefix <rel>] [--path <rel>...] [--authorize <rel=rev>...] [--confirm] [--json] [--redact-paths]` | `preview` 只读；`apply` 需 `--confirm`；覆盖已有文件须 `--authorize <rel=rev>` | 需 `directory` |
 | `outbound` | `diffspan outbound scan <PATH...> [...]`；`diffspan outbound sanitize <INPUT> --out <OUTPUT> --confirm [--overwrite] [--allow-hidden-content <cat> --reason <text>] [...]` | `scan` 严格只读，发现阻断项（`passed: false`）时 fail-closed：CLI 退出码 `1` 并报告 `"ok": false, "passed": false, "gate_passed": false`（MCP `diffspan_outbound_check` 报告 `"ok": false, "passed": false, "gate_passed": false` 且 `isError: true`）；`sanitize` 写独立脱敏副本、绝不改原件；密钥与 PII 永不可豁免 | 双构型 |
+| `ui` / `serve` | `diffspan ui\|serve --root <dir>... [--state-dir <dir>] [--host 127.0.0.1] [--port <u16>] [--no-open] [--print-url-json] [--session-ttl-secs <u64>] [--review-session <id>]` | 本地网页审阅台（仅绑 `127.0.0.1`、256-bit 会话令牌、固定 4 视图；只读接口直接查询，所有写/删/恢复操作均需两阶段预演 + 一次性 `confirm_token` 确认） | 双构型（视图 ③④ 需 `directory`，精简构型返回 HTTP `501`） |
 
 ## 10. MCP 协议：26 个独立工具与 5 个 Profile 权限矩阵
 
@@ -527,3 +528,206 @@ $request = Get-Content -Raw fixtures/request.json | ConvertFrom-Json
 ```json
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"diffspan_restore","arguments":{"action":"apply","state_dir":"<state-dir>","anchor_id":"<anchor-id>","dest":"<dest-under-allowed-root>","confirm":true,"expected_revisions":{"relative/path.txt":"<rev-from-preview>"}}}}
 ```
+
+### 10.4 响应体积预算、部分失败与脱敏裁定（K-01 书面裁定）
+
+本节是 K-01 的规范性书面裁定，适用于全部 MCP 工具的成功响应与错误响应；与 10.1、10.2 的一般约定冲突时，以本节为准。其目标是确保预算、部分失败与脱敏三类事实在协议层可判定、可审计，且绝不因响应压缩或错误包装而失实。
+
+**（1）`max_response_bytes` 的权威度量边界**
+
+- 权威度量边界为 **JSON 工具载荷或错误数据体本身**（`body_output_bytes`）：成功时指 `result.structuredContent` 的 UTF-8 JSON 序列化字节数；失败时指 `error.data` 的 UTF-8 JSON 序列化字节数。
+- 该边界 **不含** 外层 JSON-RPC 2.0 传输信封（`jsonrpc`、`id`、`result`/`error` 外壳）与 Markdown 摘要包装（`content[].text`）。客户端不得以整条报文长度判断是否超预算，服务端也不得以信封开销计入或逃避预算。
+- 服务端须在发送前按此口径校验；`body_output_bytes <= max_response_bytes` 为通过条件。
+
+**（2）写后超预算错误（`response_budget_exceeded_after_mutation`）**
+
+当受控写操作（如 `diffspan_quarantine` / `diffspan_restore`）已在磁盘提交修改、但其完整响应体超过 `max_response_bytes` 时，服务端**不得回滚已提交修改，也不得伪称只读**，须按以下两级降级：
+
+1. **紧凑信封裁剪**：先裁剪条目清单（保留总量、状态与代表性条目），使 `body_output_bytes <= max_response_bytes`，并附 `manifest_truncated: true`、`omitted_count`、`total_count`、`truncated: true`、`coverage_partial: true`。
+2. **最小紧凑信封仍超预算**：返回 JSON-RPC `-32603`（Internal error），`error.data` **恒定携带改盘诚实字段**：
+   - `abort_reason: "response_budget_exceeded_after_mutation"`
+   - `read_only: false`
+   - `no_files_modified: false`
+   - `mutated: true`
+   - `mutation_state: "committed"`
+   - `truncated: true`
+   - `coverage_partial: true`
+   - `receipt_summary`：保留已提交操作的核心回执摘要（操作类型、目标计数、完成状态与必要标识），绝不伪称未改盘。
+
+客户端收到上述错误时必须按“已改盘”处理，并以 `receipt_summary` 为准对账；不得因错误码而盲目重放写操作。
+
+**（3）只读扫描的强制路径脱敏**
+
+`diffspan_storage` 与 `diffspan_cleanup` 属于只读扫描面：无论调用方传入 `redact_paths: true` 还是 `redact_paths: false`，服务端均**强制脱敏**宿主路径，并在响应中恒定返回 `redact_paths: true` 与 `redact_paths_enforced: true`。调用方不得将 `redact_paths: false` 解释为可获取原始宿主路径。
+
+**（4）部分清空失败契约**
+
+`diffspan_quarantine` 执行 `purge` 时，若部分文件删除成功、剩余文件因 I/O 或权限失败，服务端返回 JSON-RPC `-32603`，且 `error.data` 必须如实报告：
+
+- `read_only: false`
+- `no_files_modified: false`
+- `mutated: true`
+- `mutation_state: "partial"`
+- `partial_purged`：已删除文件清单（遵循当前脱敏策略）
+- `remaining_items`：未删除文件清单（遵循当前脱敏策略）
+
+此场景属于已发生部分改盘，禁止返回 `mutated: false`、`no_files_modified: true` 或“操作未生效”的笼统表述。
+
+**（5）账本写失败的无条件脱敏（`ledger_write_failed`）**
+
+当 `purge` 已删除磁盘文件但写回 `savings_ledger.json` 失败时，服务端返回 JSON-RPC `-32603`，`error.data` 至少携带 `abort_reason: "ledger_write_failed"`、`no_files_modified: false`、`mutated: true`（并如实标记文件删除已提交）。无论调用方传入 `redact_paths: true` 还是 `redact_paths: false`，服务端均对 `error.data.ledger_warning` 与 `error.data.receipt.ledger_warning` **无条件**执行宿主路径与用户名脱敏：
+
+- 二者内容一致，且不含原始 `state_dir`、宿主用户名或 `\\?\` 扩展路径前缀；
+- `redact_paths: true` 时，进一步折叠整段路径区间，仅保留脱敏占位符；
+- 不得以账本写入失败为由掩盖文件已删除的事实，也不得泄露宿主机路径信息。
+
+该裁定与 10.2 的脱敏原则、11.4 的 S-4 死线叠加适用。
+
+## 11. Localhost Gateway HTTP 协议（`diffspan ui` / `diffspan serve`）
+
+`diffspan ui` 与 `diffspan serve` 是同一本地审阅网关的两种入口：二者共享协议、路由与安全模型；`serve` 默认不自动打开浏览器（`--no-open` 默认 `true`），`ui` 默认尝试打开。网关只服务于本机回环地址，不提供任何远程访问或跨域能力。
+
+### 11.1 CLI 启动参数与运行期握手
+
+| 参数 | 默认值 / 约束 | 语义与拒绝条件 |
+|---|---|---|
+| `--root <dir>` | 可重复，必填；至少 1 个 | 授权根白名单。必须是真实目录；符号链接、重解析点或非法路径被拒绝，退出码 `2`。 |
+| `--state-dir <dir>` | 可选 | 状态目录（运行期握手、票据与会话状态）。符号链接被拒绝。 |
+| `--host <addr>` | `127.0.0.1` | 仅接受字面量 `127.0.0.1`；`0.0.0.0`、`::`、`::1`、`localhost`、局域网地址与公网地址一律在 `TcpListener::bind` 之前立即拒绝，退出码 `2`。 |
+| `--port <u16>` | `0` | `0` 表示由操作系统分配临时端口；实际端口通过运行期握手输出。 |
+| `--no-open` | `serve` 默认 `true`；`ui` 默认 `false` | 为 `true` 时不调用系统浏览器；不影响任何 HTTP 接口。 |
+| `--print-url-json` | 关闭 | 启动成功后向 stdout 输出单行紧凑 JSON，stdout 仅此一行，日志走 stderr。 |
+| `--session-ttl-secs <u64>` | `1800`，范围 `60..=86400` | 会话令牌有效期；越界值立即拒绝，退出码 `2`。 |
+| `--review-session <id>` | 可选 | 已校验的审阅会话 ID；格式非法时拒绝，退出码 `2`。 |
+| `--shutdown-on-stdin-eof` | 可选（默认关闭） | 关闭时，标准输入 EOF 触发优雅停机并清理 `gateway_runtime.json`。 |
+
+**`merge_allowed_roots` 说明：** `diffspan mcp` 使用 `merge_allowed_roots` 将 CLI `--root` 目录与 `<state-dir>/workspace_registry.json` 中处于活动状态（未暂停、非 `NoScan`、未归档/离线）的已注册根目录合并；而 `diffspan ui` / `diffspan serve` 严格限定为显式传入的 `--root` 目录，不读取或合并注册表中的根目录。
+
+握手顺序：校验全部参数并生成 256-bit CSPRNG 会话令牌 → 绑定 listener → 写 `gateway_runtime.json`（见 11.3）→ 可选打开浏览器 → 在 `--print-url-json` 时输出。输出对象固定包含 `ok`（恒为 `true`）、`host`（`"127.0.0.1"`）、`port`、`url`、`session_token`（64 位十六进制）与 `pid`，并包含 `bootstrap_url`（形如 `"bootstrap_url":"http://127.0.0.1:49321/review?ticket=<64hex>"`）；存在审阅会话时可附加可选字段 `review_url`。默认 `diffspan ui` 会尝试用系统浏览器自动打开一次性 `bootstrap_url`（或 `review_url`），除非传入 `--no-open` 或环境变量 `CI` 为真值（`1`/`true`/`yes`）；未使用 `--print-url-json` 时，stdout 输出人类可读的监听 URL 与一次性打开链接。访问 `bootstrap_url` 时一次性兑换，以 `303 See Other` 跳转到 `/` 并设置 `ds_session` Cookie；重放同一链接返回 `403`。形态示例：
+
+```json
+{"ok":true,"host":"127.0.0.1","port":49321,"url":"http://127.0.0.1:49321/","session_token":"<64hex>","pid":12345,"bootstrap_url":"http://127.0.0.1:49321/review?ticket=<64hex>"}
+```
+
+两种一次性票据的兑换行为对照如下：
+
+- 普通引导票据（`bootstrap_url`）：一次性兑换返回 `303 See Other`，`Location: /`，并设置 `ds_session`（`HttpOnly; SameSite=Strict; Path=/`）与 `ds_boot=1`（`Path=/; SameSite=Strict; Max-Age=60`）；重放返回 `403`。
+- MCP 审阅票据（`review_url`）：一次性兑换返回 `303 See Other`，`Location: /#/review/<sid>`，并设置 `ds_session`（`HttpOnly; SameSite=Strict; Path=/`）；重放返回 `403`。
+
+若配置了审阅会话，附加字段形态为 `"review_url":"http://127.0.0.1:49321/review?ticket=<64hex>"`。失败启动不得输出伪造的成功握手。
+
+### 11.2 固定 4 视图完整 HTTP 路由表（28 条后端路由 + 2 条内嵌静态资源，共 30 行）
+
+**统一响应与错误信封**
+
+- 成功响应：`{"ok": true, ...}`。
+- 失败响应：`{"ok": false, "error": {"code": "<str>", "message": "<redacted>", "no_files_modified": true}, "no_files_modified": true}`。错误 `message` 与全部字段不得包含宿主路径、用户名或 `\\?\` 扩展前缀；只读或校验类失败时 `no_files_modified` 为 `true`。
+- 若写操作已部分或全部改盘（参见 10.4），`error` 或顶层必须如实给出 `no_files_modified: false`、`mutated: true`、`mutation_state` 等字段，不得套用“未改盘”默认值。
+
+**鉴权与 CSRF 前置条件**
+
+- `GET /api/*`（`/api/health` 除外）接受 `X-DiffSpan-Token: <64hex>` 或 `Cookie: ds_session=<64hex>`。
+- 所有 `POST` / `PUT` / `DELETE /api/*` 必须携带 `X-DiffSpan-Token: <64hex>` 请求头；仅携带 Cookie 返回 `401`，构成双重提交 CSRF 防御。
+- 令牌比较使用常量时间算法；过期或无效令牌返回 `401`。
+
+**构型与内嵌资源**
+
+- 在 `--no-default-features`（精简构型）下，视图 ③ 与视图 ④ 的所有接口返回 HTTP `501`，且 `error.code == "feature_disabled"`。
+- 静态资源通过 `include_str!` 内嵌于二进制：`GET /`、`GET /assets/app.css`、`GET /assets/app.js`；任何路径穿越请求返回 `404`。静态响应使用严格 CSP（与 `http.rs::STRICT_CSP` 逐字一致）：
+
+  `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`
+
+**全响应统一安全头**
+
+以下安全头在**每一个** HTTP 响应（静态资源、`/api/*`、错误响应、`303` 与 `204` 响应）上恒定输出：
+
+| 响应头 | 取值 | 说明 |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` | 严格 CSP；禁止内联脚本与内联样式。 |
+| `X-Content-Type-Options` | `nosniff` | 禁止 MIME 嗅探。 |
+| `X-Frame-Options` | `DENY` | 禁止任何站点内嵌网关页面。 |
+| `Referrer-Policy` | `no-referrer` | 不向任何外部源发送 Referer（含一次性票据 URL）。 |
+| `Cache-Control` | `no-store` | 响应不进入任何缓存层。 |
+| `Connection` | `close` | 单连接单请求后关闭，避免连接复用。 |
+
+**零 CORS 死线**：网关**绝不**输出 `Access-Control-Allow-Origin` 与 `Access-Control-Allow-Credentials`（任何取值，包括 `*`、`null` 与具体源），也不响应跨域预检 `OPTIONS`；二者为严格禁止项，任何扩展不得引入。
+
+下表列出 28 条后端路由（含作为 SPA 入口的 `GET /`、`GET /favicon.ico` 与停机入口 `POST /api/session/shutdown`）与 2 条内嵌静态资源（`/assets/app.css`、`/assets/app.js`），共 30 行。
+
+| 方法与路径 | 视图 / 分组 | 构型 | 行为与约束 |
+|---|---|---|---|
+| `GET /` | 静态入口 | 双构型 | 返回内嵌 SPA 壳（`include_str!`）；路径穿越 `404`；严格 CSP。 |
+| `GET /assets/app.css` | 内嵌静态资源 | 双构型 | 内嵌样式资源（`include_str!`），不读取文件系统。 |
+| `GET /assets/app.js` | 内嵌静态资源 | 双构型 | 内嵌脚本资源（`include_str!`），不读取文件系统。 |
+| `GET /favicon.ico` | 通用 | 双构型 | 返回 `204 No Content`，不读取文件系统；无需令牌。 |
+| `GET /review?ticket=<64hex>` | MCP 审阅链接 | 双构型 | 原子校验并作废一次性票据；成功设置 `ds_session` Cookie 后 `303 See Other` 到 `/#/review/<session_id>`；二次访问返回 `403`。 |
+| `GET /api/health` | 通用 | 双构型 | 无需令牌；返回存活与最小运行信息，不含 `session_token`。 |
+| `GET /api/session/bootstrap` | 通用 | 双构型 | 需 Cookie 或令牌；向同源 SPA 回填 `session_token`（仅 JS 内存），响应禁缓存。 |
+| `GET /api/workspace/summary` | 通用 | 双构型 | 汇总授权根、状态目录与可用视图；只读。 |
+| `POST /api/session/shutdown` | 通用 | 双构型 | 需 `X-DiffSpan-Token` 鉴权；触发优雅排空在途请求并退出网关进程，清理 `gateway_runtime.json`；返回 `ok: true, shutting_down: true, no_files_modified: true`。 |
+| `POST /api/review/compare` | 视图① 审阅台 | 双构型 | 计算文件或修订差异；只读，直接响应，不需 `confirm_token`。 |
+| `GET /api/review/sessions` | 视图① 审阅台 | 双构型 | 列出审阅会话；只读。 |
+| `GET /api/review/session?id=<sid>` | 视图① 审阅台 | 双构型 | 获取单个审阅会话详情；只读。 |
+| `POST /api/review/annotations` | 视图① 审阅台 | 双构型 | 新增或更新审阅批注；仅写审阅元数据，不改动被审阅文件。 |
+| `POST /api/review/writeback/preview` | 视图① 审阅台 | 双构型 | 回写两阶段的第一阶段；计算预览与一次性 `confirm_token`，不写盘。 |
+| `POST /api/review/writeback/apply` | 视图① 审阅台 | 双构型 | 回写两阶段的第二阶段；校验并消费 `confirm_token` 后写盘。 |
+| `POST /api/review/ticket` | 视图① 审阅台 | 双构型 | 签发 256-bit 一次性审阅票据并返回 `review_url`；不改动工作区文件。 |
+| `POST /api/outbound/scan` | 视图② 外发安检 | 双构型 | 外发扫描，只读；发现阻断项时 fail-closed（`passed: false`）。 |
+| `POST /api/outbound/sanitize/preview` | 视图② 外发安检 | 双构型 | 预演脱敏副本；不写盘，返回一次性 `confirm_token`。 |
+| `POST /api/outbound/sanitize/apply` | 视图② 外发安检 | 双构型 | 校验并消费 `confirm_token` 后写独立脱敏副本，绝不改原件。 |
+| `POST /api/search/query` | 视图③ 搜索与时光机 | `directory` | 只读搜索查询；精简构型返回 `501 feature_disabled`。 |
+| `GET /api/timemachine/anchors` | 视图③ 搜索与时光机 | `directory` | 列出时光机锚点；只读。 |
+| `POST /api/timemachine/preview` | 视图③ 搜索与时光机 | `directory` | 预演恢复并签发一次性 `confirm_token`；不写盘。 |
+| `POST /api/timemachine/restore` | 视图③ 搜索与时光机 | `directory` | 校验并消费 `confirm_token` 后执行恢复。 |
+| `POST /api/storage/scan` | 视图④ 空间清理与隔离区 | `directory` | 只读空间扫描；返回强制脱敏路径。 |
+| `POST /api/storage/dup` | 视图④ 空间清理与隔离区 | `directory` | 只读重复文件分析；返回强制脱敏路径。 |
+| `GET /api/quarantine/list` | 视图④ 空间清理与隔离区 | `directory` | 列出隔离区条目；只读。 |
+| `POST /api/quarantine/preview` | 视图④ 空间清理与隔离区 | `directory` | 预演隔离、恢复或清空操作并签发一次性 `confirm_token`；不写盘。 |
+| `POST /api/quarantine/stage` | 视图④ 空间清理与隔离区 | `directory` | 校验并消费 `confirm_token` 后将目标移入隔离区。 |
+| `POST /api/quarantine/restore` | 视图④ 空间清理与隔离区 | `directory` | 校验并消费 `confirm_token` 后从隔离区恢复。 |
+| `POST /api/quarantine/purge` | 视图④ 空间清理与隔离区 | `directory` | 校验并消费 `confirm_token` 后永久清空；返回 3 项 `space_release_metrics`：`deleted_logical_bytes`、`freed_allocated_bytes`、`volume_free_delta_bytes`。 |
+
+写操作统一约束：`writeback/apply`、`outbound/sanitize/apply`、`timemachine/restore`、`quarantine/stage`、`quarantine/restore`、`quarantine/purge` 均须先调用对应 `preview`，再携带其返回的一次性 `confirm_token`；缺少、重放或参数被篡改均返回 `403` 且 `no_files_modified: true`（S-3）。
+
+**三类令牌的 TTL 与过期/清理规则**
+
+| 令牌 | 形态与绑定 | TTL 与容量 | 过期 / 重放 / 清理语义 |
+|---|---|---|---|
+| `session_token` | 256-bit CSPRNG 十六进制（64 hex）；常量时间比较；仅在启动握手或 `session/bootstrap` 中回填，落盘握手文件绝不写入 | TTL = `--session-ttl-secs`（默认 `1800s`，范围 `60..=86400s`） | 过期后 API 返回 `401 session_expired`；进程退出即失效。 |
+| `review_ticket` / `bootstrap_url` 票据 | 256-bit CSPRNG 十六进制，一次性；落盘 `gateway_tickets/ticket_<64hex>.json` | TTL = `min(300s, session_ttl_secs)`；最大容量 `256` 条；签发时清扫过期条目，满容时淘汰最旧条目 | 首次 `GET /review?ticket=...` 原子消费（内存条目与持久化文件同时移除）；重放或过期返回 `403 invalid_or_used_ticket`。 |
+| `confirm_token` | 256-bit CSPRNG 十六进制，一次性；绑定 `BLAKE3` 规范化载荷（操作类型、参数、目标与当前内容摘要） | TTL = `min(300s, session_ttl_secs)`；最大容量 `256` 条；签发时清扫过期条目，满容时淘汰最旧条目 | 首次消费尝试即销毁（即使校验失败或已过期）；缺失返回 `400 missing_confirm_token`；错误或重放返回 `403 invalid_confirm_token`；过期返回 `403 expired_confirm_token`；参数被篡改返回 `403 confirm_payload_mismatch`。 |
+
+**冲突目标的逐路径 `expected_revisions` 绑定**
+
+`POST /api/timemachine/preview` / `restore` 与 `POST /api/quarantine/preview`（`action: "restore"`）/ `restore` 在检测到磁盘目标冲突时，返回 `conflict_revisions`、`blocked: true` 与 `confirm_token: null`（不签发可执行令牌），直到调用方显式提交与冲突集合逐一匹配的逐路径 `expected_revisions`（`<rel>=<rev>` 映射）后重新预演。提交冲突集合之外的路径返回 `403 overwrite_not_in_conflict_set`；磁盘修订在预演后发生漂移返回 `409 revision_mismatch`。上述失败均保持 `no_files_modified: true`。
+
+**冻结的顶层回执字段**
+
+| 操作 | 冻结顶层字段 | 说明 |
+|---|---|---|
+| `timemachine/restore` | `restored_count`、`total_bytes`、`skipped_count`、`conflict_count`、`status`、`status_label`、`no_files_modified` | 恢复计数与字节数；`conflict_count` 如实反映因冲突跳过的目标数。 |
+| `quarantine/restore` | `restored_count`、`total_bytes`、`skipped_count`、`status`、`status_label`、`no_files_modified` | 从隔离区恢复的计数与字节数。 |
+| `quarantine/stage` | `staged_count`、`total_bytes`、`status`、`status_label`、`manifest_digest` | 目录树清单摘要（drift protection）；清单元数据漂移时返回 `409`，不移动任何文件。 |
+| `quarantine/purge` | `purged_count`、`deleted_logical_bytes`、`freed_allocated_bytes`、`volume_free_delta_bytes`、`status`、`status_label` | 3 项 `space_release_metrics` 语义不变：逻辑字节、硬链接感知分配字节与卷可用空间观测差值分别报告。 |
+| `review/writeback/apply` | `applied_count`、`backup_created`、`status`、`status_label` | 回写计数与是否创建备份；未命中目标不改动。 |
+
+这些顶层字段为冻结契约，后续版本只增不改；`status` 与 `status_label` 成对出现用于人类可读呈现。
+
+### 11.3 MCP 一次性审阅链接联动流程
+
+1. **运行期握手文件**：网关启动后向 `<state-dir>/gateway_runtime.json` 写入运行期信息，权限仅属主可读写。内容包含 `schema_version`、`pid`、`port`、`started_unix_ms` 与 `ticket_dir`（指向 `<state-dir>/gateway_tickets`）；**绝不写入 `session_token`**。网关正常退出时原子移除该文件。
+2. **签发票据**：`diffspan_canvas_render`（`write_scene`）或 `POST /api/review/ticket` 生成 256-bit 一次性票据，落盘为 `gateway_tickets/ticket_<64hex>.json`，并返回 `review_url = http://127.0.0.1:<port>/review?ticket=<64hex>`；MCP 侧该值位于 `SceneWriteSummaryV1.review_url`。
+3. **浏览器兑换**：浏览器打开 `GET /review?ticket=<64hex>`；服务端原子校验并作废票据，二次访问同一票据返回 `403`。成功后设置 `Set-Cookie: ds_session=<64hex>; HttpOnly; SameSite=Strict; Path=/`，并以 `303 See Other` 跳转到 `/#/review/<session_id>`，最终 URL 不含任何秘密 token。
+4. **会话回填**：SPA 以 `credentials: 'same-origin'` 调用 `GET /api/session/bootstrap`，仅将 `session_token` 水合到 JS 内存（零 `localStorage`、零 `sessionStorage`）；此后每个 `POST` 请求均发送 `X-DiffSpan-Token` 请求头。页面刷新时重新执行回填。
+5. **失效与重放**：票据只能兑换一次；会话令牌受 `--session-ttl-secs` 约束，过期后 API 返回 `401`，需重新走票据兑换。
+
+### 11.4 四条安全攻防死线（S-1 ~ S-4）
+
+| 编号 | 死线 | 协议强制要求 |
+|---|---|---|
+| S-1 | 仅绑 `127.0.0.1` | 只允许监听字面量 `127.0.0.1`；其他地址在绑定前拒绝，退出码 `2`；不提供任何远程监听模式。 |
+| S-2 | 防 DNS Rebinding 与 CSRF | 256-bit CSPRNG 令牌并常量时间校验；严格校验 `Host`（必须为 `127.0.0.1:<port>`）、`Origin`（同源）与 `Sec-Fetch-Site`；零 CORS 通配（不返回 `Access-Control-Allow-Origin: *`，不响应跨域预检）；写请求强制双重提交 `X-DiffSpan-Token`；启用 11.2 的严格 CSP。 |
+| S-3 | 写操作一次性 `BLAKE3` 摘要绑定 `confirm_token` | `preview` 对操作类型、参数、目标与当前内容摘要计算 `BLAKE3` 并签发一次性令牌；`apply`/`stage`/`restore`/`purge` 原子校验并消费。缺失令牌、重放、参数篡改或摘要不匹配均返回 `403` 且 `no_files_modified: true`。 |
+| S-4 | 授权根白名单与 0 宿主路径泄露 | 仅允许 `--root` 声明的真实目录内路径；拒绝 `..`、越界路径、符号链接、重解析点与敏感文件（`.env`、`.dsvault`、`.pem`、`.key`）；响应、错误与日志零宿主路径、用户名、`\\?\` 扩展前缀泄露。 |
+
+四条死线任一触发均 fail-closed；S-4 与 10.4 的强制脱敏共同构成零宿主信息泄露基线。

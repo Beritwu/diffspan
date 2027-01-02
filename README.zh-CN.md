@@ -40,7 +40,7 @@ cd diffspan
 cargo build --locked -p diff-cli
 ```
 
-会生成 `target/debug/diffspan` 和 `target/debug/diff-cli`（Windows 下为 `diffspan.exe` / `diff-cli.exe`）。
+会生成 `./target/debug/diffspan` 和 `./target/debug/diff-cli`（Windows 下为 `diffspan.exe` / `diff-cli.exe`）。位于 `./target/release/diffspan`（Windows 为 `diffspan.exe`）的发布二进制需使用 `cargo build --release --locked -p diff-cli` 构建。
 
 ### 位置参数比对（`diffspan`）
 
@@ -81,8 +81,35 @@ printf 'id,score\n2,11.00\n1,10.04\n' > /tmp/scores-right.csv
 | `outbound` | 外发前泄漏与隐藏内容扫描 | `scan` 只读（发现阻断项时以退出码 1 fail-closed）；`sanitize` 写入独立净化副本并需要 `--confirm`（绝不修改输入） |
 | `vault` / `run` / `--open` | Vault 支持的执行 / 打开辅助 | 本地加密密钥库操作；`run` / `--open` 仅在内存中解封，不将明文写入磁盘 |
 | `mcp` | 启动 MCP 服务（stdio） | 默认只读工具 |
+| `ui` / `serve` | 启动 Localhost Gateway 本地网页审阅台（固定 4 视图：审阅台、外发安检、搜索与时光机、空间清理） | 仅绑 `127.0.0.1`、256-bit 会话令牌、严格 `Host`/`Origin`/CSP、所有写/删/恢复操作均需预演 + 一次性摘要绑定 `confirm_token`；视图 ③④ 需 `directory` |
 
 涉及目录的子命令需要 `directory` Cargo feature。
+
+### 本地网页审阅台（`diffspan ui` / `diffspan serve`）
+
+```sh
+# 默认交互启动（除非 --no-open 或 CI 为真值，否则自动打开系统浏览器）：
+./target/debug/diffspan ui --root . --state-dir "$HOME/.diffspan"
+
+# 显式参数、不自动开浏览器、stdout 输出单行 JSON 握手：
+./target/debug/diffspan ui --root . --state-dir "$HOME/.diffspan" --no-open --print-url-json
+# 等价别名（默认开启 --no-open）：
+./target/debug/diffspan serve --root . --state-dir "$HOME/.diffspan" --print-url-json
+```
+
+启动参数：
+- `--port <u16>` — 默认 `0`（由操作系统分配临时端口，实际端口在握手输出中报告）。
+- `--session-ttl-secs <u64>` — 默认 `1800`，合法范围 `60..=86400`；越界值以退出码 `2` 拒绝。
+- `--review-session <id>` — 可选，已校验的审阅会话 ID；格式非法时以退出码 `2` 拒绝。
+- `--no-open` — 不调用系统浏览器（`serve` 默认 `true`；`ui` 默认 `false`）。
+- `--print-url-json` — 向 stdout 输出单行紧凑 JSON（日志走 stderr）；未启用时 stdout 输出人类可读的监听 URL 与一次性打开链接。
+
+仅绑定 `127.0.0.1`（传入 `--host 0.0.0.0` 立即以退出码 `2` 拒绝启动），使用 256-bit 随机令牌、零外链单二进制内嵌 4 视图 SPA，支持 MCP 一次性审阅链接（`GET /review?ticket=...`），所有写/删/恢复均强制“先预演取一次性 `confirm_token`，再确认执行”。
+
+默认 `diffspan ui` 鉴权步骤：
+1. 启动 `diffspan ui --root . --state-dir "$HOME/.diffspan"`。默认自动尝试用系统浏览器打开一次性 `bootstrap_url`（或 `review_url`），除非传入 `--no-open` 或 `CI` 为真值（`1`/`true`/`yes`）；未使用 `--print-url-json` 时，stdout 打印人类可读的监听 URL 与一次性打开链接。
+2. 在浏览器访问 `bootstrap_url`：一次性兑换并以 `303 See Other` 跳转到 `/`，同时设置 `HttpOnly; SameSite=Strict` 的 `ds_session` Cookie；重放同一链接返回 `403`。
+3. SPA 经 `GET /api/session/bootstrap` 将 `session_token` 回填到内存，并在每个写请求（`POST`）携带 `X-DiffSpan-Token`。
 
 ### JSON 协议（`diff-cli`）
 
@@ -181,7 +208,7 @@ pi mcp add diffspan -- diffspan mcp --root "$PWD" --state-dir "$HOME/.diffspan" 
 | --- | --- |
 | 核心引擎 | `diff-core`、`diff-formats`、`diff-local`、`diff-plan`、`diff-mcp` |
 | 工作流 / 宿主集成 | `diff-sdk` 模块，如 `ai_draft_groups`、`multi_draft_composer`、`desktop_organizer_flows`、`git_style_organizer`、`work_product_guard`、`app_residual`、`storage_scan`、`cleanup_quarantine`、vault/sync 辅助模块、workbench/pilot |
-| 前端 | `diffspan`（`compare`、`storage`、`clean --preview`、`dup`、`drafts`、`batch`、`merge`、`search`、`watch`、`backup`、`restore`、`quarantine`、`outbound`、`vault`/`run`/`--open`、`mcp`）、协议前端 `diff-cli`、`diff-plan-cli` |
+| 前端 | `diffspan`（`compare`、`storage`、`clean --preview`、`dup`、`drafts`、`batch`、`merge`、`search`、`watch`、`backup`、`restore`、`quarantine`、`outbound`、`vault`/`run`/`--open`、`mcp`、`ui`/`serve`）、协议前端 `diff-cli`、`diff-plan-cli` |
 | Agent 配套 | `skills/`（`diffspan-storage-cleanup`、`diffspan-verify`、删除前 hook、客户端配置片段） |
 
 细节、feature flag 与读写边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。协议字段见 [docs/usage.md](docs/usage.md) 与 [docs/protocol.md](docs/protocol.md)。
